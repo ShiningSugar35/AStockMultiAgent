@@ -924,6 +924,37 @@ def test_portfolio_transition_generates_target_bands_and_keeps_no_trade_logic_de
     assert service.audit(f"PortfolioTransitionReport:{report.report_id}")["status"] == "PASS"
 
 
+@pytest.mark.parametrize(("market", "symbol", "minimum", "step", "maximum"), [
+    (Market.XSHG, "600519", 100, 100, 1_000_000),
+    (Market.XSHE, "300001", 100, 100, 300_000),
+    (Market.XSHG, "688001", 200, 1, 100_000),
+    (Market.BJSE, "920001", 100, 1, 1_000_000),
+])
+def test_effective_declaration_grid(market, symbol, minimum, step, maximum):
+    from astock.core.errors import PolicyError
+    from astock.paper_trading.operation import load_paper_trading_rules
+
+    book = load_paper_trading_rules(PROJECT_ROOT / "configs" / "paper_trading_rules.yaml")
+    rule = book.stock_unit(market, symbol, AS_OF)
+    assert (rule.minimum_buy_quantity, rule.buy_lot_size, rule.maximum_order_quantity) == (
+        minimum, step, maximum,
+    )
+    def allowed(qty, *, sell=False, balance=0):
+        return bool(rule.quantity_ranges(sell=sell, balance=balance, lower=qty, upper=qty))
+    assert allowed(minimum) and allowed(minimum+step)
+    assert not allowed(minimum-1) and not allowed(maximum+step)
+    assert allowed(minimum-1, sell=True, balance=minimum-1)
+    assert not allowed(minimum-2, sell=True, balance=minimum-1)
+    if step == 100:
+        assert allowed(50, sell=True, balance=250) and allowed(150, sell=True, balance=250)
+        assert not allowed(60, sell=True, balance=250)
+    if symbol == "688001":
+        market_rule = book.stock_unit(market, symbol, AS_OF, market_order=True)
+        assert market_rule.maximum_order_quantity == 50_000
+    with pytest.raises(PolicyError):
+        book.stock_unit(market, symbol, AS_OF.replace(month=6, day=30))
+
+
 def test_no_trade_band_keeps_small_weight_drift_as_hold(tmp_path: Path) -> None:
     service, _ = _transition_fixture(tmp_path)
     assert service._band_action(0.091, 0.10, 0.08, 0.12) is PositionAction.HOLD

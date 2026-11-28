@@ -36,6 +36,7 @@ class StateStore:
     ) -> None:
         self.path = path.resolve()
         self.read_only = read_only
+        self._snapshot_representation_present = False
         self.migrations_dir = (
             migrations_dir.resolve()
             if migrations_dir is not None
@@ -133,6 +134,7 @@ class StateStore:
                 applied_now.append(version)
         if phase6_reconciliation is not None:
             raise RuntimeError("Phase 6 migration recovery 0047 was not available")
+        self._snapshot_representation_present = False
         return applied_now
 
     @contextmanager
@@ -686,25 +688,43 @@ class StateStore:
                     snapshot.fetch_status.value,
                 ),
             )
-            connection.execute(
-                "INSERT OR IGNORE INTO source_snapshot_detail(snapshot_id,source_url,mime,"
-                "byte_size,headers_hash,rights_status) VALUES(?,?,?,?,?,?)",
-                (
-                    snapshot.snapshot_id,
-                    snapshot.source_url,
-                    snapshot.mime,
-                    snapshot.byte_size,
-                    snapshot.headers_hash,
-                    snapshot.rights_status,
-                ),
+            detail = (
+                snapshot.snapshot_id, snapshot.source_url, snapshot.mime,
+                snapshot.byte_size, snapshot.headers_hash, snapshot.rights_status,
             )
+            if self._has_snapshot_representation(connection):
+                connection.execute(
+                    "INSERT OR IGNORE INTO source_snapshot_detail(snapshot_id,source_url,mime,"
+                    "byte_size,headers_hash,rights_status,capture_representation) "
+                    "VALUES(?,?,?,?,?,?,?)",
+                    (*detail, snapshot.capture_representation),
+                )
+            else:
+                connection.execute(
+                    "INSERT OR IGNORE INTO source_snapshot_detail(snapshot_id,source_url,mime,"
+                    "byte_size,headers_hash,rights_status) VALUES(?,?,?,?,?,?)",
+                    detail,
+                )
+
+    def _has_snapshot_representation(self, connection: sqlite3.Connection) -> bool:
+        # A separate process may migrate a previously old database between two calls.
+        if not self._snapshot_representation_present:
+            self._snapshot_representation_present = any(
+                row["name"] == "capture_representation"
+                for row in connection.execute("PRAGMA table_info(source_snapshot_detail)")
+            )
+        return self._snapshot_representation_present
 
     def get_snapshot(self, snapshot_id: str) -> SourceSnapshot | None:
         with self.connect() as connection:
+            representation = (
+                "d.capture_representation" if self._has_snapshot_representation(connection)
+                else "'UNKNOWN' AS capture_representation"
+            )
             row = connection.execute(
                 "SELECT i.snapshot_id,i.source_id,i.object_hash,i.fetched_at,"
                 "i.availability_at,i.fetch_status,d.source_url,d.mime,d.byte_size,"
-                "d.headers_hash,d.rights_status FROM source_snapshot_index i "
+                f"d.headers_hash,d.rights_status,{representation} FROM source_snapshot_index i "
                 "JOIN source_snapshot_detail d ON d.snapshot_id=i.snapshot_id "
                 "WHERE i.snapshot_id=?",
                 (snapshot_id,),
@@ -725,6 +745,7 @@ class StateStore:
                 "byte_size": row["byte_size"],
                 "headers_hash": row["headers_hash"],
                 "rights_status": row["rights_status"],
+                "capture_representation": row["capture_representation"],
             }
         )
 

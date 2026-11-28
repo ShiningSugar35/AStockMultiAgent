@@ -173,6 +173,10 @@ def test_five_families_are_independently_audited_for_each_domain_window(context,
     assert all(item.source_revisions for item in report.checks)
     assert report.formal_research_complete is False
     assert report.adverse_news_absence_proven is False
+    disclosure = next(item for item in report.checks if item.family.value == "DISCLOSURES")
+    assert disclosure.dataset_assessment is not None
+    assert disclosure.dataset_assessment.watermark_eligible
+    assert disclosure.dataset_assessment.expected_count == 1
 
 
 @pytest.mark.parametrize(
@@ -297,6 +301,93 @@ def test_market_price_anchor_with_forged_source_binding_is_invalid(context):
         item for item in result.checks if item.family is coverage.ScheduledInputFamily.MARKET
     )
     assert market.status == "INVALID"
+    assert not result.all_families_checked
+
+
+def test_old_disclosure_capture_cannot_certify_a_later_window(context):
+    service, request = context
+    later = request.model_copy(update={
+        "interval_end": AT + timedelta(minutes=1),
+        "as_of": AT + timedelta(minutes=2),
+    })
+    result = service._disclosures(later)
+    assert result.status == "INCOMPLETE"
+    assert result.checked_through is None
+    assert result.reason == "DISCLOSURE_CAPTURE_PRECEDES_INTERVAL_END"
+
+
+@pytest.mark.parametrize(
+    ("fetched_delta", "expected_status"), [(-60, "INCOMPLETE"), (60, "INVALID")],
+)
+def test_disclosure_ingestion_time_cannot_replace_actual_capture_time(
+    context, fetched_delta, expected_status,
+):
+    from astock.schemas import DisclosureSearchBatch
+
+    service, request = context
+    batch = service.verifier.load(request.disclosure_batch_artifact_ids[0], DisclosureSearchBatch)
+    original = service.state.get_snapshot(batch.raw_snapshot_id)
+    raw_body = service.objects.get_bytes(original.object_sha256)
+    raw = service.objects.put_bytes(raw_body + (b"\n " if fetched_delta < 0 else b"\n  "))
+    snapshot = original.model_copy(update={
+        "snapshot_id": f"cninfo-capture-clock:{fetched_delta}",
+        "object_sha256": raw.sha256, "byte_size": raw.byte_size,
+        "fetched_at": AT + timedelta(seconds=fetched_delta),
+        "available_to_system_at": AT,
+    })
+    service.state.register_snapshot(snapshot)
+    candidate = batch.model_copy(update={"raw_snapshot_id": snapshot.snapshot_id})
+    obj = service.objects.put_json(candidate.model_dump(mode="json"))
+    artifact_id = "DisclosureSearchBatch:capture-clock-" + obj.sha256
+    service.state.register_artifact(
+        artifact_id=artifact_id, artifact_type="DisclosureSearchBatch",
+        schema_version=batch.schema_version, object_hash=obj.sha256,
+        input_hashes=[
+            snapshot.object_sha256, canonical_hash(batch.request.model_dump(mode="json")),
+        ],
+    )
+    result = service.build(request.model_copy(update={
+        "disclosure_batch_artifact_ids": (artifact_id,),
+    }))
+    check = next(item for item in result.checks if item.family.value == "DISCLOSURES")
+    assert check.status == expected_status
+    assert check.checked_through is None
+    assert not result.all_families_checked
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("totalAnnouncement", 1.9), ("totalAnnouncement", True), ("hasMore", 0),
+])
+def test_disclosure_raw_types_cannot_be_coerced_to_a_complete_enumeration(context, key, value):
+    import json
+
+    from astock.schemas import DisclosureSearchBatch
+
+    service, request = context
+    old_id = request.disclosure_batch_artifact_ids[0]
+    batch = service.verifier.load(old_id, DisclosureSearchBatch)
+    original = service.state.get_snapshot(batch.raw_snapshot_id)
+    payload = json.loads(service.objects.get_bytes(original.object_sha256))
+    payload[key] = value
+    raw = service.objects.put_json(payload)
+    snapshot = original.model_copy(update={
+        "snapshot_id": "cninfo-raw-type:" + raw.sha256,
+        "object_sha256": raw.sha256, "byte_size": raw.byte_size,
+    })
+    service.state.register_snapshot(snapshot)
+    candidate = batch.model_copy(update={"raw_snapshot_id": snapshot.snapshot_id})
+    obj = service.objects.put_json(candidate.model_dump(mode="json"))
+    artifact_id = "DisclosureSearchBatch:raw-type-" + obj.sha256
+    service.state.register_artifact(
+        artifact_id=artifact_id, artifact_type="DisclosureSearchBatch",
+        schema_version=batch.schema_version, object_hash=obj.sha256,
+        input_hashes=[raw.sha256, canonical_hash(batch.request.model_dump(mode="json"))],
+    )
+    result = service.build(request.model_copy(update={
+        "disclosure_batch_artifact_ids": (artifact_id,),
+    }))
+    check = next(item for item in result.checks if item.family.value == "DISCLOSURES")
+    assert check.status == "INVALID"
     assert not result.all_families_checked
 
 

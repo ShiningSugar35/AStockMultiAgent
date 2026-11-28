@@ -14,9 +14,10 @@ from typing import Any, Literal, cast
 
 import yaml
 
-from astock.core.errors import StorageError
+from astock.core.errors import PolicyError, StorageError
 from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore
+from astock.investor_orchestration.canonical_state import normalized_instrument
 from astock.investor_orchestration.investment_expectations import (
     current_expectation_values,
     resolve_investment_expectation,
@@ -31,6 +32,7 @@ from astock.investor_orchestration.models import (
 )
 from astock.investor_orchestration.store import InvestorOrchestrationStore
 from astock.investor_orchestration.utils import content_hash, utc_now
+from astock.paper_trading.operation import PaperTradingRuleBook, load_paper_trading_rules
 from astock.schemas.entry_quality import EntryQualityState
 from astock.schemas.full_research import (
     CandidateRankingEntry,
@@ -63,6 +65,7 @@ from astock.schemas.full_research import (
     SourceFamily,
     SourceLineageEntry,
 )
+from astock.schemas.market import Market
 
 _POLICY_PATH = Path("configs/full_research_recommendation.yaml")
 
@@ -562,7 +565,7 @@ class FullResearchRecommendationService:
         max_industry = Decimal(str(config["max_industry_weight"]))
         max_factor = Decimal(str(config["max_factor_abs_exposure"]))
         max_corr = Decimal(str(config["max_pairwise_correlation"]))
-        lot = int(config["lot_size_shares"])
+        rules = load_paper_trading_rules(self.project_root / "configs" / "paper_trading_rules.yaml")
         transaction_cost_rate = Decimal(str(config["transaction_cost_bps"])) / Decimal("10000")
         slippage_rate = Decimal(str(config["default_slippage_bps"])) / Decimal("10000")
         entry_quality_multipliers = {
@@ -581,7 +584,8 @@ class FullResearchRecommendationService:
             valuations=valuation_by_id,
             max_single=max_single,
             max_industry=max_industry,
-            lot=lot,
+            rules=rules,
+            as_of=contract.as_of_timestamp,
             transaction_cost_rate=transaction_cost_rate,
             slippage_rate=slippage_rate,
             entry_quality_multipliers=entry_quality_multipliers,
@@ -623,7 +627,8 @@ class FullResearchRecommendationService:
         valuations: Mapping[str, RecommendationValuationSnapshot],
         max_single: Decimal,
         max_industry: Decimal,
-        lot: int,
+        rules: PaperTradingRuleBook,
+        as_of: datetime,
         transaction_cost_rate: Decimal,
         slippage_rate: Decimal,
         entry_quality_multipliers: Mapping[str, Decimal],
@@ -649,16 +654,17 @@ class FullResearchRecommendationService:
             if planned_weight <= 0:
                 continue
             planned_amount = min(capital * planned_weight, remaining_capital)
-            all_in_unit = (
-                valuation.current_price
-                * Decimal(lot)
-                * (Decimal("1") + transaction_cost_rate + slippage_rate)
-            )
-            shares = (
-                int((planned_amount / all_in_unit).to_integral_value(rounding=ROUND_DOWN)) * lot
-            )
-            if shares <= 0:
+            try:
+                market, symbol = normalized_instrument(candidate.instrument_id).split(":")
+                unit = rules.stock_unit(Market(market), symbol, as_of)
+            except (ValueError, PolicyError):
                 continue
+            unit_cost = valuation.current_price * (1 + transaction_cost_rate + slippage_rate)
+            maximum = int((planned_amount / unit_cost).to_integral_value(rounding=ROUND_DOWN))
+            choices = unit.quantity_ranges(sell=False, balance=0, lower=1, upper=maximum)
+            if not choices:
+                continue
+            shares = max(values[-1] for values in choices)
             notional = valuation.current_price * Decimal(shares)
             transaction_cost = notional * transaction_cost_rate
             slippage = notional * slippage_rate
@@ -672,7 +678,8 @@ class FullResearchRecommendationService:
                     target_amount=total_amount,
                     reference_price=valuation.current_price,
                     target_shares=shares,
-                    lot_size=lot,
+                    lot_size=unit.buy_lot_size,
+                    declaration_rule=unit,
                     estimated_cost=transaction_cost,
                     estimated_slippage=slippage,
                 )
@@ -897,12 +904,8 @@ class FullResearchRecommendationService:
                     quote_age_seconds=age,
                     quote_freshness_sla_seconds=sla,
                     quote_fresh=fresh,
-                    initial_shares=max(
-                        position.lot_size,
-                        position.target_shares // 2 // position.lot_size * position.lot_size,
-                    )
-                    if instant and position.target_shares
-                    else None,
+                    initial_shares=position.initial_buy_quantity()
+                    if instant and position.target_shares else None,
                     target_shares=position.target_shares if instant else None,
                     buy_range_low=buy_low,
                     buy_range_high=buy_high,
@@ -1246,8 +1249,7 @@ class FullResearchRecommendationService:
             if abs(expected_mos - valuation.margin_of_safety) > Decimal("0.000001"):
                 raise ValueError("valuation margin of safety cannot be replayed")
 
-    @staticmethod
-    def _verify_receipt_portfolio(receipt: RecommendationResearchReceipt) -> None:
+    def _verify_receipt_portfolio(self, receipt: RecommendationResearchReceipt) -> None:
         rankings = {item.instrument_id: item for item in receipt.candidate_rankings}
         valuations = {item.instrument_id: item for item in receipt.valuations}
         assumptions = receipt.request_contract.portfolio_assumptions
@@ -1262,7 +1264,17 @@ class FullResearchRecommendationService:
                         raise ValueError("investment objective projection cannot be replayed")
                 elif actual != value:
                     raise ValueError("investment objective projection cannot be replayed")
+        rulebook = load_paper_trading_rules(
+            self.project_root / "configs" / "paper_trading_rules.yaml"
+        )
         for position in receipt.portfolio.positions:
+            if position.declaration_rule is not None:
+                market, symbol = normalized_instrument(position.instrument_id).split(":")
+                effective = rulebook.stock_unit(
+                    Market(market), symbol, receipt.request_contract.as_of_timestamp,
+                )
+                if position.declaration_rule != effective:
+                    raise ValueError("portfolio replay stock declaration rule mismatch")
             ranking = rankings.get(position.instrument_id)
             if ranking is None or not ranking.eligible:
                 raise ValueError("portfolio replay found an ineligible position")

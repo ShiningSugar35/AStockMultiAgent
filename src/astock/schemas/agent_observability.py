@@ -66,8 +66,15 @@ class ResearchResourceUsage(BaseModel):
     source: Literal["HOST_REPORTED", "PROVIDER_REPORTED", "LOCAL_MEASURED"]
     input_tokens: int | None = Field(default=None, ge=0)
     output_tokens: int | None = Field(default=None, ge=0)
+    cache_read_tokens: int | None = Field(default=None, ge=0, exclude_if=lambda v: v is None)
     cost_cny: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     peak_memory_bytes: int | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def cache_usage_origin(self) -> ResearchResourceUsage:
+        if self.cache_read_tokens is not None and self.source == "LOCAL_MEASURED":
+            raise ValueError("cache usage requires host or provider telemetry")
+        return self
 
 
 class ResearchEvaluationContext(BaseModel):

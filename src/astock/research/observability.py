@@ -24,6 +24,7 @@ from astock.schemas.agent_observability import (
     ResearchRequestPerformanceSummary,
     ResearchRequestSourceGroup,
     ResearchRequestTrace,
+    ResearchResourceUsage,
 )
 from astock.schemas.research_runtime import ResearchRunReport, ResearchRunStatus
 
@@ -753,7 +754,7 @@ def _evaluation_key(trace: ResearchRequestTrace) -> tuple[str, ...]:
 
 _EVALUATION_METRICS = (
     "wall_time_ms", "provider_calls", "retries", "input_tokens", "output_tokens",
-    "cost_cny", "peak_memory_bytes",
+    "cost_cny", "peak_memory_bytes", "cache_read_tokens",
 )
 
 
@@ -763,10 +764,11 @@ def _measurements(trace: ResearchRequestTrace) -> dict[str, float | int | None]:
         "wall_time_ms": trace.wall_time_ms,
         "provider_calls": sum(span.provider_calls for span in trace.spans),
         "retries": sum(span.retries for span in trace.spans),
-        "input_tokens": usage.input_tokens if usage is not None else None,
-        "output_tokens": usage.output_tokens if usage is not None else None,
-        "cost_cny": usage.cost_cny if usage is not None else None,
-        "peak_memory_bytes": usage.peak_memory_bytes if usage is not None else None,
+        **{
+            metric: getattr(usage, metric, None)
+            for metric in _EVALUATION_METRICS
+            if metric in ResearchResourceUsage.model_fields
+        },
     }
 
 

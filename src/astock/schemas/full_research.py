@@ -15,6 +15,13 @@ from pydantic import AwareDatetime, Field, model_validator
 
 from astock.schemas.base import AStockModel
 from astock.schemas.entry_quality import EntryQualityState
+from astock.schemas.policy_transmission import (
+    AttributedExpectation,
+    EvidenceQuote,
+    OperatingDependency,
+    TransmissionLink,
+)
+from astock.schemas.portfolio_decision import InstrumentTradingUnitRule
 
 _SHA256 = r"^[0-9a-f]{64}$"
 
@@ -272,6 +279,15 @@ class MacroResearchOutcome(AStockModel):
 
 class IndustryResearchOutcome(AStockModel):
     schema_version: str = "industry-research-outcome-v1"
+    transmission: tuple[TransmissionLink, ...] = Field(
+        default=(), max_length=32, exclude_if=lambda v: not v,
+    )
+    operating_dependencies: tuple[OperatingDependency, ...] = Field(
+        default=(), max_length=16, exclude_if=lambda v: not v,
+    )
+    attributed_expectations: tuple[AttributedExpectation, ...] = Field(
+        default=(), max_length=16, exclude_if=lambda v: not v,
+    )
     industry_id: str = Field(min_length=1)
     industry_score: Decimal
     cycle_phase: str = Field(min_length=1)
@@ -285,6 +301,8 @@ class IndustryResearchOutcome(AStockModel):
 
     @model_validator(mode="after")
     def validate_peer_set(self) -> IndustryResearchOutcome:
+        if not {cite.evidence_id for cite in self.citations()}.issubset(self.evidence_ids):
+            raise ValueError("industry observations require outcome-bound Evidence")
         required_dimensions = {
             "demand",
             "supply_capacity",
@@ -307,6 +325,13 @@ class IndustryResearchOutcome(AStockModel):
                 "industry research needs five peers or an explicit structural exception"
             )
         return self
+
+    def citations(self) -> tuple[EvidenceQuote, ...]:
+        return (
+            *(cite for link in self.transmission for cite in link.citations()),
+            *(item.source for item in self.operating_dependencies),
+            *(item.source for item in self.attributed_expectations),
+        )
 
     def recommendation_peer_coverage_complete(self) -> bool:
         """Require real peers or a typed industry-structure exception for formal use."""
@@ -785,11 +810,29 @@ class PortfolioPositionPlan(AStockModel):
     reference_price: Decimal = Field(gt=0)
     target_shares: int = Field(ge=0)
     lot_size: int = Field(gt=0)
+    declaration_rule: InstrumentTradingUnitRule | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     estimated_cost: Decimal = Field(ge=0)
     estimated_slippage: Decimal = Field(ge=0)
 
+    def initial_buy_quantity(self) -> int:
+        minimum = (self.declaration_rule.minimum_buy_quantity
+                   if self.declaration_rule else None) or self.lot_size
+        if self.target_shares < 2*minimum:
+            return self.target_shares
+        return max(minimum, self.target_shares // 2 // self.lot_size * self.lot_size)
+
     @model_validator(mode="after")
     def validate_lot(self) -> PortfolioPositionPlan:
+        rule = self.declaration_rule
+        if rule is not None and (
+            rule.buy_lot_size != self.lot_size
+            or not rule.quantity_ranges(
+                sell=False, balance=0, lower=self.target_shares, upper=self.target_shares,
+            )
+        ):
+            raise ValueError("portfolio position violates frozen buy declaration")
         if self.target_shares % self.lot_size != 0:
             raise ValueError("portfolio position shares must obey the configured lot size")
         return self

@@ -10,6 +10,10 @@ from typing import Any, Literal
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 from astock.core.hashing import canonical_json_bytes, content_hash, sha256_bytes
+from astock.core.metric_registry import (
+    tushare_metric_definition,
+    validate_tushare_metric_semantics,
+)
 from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore
 from astock.providers.tushare_structured import (
@@ -42,7 +46,9 @@ class TushareMetricCapture(BaseModel):
     """Vendor observations, never an invented official release or historical vintage."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
-    schema_version: Literal["tushare-metric-capture-v1"] = "tushare-metric-capture-v1"
+    schema_version: Literal["tushare-metric-capture-v1", "tushare-metric-capture-v2"] = (
+        "tushare-metric-capture-v1"
+    )
     endpoint: Literal["daily_basic", "cn_gdp", "cn_cpi"]
     subject_id: str
     period: str
@@ -52,6 +58,9 @@ class TushareMetricCapture(BaseModel):
     capture_artifact_id: str
     row_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     metrics: tuple[TushareMetric, ...]
+    metric_definition_hashes: dict[str, str] = Field(
+        default_factory=dict, exclude_if=lambda value: not value,
+    )
     source_group: Literal["TUSHARE"] = "TUSHARE"
     source_class: Literal["SECONDARY_STRUCTURED"] = "SECONDARY_STRUCTURED"
     publication_time_precision: Literal["UNKNOWN"] = "UNKNOWN"
@@ -62,6 +71,14 @@ class TushareMetricCapture(BaseModel):
     def unique_metrics(self) -> TushareMetricCapture:
         if len({item.metric for item in self.metrics}) != len(self.metrics):
             raise ValueError("Metric capture contains duplicate fields")
+        expected = {
+            item.metric: tushare_metric_definition(self.endpoint, item.metric).definition_hash
+            for item in self.metrics
+        }
+        if (
+            self.schema_version == "tushare-metric-capture-v2" or self.metric_definition_hashes
+        ) and self.metric_definition_hashes != expected:
+            raise ValueError("Metric capture definition versions differ from registered semantics")
         return self
 
     @property
@@ -164,6 +181,11 @@ class TushareReferenceProvider(TushareStructuredProvider):
         endpoint = result["request"]["endpoint"]
         fields = normalize_tushare_metrics(endpoint, row)
         capture = TushareMetricCapture(
+            schema_version="tushare-metric-capture-v2",
+            metric_definition_hashes={
+                item.metric: tushare_metric_definition(endpoint, item.metric).definition_hash
+                for item in fields
+            },
             endpoint=endpoint, subject_id=subject,
             period=str(row.get("trade_date") or row.get("quarter") or row.get("month")),
             available_to_system_at=snapshot.available_to_system_at,
@@ -267,6 +289,7 @@ def normalize_tushare_metrics(endpoint: str, row: dict[str, Any]) -> tuple[Tusha
         else:
             unit = "PERCENT" if key.endswith(("_yoy", "_mom")) else "INDEX"
             basis = "YTD" if key.endswith("_accu") else "MONTH"
+        validate_tushare_metric_semantics(endpoint, key, unit=unit, period_basis=basis)
         value = None if raw is None else _decimal(raw) * multiplier
         fields.append(TushareMetric(metric=key, value=value, unit=unit, period_basis=basis))
     return tuple(sorted(fields, key=lambda item: item.metric))

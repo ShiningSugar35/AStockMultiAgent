@@ -8,16 +8,19 @@ not exist and cannot create a buy/sell decision. Missing checks stay explicit.
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import datetime, time
 from enum import StrEnum
+from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
 from pydantic import AwareDatetime, Field, model_validator
 
+from astock.core.dataset_contracts import DatasetAssessment, DatasetStatus, assess_enumeration
 from astock.core.errors import AStockError
 from astock.core.object_store import ObjectStore
+from astock.core.project_root import resolve_project_root
 from astock.core.state import StateStore
 from astock.investor_orchestration.canonical_state import normalized_instrument
 from astock.investor_orchestration.models import (
@@ -35,8 +38,12 @@ from astock.investor_orchestration.regime_reference_views import CanonicalRegime
 from astock.investor_orchestration.scheduled_market_views import ScheduledIntradayViews
 from astock.investor_orchestration.store import InvestorOrchestrationStore
 from astock.investor_orchestration.utils import content_hash, utc_now
+from astock.market_data.official_calendar import (
+    latest_expected_daily_close,
+    load_official_trading_calendar,
+)
 from astock.monitoring.news import replay_news_search
-from astock.schemas import DisclosureCategory, DisclosureSearchBatch, FetchStatus
+from astock.schemas import DisclosureCategory, DisclosureSearchBatch, FetchStatus, Market
 from astock.schemas.institutional_research import MarketPriceAnchor
 from astock.schemas.reference_data import DailyBarObservation, DatasetReleaseManifest
 
@@ -150,6 +157,9 @@ class ScheduledFamilyCheck(StrictModel):
     status: Literal["CHECKED", "BOUNDED_LEADS", "MISSING", "STALE", "INCOMPLETE", "INVALID"]
     source_revisions: dict[str, str] = Field(default_factory=dict)
     finding_count: int = Field(default=0, ge=0)
+    dataset_assessment: DatasetAssessment | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     checked_through: AwareDatetime | None = None
     reason: str | None = None
 
@@ -248,6 +258,10 @@ class ScheduledInputCoverageService:
         self.state = StateStore(store.path)
         self.objects = objects or ObjectStore(store.path.parent / "objects" / "sha256")
         self.verifier = RegisteredOutputVerifier(store, self.objects)
+        self.calendar = load_official_trading_calendar(
+            resolve_project_root(module_file=Path(__file__))
+            / "configs" / "official_trading_calendar.yaml"
+        )
         self.views = CanonicalRegimeReferenceViews(self.state, self.objects)
 
     def build(self, request: ScheduledInputAuditRequest) -> ScheduledInputCoverageReport:
@@ -764,20 +778,51 @@ class ScheduledInputCoverageService:
             observed_times.append(observed_at)
 
         latest = max(observed_times)
-        if (
-            request.as_of - latest
-        ).total_seconds() > self.policy.maximum_price_age_seconds[request.window]:
+        expected_close = latest_expected_daily_close(
+            self.calendar, Market(expected_identity.split(":")[0]), request.as_of,
+        ) if not intraday_refs else None
+        local_day = request.as_of.astimezone(ZoneInfo("Asia/Shanghai")).date()
+        closed_day = not intraday_refs and self.calendar.open_dates(
+            Market(expected_identity.split(":")[0]), local_day, local_day,
+        ) == ()
+        before_open = (
+            request.window is ScheduledWindow.PRE_OPEN
+            and request.as_of.astimezone(ZoneInfo("Asia/Shanghai")).time() < time(9, 30)
+        )
+        unchanged_closed_session = (
+            (closed_day or before_open) and expected_close is not None and latest == expected_close
+        )
+        stale = (
+            (expected_close is not None and latest < expected_close)
+            or (
+                not unchanged_closed_session
+                and (request.as_of - latest).total_seconds()
+                > self.policy.maximum_price_age_seconds[request.window]
+            )
+        )
+        assessment = DatasetAssessment(
+            contract_id="market.current_price", checked_at=request.as_of,
+            status=DatasetStatus.STALE if stale else DatasetStatus.FRESH,
+            received_count=1, expected_count=1,
+            observed_period=latest.isoformat(),
+            expected_period=expected_close.isoformat() if expected_close else None,
+            reason="LATEST_COMPLETED_EXCHANGE_SESSION" if expected_close else "BOUNDED_PRICE_AGE",
+            # The enclosing family receipt already binds the exact source hashes.
+        )
+        if stale:
             return ScheduledFamilyCheck(
                 family=family,
                 status="STALE",
                 source_revisions=sources,
                 reason="MARKET_OBSERVATION_EXPIRED",
+                dataset_assessment=assessment,
             )
         return ScheduledFamilyCheck(
             family=family,
             status="CHECKED",
             source_revisions=sources,
             checked_through=latest,
+            dataset_assessment=assessment,
         )
 
     def _news(
@@ -843,6 +888,51 @@ class ScheduledInputCoverageService:
             checked_through=request.interval_end,
         )
 
+    @staticmethod
+    def _validate_disclosure_raw(raw: object, batch: DisclosureSearchBatch) -> None:
+        if not isinstance(raw, dict) or not isinstance(raw.get("announcements"), list):
+            raise ValueError("disclosure response is not an enumerated announcement list")
+        if any(
+            not isinstance(item, dict)
+            or "announcementId" not in item
+            or str(item.get("secCode")) != batch.request.symbol
+            for item in raw["announcements"]
+        ):
+            raise ValueError("disclosure raw rows are malformed or belong to another issuer")
+        raw_ids = {str(item["announcementId"]) for item in raw["announcements"]}
+        actual_ids = {item.announcement_id for item in batch.announcements}
+        raw_total = raw.get("totalAnnouncement", raw.get("totalRecordNum"))
+        if not (
+            type(raw_total) is int
+            or (isinstance(raw_total, str) and raw_total.isascii() and raw_total.isdecimal())
+        ):
+            raise ValueError("disclosure raw response lacks an exact integer total count")
+        if int(raw_total) != batch.total_count or int(raw_total) < 0:
+            raise ValueError("disclosure raw and typed total counts differ")
+        raw_more = raw.get("hasMore")
+        if type(raw_more) is bool:
+            terminal_more = raw_more
+        elif isinstance(raw_more, str) and raw_more in {"true", "false"}:
+            terminal_more = raw_more == "true"
+        else:
+            raise ValueError("disclosure response lacks an explicit terminal marker")
+        if terminal_more != batch.has_more:
+            raise ValueError("disclosure raw and typed terminal markers differ")
+        from astock.core.hashing import content_hash as canonical_content_hash
+
+        expected_id = canonical_content_hash(
+            {
+                "provider_id": batch.provider_id,
+                "request": batch.request,
+                "announcement_ids": [item.announcement_id for item in batch.announcements],
+                "resolution_snapshot_ids": batch.resolution_snapshot_ids,
+            }
+        )
+        if batch.provider_id != "cninfo-disclosures" or expected_id != batch.batch_id:
+            raise ValueError("disclosure batch identity does not match its captured scope")
+        if raw_ids != actual_ids or len(raw_ids) != len(raw["announcements"]):
+            raise ValueError("disclosure batch does not match its raw announcement identities")
+
     def _disclosures(self, request: ScheduledInputAuditRequest) -> ScheduledFamilyCheck:
         family = ScheduledInputFamily.DISCLOSURES
         if not request.disclosure_batch_artifact_ids:
@@ -863,12 +953,18 @@ class ScheduledInputCoverageService:
                 or snapshot.source_id != "cninfo-disclosures:index"
                 or snapshot.fetch_status is not FetchStatus.SUCCEEDED
                 or snapshot.available_to_system_at > request.as_of
+                or snapshot.fetched_at > snapshot.available_to_system_at
             ):
                 raise ValueError("official disclosure raw capture is invalid")
             if urlparse(snapshot.source_url).hostname not in {"www.cninfo.com.cn", "cninfo.com.cn"}:
                 raise ValueError("disclosure raw source is not official")
+            if snapshot.fetched_at < request.interval_end:
+                return ScheduledFamilyCheck(
+                    family=family, status="INCOMPLETE", source_revisions=sources,
+                    reason="DISCLOSURE_CAPTURE_PRECEDES_INTERVAL_END",
+                )
             if (
-                request.as_of - snapshot.available_to_system_at
+                request.as_of - snapshot.fetched_at
             ).total_seconds() > self.policy.maximum_search_age_seconds:
                 return ScheduledFamilyCheck(
                     family=family,
@@ -877,41 +973,7 @@ class ScheduledInputCoverageService:
                     reason="DISCLOSURE_CHECK_EXPIRED",
                 )
             raw = json.loads(self.objects.get_bytes(snapshot.object_sha256))
-            if not isinstance(raw, dict) or not isinstance(raw.get("announcements"), list):
-                raise ValueError("disclosure response is not an enumerated announcement list")
-            if any(
-                not isinstance(item, dict)
-                or "announcementId" not in item
-                or str(item.get("secCode")) != batch.request.symbol
-                for item in raw["announcements"]
-            ):
-                raise ValueError("disclosure raw rows are malformed or belong to another issuer")
-            raw_ids = {str(item["announcementId"]) for item in raw["announcements"]}
-            actual_ids = {item.announcement_id for item in batch.announcements}
-            raw_total = raw.get("totalAnnouncement", raw.get("totalRecordNum"))
-            if raw_total is None or isinstance(raw_total, bool):
-                raise ValueError("disclosure raw response lacks an explicit total count")
-            if int(raw_total) != batch.total_count or int(raw_total) < 0:
-                raise ValueError("disclosure raw and typed total counts differ")
-            raw_more = raw.get("hasMore")
-            if raw_more not in (True, False, "true", "false"):
-                raise ValueError("disclosure response lacks an explicit terminal marker")
-            if (str(raw_more).lower() == "true") != batch.has_more:
-                raise ValueError("disclosure raw and typed terminal markers differ")
-            from astock.core.hashing import content_hash as canonical_content_hash
-
-            expected_id = canonical_content_hash(
-                {
-                    "provider_id": batch.provider_id,
-                    "request": batch.request,
-                    "announcement_ids": [item.announcement_id for item in batch.announcements],
-                    "resolution_snapshot_ids": batch.resolution_snapshot_ids,
-                }
-            )
-            if batch.provider_id != "cninfo-disclosures" or expected_id != batch.batch_id:
-                raise ValueError("disclosure batch identity does not match its captured scope")
-            if raw_ids != actual_ids or len(raw_ids) != len(raw["announcements"]):
-                raise ValueError("disclosure batch does not match its raw announcement identities")
+            self._validate_disclosure_raw(raw, batch)
             if snapshot.object_sha256 not in record["input_hashes"]:
                 raise ValueError("disclosure batch lacks raw-input lineage")
             sources[batch.raw_snapshot_id] = snapshot.object_sha256
@@ -960,6 +1022,11 @@ class ScheduledInputCoverageService:
                 status="INCOMPLETE",
                 source_revisions=sources,
                 reason="DISCLOSURE_PAGINATION_INCOMPLETE",
+                dataset_assessment=assess_enumeration(
+                    checked_at=request.as_of, interval_end=request.interval_end,
+                    expected_count=first.total_count, received_count=len(set(ids)),
+                    complete=False, source_revisions={},
+                ),
             )
         return ScheduledFamilyCheck(
             family=family,
@@ -967,6 +1034,11 @@ class ScheduledInputCoverageService:
             source_revisions=sources,
             finding_count=len(ids),
             checked_through=request.interval_end,
+            dataset_assessment=assess_enumeration(
+                checked_at=request.as_of, interval_end=request.interval_end,
+                expected_count=first.total_count, received_count=len(ids),
+                complete=True, source_revisions={},
+            ),
         )
 
     def _policies(self, request: ScheduledInputAuditRequest) -> ScheduledFamilyCheck:

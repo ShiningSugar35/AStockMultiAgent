@@ -263,6 +263,7 @@ def _request(
     *,
     market: Market = Market.XSHG,
     symbol: str = "600519",
+    qty: int = 100,
     limit_price_fen: int = 1000,
     validity: PaperOrderValidity = PaperOrderValidity.DAY,
     requested_at: datetime = NOW,
@@ -272,7 +273,7 @@ def _request(
             market=market,
             symbol=symbol,
             side=OrderSide.BUY,
-            qty=100,
+            qty=qty,
             limit_price_fen=limit_price_fen,
             validity=validity,
             calendar_release_id="1" * 64,
@@ -280,7 +281,7 @@ def _request(
             daily_release_id="3" * 64,
             fee_rule_version="cn-a-share-paper-2026-07-13",
         ),
-        f"place-{market.value}-{symbol}-{limit_price_fen}-{validity.value}",
+        f"place-{market.value}-{symbol}-{qty}-{limit_price_fen}-{validity.value}",
         requested_at=requested_at,
     )
 
@@ -644,6 +645,48 @@ def test_etf_confirmed_order_is_idempotent_and_freezes_independent_execution_pol
         )
 
 
+def test_legacy_board_classification_does_not_authorize_a_quantity():
+    from astock.paper_trading.operation import PaperBoardRule, PaperTradingRuleBook
+
+    board = PaperBoardRule(Market.XSHG, "STAR", ("688",), date(2020, 1, 1), 5, ())
+    rules = PaperTradingRuleBook("classification-only", date(2020, 1, 1), (), (board,))
+    assert rules.board_rule(market=Market.XSHG, symbol="688001", trade_date=NOW.date()) == board
+    with pytest.raises(PolicyError, match="lacks explicit declaration quantities"):
+        rules.stock_unit(Market.XSHG, "688001", NOW)
+
+
+def test_quantity_extension_reuses_registered_price_classification_bytes(state, object_store):
+    from astock.paper_trading.operation import PaperBoardRule, PaperTradingRuleBook
+    from astock.research.trading_classification import TradingClassificationService
+
+    version = "previously-registered"
+    artifact_id = f"TradingClassificationRuleBook:{version}"
+    source = "https://www.sse.com.cn/"
+    original = object_store.put_json({
+        "schema_version": "trading-classification-rulebook-v1", "rule_version": version,
+        "price_limit_rules": [],
+        "board_rules": [{
+            "market": "XSHG", "board": "STAR", "symbol_prefixes": ["688"],
+            "effective_from": "2020-01-01", "no_fixed_price_limit_first_n_sessions": 5,
+            "source_urls": [source],
+        }],
+    })
+    state.register_artifact(
+        artifact_id=artifact_id, artifact_type="TradingClassificationRuleBook",
+        schema_version="trading-classification-rulebook-v1", object_hash=original.sha256,
+        input_hashes=[],
+    )
+    board = PaperBoardRule(
+        Market.XSHG, "STAR", ("688",), date(2020, 1, 1), 5, (source,),
+        minimum_quantity=200, quantity_step=1, limit_maximum=100_000, market_maximum=50_000,
+    )
+    rulebook = PaperTradingRuleBook(version, board.effective_from, (), (board,))
+    service = TradingClassificationService(state, object_store, trading_rules=rulebook)
+    assert service._freeze_rulebook(NOW) == artifact_id
+    stored = state.artifact_record(artifact_id)
+    assert stored is not None and stored["object_hash"] == original.sha256
+
+
 def test_stock_order_binding_keeps_historical_100_share_fen_t1_contract(
     state: StateStore, object_store: ObjectStore
 ) -> None:
@@ -662,6 +705,43 @@ def test_stock_order_binding_keeps_historical_100_share_fen_t1_contract(
             (order.order_id,),
         ).fetchone()
     assert tuple(binding) == ("STOCK", 100, 100, 10, "T1", None)
+
+
+@pytest.mark.parametrize(("symbol", "quantity"), [("688001", 199), ("600519", 101)])
+def test_confirmed_invalid_declaration_reserves_nothing(state, object_store, symbol, quantity):
+    service, ledger = _service(state, object_store)
+    request = _request(symbol=symbol, qty=quantity)
+    with pytest.raises(PolicyError, match="declaration quantity"):
+        service.execute(request, _confirmation(request))
+    assert ledger.open_orders("paper") == []
+
+
+def test_star_replay_consumes_frozen_declaration_and_rejects_corruption(
+    state, object_store, tmp_path,
+):
+    from astock.market_data.storage import CanonicalMarketStore
+    from astock.paper_trading.replay import PaperReplayService
+    from astock.schemas.market import BarRequest
+
+    service, ledger = _service(state, object_store)
+    request = _request(symbol="688001", qty=201)
+    service.execute(request, _confirmation(request))
+    order, = ledger.open_orders("paper")
+    with state.connect() as connection:
+        binding = dict(connection.execute(
+            "SELECT * FROM paper_order_rule_binding WHERE order_id=?", (order.order_id,),
+        ).fetchone())
+    store = CanonicalMarketStore(tmp_path / "market", tmp_path / "manifests")
+    replay = PaperReplayService(ledger, store)
+    bar = BarRequest(
+        market=Market.XSHG, symbol="688001", requested_start=NOW, requested_end=NOW,
+    )
+    assert replay._execution_units(bar, order, binding) == (1, 10, False)
+    assert binding["execution_policy_hash"] is None
+    version = binding["trading_rule_version"].split("+unit-v2:")[0]
+    binding["trading_rule_version"] = version + "+unit-v2:" + "f"*64
+    with pytest.raises(PolicyError, match="unavailable"):
+        replay._execution_units(bar, order, binding)
 
 
 def test_sell_order_rejects_cross_market_symbol_identity_before_reserving_position(
@@ -704,7 +784,7 @@ def test_sell_order_rejects_cross_market_symbol_identity_before_reserving_positi
         "cross-market-same-symbol-sell",
     )
 
-    with pytest.raises(PolicyError, match="position instrument identity"):
+    with pytest.raises(PolicyError, match="effective-dated board-code rule"):
         service.execute(cross_market_sell, _confirmation(cross_market_sell))
 
     assert ledger.status("paper")["positions"][0]["qty_available"] == 100
@@ -936,9 +1016,10 @@ def test_board_price_limit_boundaries(
     rejected: int,
 ) -> None:
     service, ledger = _service(state, object_store)
-    allowed = _request(market=market, symbol=symbol, limit_price_fen=accepted)
+    qty = 201 if symbol == "688001" else 100
+    allowed = _request(market=market, symbol=symbol, limit_price_fen=accepted, qty=qty)
     service.execute(allowed, _confirmation(allowed))
-    blocked = _request(market=market, symbol=symbol, limit_price_fen=rejected)
+    blocked = _request(market=market, symbol=symbol, limit_price_fen=rejected, qty=qty)
     with pytest.raises(PolicyError, match="price band"):
         service.execute(blocked, _confirmation(blocked))
 
@@ -1060,18 +1141,28 @@ def test_day_expiry_releases_cash_and_gtc_is_disabled(
     assert ledger.get_order(day_order_id).status.value == "EXPIRED"
 
 
+@pytest.mark.parametrize("damaged_object", ["request", "stock_declaration_unit"])
 def test_recover_detects_object_corruption_before_expiring_orders(
-    state: StateStore, object_store: ObjectStore
+    state: StateStore, object_store: ObjectStore, damaged_object: str,
 ) -> None:
     morning, ledger = _service(state, object_store)
     day = _request()
     morning.execute(day, _confirmation(day))
     order = ledger.open_orders("paper")[0]
     with state.connect() as connection:
-        object_hash = connection.execute(
-            "SELECT request_object_hash FROM paper_operation_request WHERE operation_id=?",
-            (day.operation_id,),
-        ).fetchone()[0]
+        if damaged_object == "stock_declaration_unit":
+            version, policy_version, policy_hash = connection.execute(
+                "SELECT trading_rule_version,execution_policy_rule_version,execution_policy_hash "
+                "FROM paper_order_rule_binding WHERE order_id=?", (order.order_id,),
+            ).fetchone()
+            assert policy_version is None and policy_hash is None
+            object_hash = version.split("+unit-v2:")[1]
+        else:
+            object_hash = connection.execute(
+                "SELECT request_object_hash FROM paper_operation_request WHERE operation_id=?",
+                (day.operation_id,),
+            ).fetchone()[0]
+    assert object_store.verify(object_hash)
     object_store.path_for(object_hash).write_bytes(b"corrupt")
 
     after_close = datetime(2026, 7, 20, 15, 1, tzinfo=SHANGHAI)
@@ -1092,6 +1183,10 @@ def test_recover_detects_object_corruption_before_expiring_orders(
     result = recovery_service.execute(recover, _confirmation(recover)).result
     assert result["status"] == "CORRUPT"
     assert result["expired_order_count"] == 0
+    if damaged_object == "stock_declaration_unit":
+        issues = result["issues"]
+        assert isinstance(issues, list)
+        assert f"OBJECT_CORRUPT:stock_declaration_unit:{order.order_id}" in issues
     assert ledger.get_order(order.order_id).status is not None
     assert ledger.get_order(order.order_id).status.value == "ACCEPTED"
 

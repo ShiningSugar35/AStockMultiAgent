@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import sqlite3
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import Literal
+from zoneinfo import ZoneInfo
 
 import numpy as np
 
@@ -21,6 +23,8 @@ from astock.portfolio.allocation import (
     validate_allocation,
 )
 from astock.portfolio.analytics import AlignedPortfolioData
+from astock.portfolio.discrete import TradeLeg, solve_discrete
+from astock.schemas import InstrumentType, Market, ReplayFeeSchedule
 from astock.schemas.knowledge import PositionAction
 from astock.schemas.portfolio import (
     PortfolioAllocationConstraints,
@@ -29,6 +33,7 @@ from astock.schemas.portfolio import (
     PortfolioConstructionRequest,
 )
 from astock.schemas.portfolio_decision import (
+    InstrumentTradingUnitRule,
     PortfolioImplementationAssessment,
     PortfolioTransitionRequest,
     PositionTargetBand,
@@ -123,37 +128,48 @@ def _observed_weights(
     return tuple(actual_weights[symbol] for symbol in sorted(actual_weights))
 
 
-def _project_bands(
+def _trade_legs(
     account: _Account, request: PortfolioTransitionRequest, bands: list[PositionTargetBand],
-    prices: dict[str, int],
-) -> tuple[dict[str, int], tuple[float, ...]]:
-    quantities: dict[str, int] = {}
-    assert request.portfolio_nav_fen is not None
-    for band in bands:
-        symbol = band.instrument_id.split(":", 1)[1]
-        current = request.current_quantities[symbol]
-        if band.action is PositionAction.HOLD:
-            chosen = current
-        elif band.target_quantity_min is None or band.target_quantity_max is None:
-            raise _MissingProof("EXACT_LOT_PROJECTION_UNAVAILABLE:" + symbol)
-        else:
-            # Existing band endpoint makes the smallest necessary trade. Never
-            # invent a finer lot, a fill price, an order, or an execution approval.
-            chosen = (band.target_quantity_min if band.action is PositionAction.ADD
-                      else band.target_quantity_max)
-        if chosen < current:
-            position = account.positions.get(band.instrument_id)
-            available = position.available_quantity if position is not None else None
-            if available is None:
-                raise _MissingProof("SETTLEMENT_AVAILABILITY_UNKNOWN:" + symbol)
-            if current-chosen > available:
-                raise _MissingProof("T1_AVAILABLE_QUANTITY_EXCEEDED:" + symbol)
-        quantities[symbol] = chosen
-    weights = tuple(
-        quantities[symbol]*prices[symbol]/request.portfolio_nav_fen
-        for symbol in sorted(quantities)
-    )
-    return quantities, weights
+    prices: dict[str, int], rules: dict[str, InstrumentTradingUnitRule],
+    fees: ReplayFeeSchedule, context: AllocationContext,
+) -> list[TradeLeg]:
+    legs = []
+    for index, band in enumerate(bands):
+        market, symbol = band.instrument_id.split(":", 1)
+        held = request.current_quantities[symbol]
+        sign = 0 if band.action is PositionAction.HOLD else (
+            1 if band.action is PositionAction.ADD else -1
+        )
+        choices = [range(1)]
+        if sign:
+            available = None
+            rule = rules.get(symbol)
+            if rule is None or band.target_quantity_min is None or band.target_quantity_max is None:
+                raise _MissingProof("EXACT_LOT_PROJECTION_UNAVAILABLE:" + symbol)
+            trade_date = request.intent.as_of.astimezone(ZoneInfo("Asia/Shanghai")).date()
+            if (rule.instrument_type is not InstrumentType.STOCK or Market(market)
+                    not in fees.applicable_markets or trade_date < fees.effective_from):
+                raise _MissingProof("INSTRUMENT_FEE_SCHEDULE_UNAVAILABLE:" + symbol)
+            deltas = (abs(band.target_quantity_min-held), abs(band.target_quantity_max-held))
+            lower, upper = min(deltas), max(deltas)
+            if sign < 0:
+                position = account.positions.get(band.instrument_id)
+                available = position.available_quantity if position else None
+                if available is None:
+                    raise _MissingProof("SETTLEMENT_AVAILABILITY_UNKNOWN:" + symbol)
+                upper = min(upper, int(available))
+                if upper < lower:
+                    raise _MissingProof("T1_AVAILABLE_QUANTITY_EXCEEDED:" + symbol)
+            choices = rule.quantity_ranges(sell=sign < 0, balance=held, lower=lower, upper=upper)
+            if sign < 0 and available is not None and int(available) != held:
+                choices = [values for values in choices if rule.quantity_ranges(
+                    sell=True, balance=int(available), lower=values.start, upper=values.start,
+                )]
+            if not choices:
+                raise _MissingProof("NO_LEGAL_DECLARATION_IN_BAND:" + symbol)
+        legs.append(TradeLeg(symbol, held, prices[symbol], sign, tuple(choices),
+                             band.target_weight_mid, context.one_way_costs[index]))
+    return legs
 
 
 def _context(
@@ -209,6 +225,8 @@ def assess_transition_implementation(
     aligned: AlignedPortfolioData, bands: list[PositionTargetBand], prices: dict[str, int],
     current_weights: dict[str, float], target_weights: dict[str, float],
     *, max_total: float, max_single: float, max_group: float,
+    rules: dict[str, InstrumentTradingUnitRule], fees: ReplayFeeSchedule,
+    solver_policy: dict[str, float], check_risk: Callable[[dict[str, float]], None],
     return_basis: ReturnBasis = "PRICE_ONLY",
 ) -> PortfolioImplementationAssessment:
     """Called by the real transition exit, after its bands, lot rounding and cost checks."""
@@ -224,7 +242,6 @@ def assess_transition_implementation(
         account = _account(state, objects, request)
         original_request = _construction_request(state, objects, construction)
         observed = _observed_weights(account, request, bands, prices, current_weights)
-        quantities, projected = _project_bands(account, request, bands, prices)
         target = tuple(target_weights.get(key, 0) for key in aligned.company_ids)
         context = _context(
             original_request, request, aligned, observed, target,
@@ -238,18 +255,82 @@ def assess_transition_implementation(
         )
         if not baseline.weights:
             return declined("ORIGINAL_TARGET_VIOLATES_CURRENT_CONSTRAINTS", status="INFEASIBLE")
-        result = revalidate_implementation(
-            context, baseline, projected, observed_current_weights=observed,
-        )
+        assert request.portfolio_nav_fen is not None
+        nav = request.portfolio_nav_fen
+        cash = int(account.cash_cny * 100)
+        legs = _trade_legs(account, request, bands, prices, rules, fees, context)
+
+        def verify(candidate: dict[str, int]):
+            weights = []
+            cost = 0
+            spent = 0
+            for leg in legs:
+                delta = candidate[leg.symbol] - leg.held
+                if delta != leg.sign*abs(delta) or not any(
+                    abs(delta) in values for values in leg.choices
+                ):
+                    invalid = replace(baseline, weights=(), reason_codes=("ILLEGAL_DECLARATION",))
+                    return invalid, None
+                fee = leg.cost(delta, fees)
+                if delta < 0 and fee > abs(delta)*leg.price:
+                    invalid = replace(baseline, weights=(), reason_codes=("FEES_EXCEED_PROCEEDS",))
+                    return invalid, None
+                cost += fee
+                spent += delta*leg.price
+                weights.append(candidate[leg.symbol]*leg.price/nav)
+            result = revalidate_implementation(
+                context, baseline, tuple(weights), observed_current_weights=observed,
+            )
+            if not result.weights:
+                return result, None
+            after = cash-spent-cost
+            if Decimal(after) < Decimal(nav)*Decimal(str(context.min_cash)):
+                return replace(result, weights=(), reason_codes=("CASH_AFTER_FEES",)), None
+            try:
+                check_risk(dict(zip(aligned.company_ids, weights, strict=True)))
+            except ValueError:
+                return replace(result, weights=(), reason_codes=("PROJECTED_RISK_LIMIT",)), None
+            error = sum(abs(weight-leg.target) for weight, leg in zip(weights, legs, strict=True))
+            return replace(result, cash_after_cost=after/nav, one_off_cost_fraction=cost/nav), (
+                error + cost/nav
+            )
+
+        quantities = {
+            leg.symbol: leg.held + leg.sign*min(values.start for values in leg.choices)
+            for leg in legs
+        }
+        result, objective = verify(quantities)
+        comparison = None
+        if request.compare_milp:
+            comparison, incumbent = solve_discrete(
+                legs, context, fees, nav, cash, time_limit=solver_policy["time_limit_seconds"],
+                node_limit=int(solver_policy["node_limit"]),
+                relative_gap=solver_policy["relative_gap"],
+            )
+            selected = "HEURISTIC" if objective is not None else "NONE"
+            reason = comparison.reason
+            score = None
+            if incumbent is not None:
+                alternative, score = verify(incumbent)
+                if score is None:
+                    reason = ",".join(alternative.reason_codes)
+                elif objective is None or score < objective - 1e-12:
+                    quantities, result, selected = incumbent, alternative, "MILP"
+            comparison = comparison.model_copy(update={
+                "heuristic_objective": objective, "objective": score, "feasible": score is not None,
+                "selected_method": selected, "reason": reason,
+            })
         if account.reader.revision_vector()[account.lane.value.lower()] != account.revision:
             return declined("ACCOUNT_REVISION_CHANGED_DURING_ASSESSMENT", status="STALE_CONTEXT")
         if not result.weights:
             return PortfolioImplementationAssessment(
                 status="INFEASIBLE", reason_codes=list(result.reason_codes),
                 account_revision=account.revision, created_at=request.intent.as_of,
+                solver_comparison=comparison,
             )
         return PortfolioImplementationAssessment(
             status="RESEARCH_PROJECTED", projected_quantities=quantities,
+            solver_comparison=comparison,
             projected_weights=dict(zip(aligned.company_ids, result.weights, strict=True)),
             reason_codes=["READ_ONLY_PROJECTION_NOT_EXECUTION_AUTHORIZATION",
                           "REBASED_ACCOUNT_AND_COST_CONTEXT"],

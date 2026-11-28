@@ -29,6 +29,36 @@ release_specs:
     url: https://www.stats.gov.cn/sj/zxfb/202608/t20260831_1965154.html
     parser: regex-v1
     max_age_days: 45
+    publication_calendar:
+      version: nbs-pmi-2026-calendar-v1
+      source_url: https://www.stats.gov.cn/xw/tjxw/tzgg/202512/t20251224_1962137.html
+      valid_from: "2026-01-01T00:00:00+08:00"
+      valid_through: "2026-12-31T23:59:59+08:00"
+      releases:
+        - period: "2026-01"
+          scheduled_at: "2026-01-31T09:30:00+08:00"
+        - period: "2026-02"
+          scheduled_at: "2026-03-04T09:30:00+08:00"
+        - period: "2026-03"
+          scheduled_at: "2026-03-31T09:30:00+08:00"
+        - period: "2026-04"
+          scheduled_at: "2026-04-30T09:30:00+08:00"
+        - period: "2026-05"
+          scheduled_at: "2026-05-31T09:30:00+08:00"
+        - period: "2026-06"
+          scheduled_at: "2026-06-30T09:30:00+08:00"
+        - period: "2026-07"
+          scheduled_at: "2026-07-31T09:30:00+08:00"
+        - period: "2026-08"
+          scheduled_at: "2026-08-31T09:30:00+08:00"
+        - period: "2026-09"
+          scheduled_at: "2026-09-30T09:30:00+08:00"
+        - period: "2026-10"
+          scheduled_at: "2026-10-31T09:30:00+08:00"
+        - period: "2026-11"
+          scheduled_at: "2026-11-30T09:30:00+08:00"
+        - period: "2026-12"
+          scheduled_at: "2026-12-31T09:30:00+08:00"
     regex_observations:
       - series_key: manufacturing_pmi
         pattern: '(?P<period>20\d{2}年\s*\d{1,2}月).*?制造业采购经理指数\s*(?:（\s*PMI\s*）|\(\s*PMI\s*\))?\s*为\s*(?P<value>-?\d+(?:\.\d+)?)\s*%'

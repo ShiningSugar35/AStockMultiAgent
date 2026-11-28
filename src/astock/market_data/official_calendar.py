@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
 
 import yaml
 
@@ -162,6 +163,7 @@ class OfficialTradingCalendarResolver:
             byte_size=ref.byte_size,
             fetch_status=FetchStatus.SUCCEEDED,
             rights_status="PUBLIC_OFFICIAL_NOTICE_RECONSTRUCTED",
+            capture_representation="DERIVED_RECONSTRUCTION",
         )
         self.state.register_snapshot(snapshot)
 
@@ -181,6 +183,27 @@ class OfficialTradingCalendarResolver:
             )
             current += timedelta(days=1)
         return records, snapshot
+
+
+def latest_expected_daily_close(
+    config: OfficialTradingCalendarConfig, exchange: Market, as_of: datetime,
+) -> datetime | None:
+    """Last completed exchange session, including long closures; never a filled price."""
+    if as_of.tzinfo is None or as_of.utcoffset() is None:
+        raise ValueError("daily freshness requires an aware timestamp")
+    shanghai = ZoneInfo("Asia/Shanghai")
+    local = as_of.astimezone(shanghai)
+    end = local.date() if local.time() >= time(15) else local.date() - timedelta(days=1)
+    earliest = end - timedelta(days=31)
+    while end >= earliest:
+        start = max(earliest, date(end.year, 1, 1))
+        sessions = config.open_dates(exchange, start, end)
+        if sessions is None:
+            return None
+        if sessions:
+            return datetime.combine(sessions[-1], time(15), shanghai)
+        end = start - timedelta(days=1)
+    return None
 
 
 def load_official_trading_calendar(path: Path) -> OfficialTradingCalendarConfig:

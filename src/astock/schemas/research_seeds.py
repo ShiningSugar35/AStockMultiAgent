@@ -157,6 +157,62 @@ class ResearchSeed(AStockModel):
         return value
 
 
+class SeedLiquidityRank(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    instrument_id: str
+    original_rank: int = Field(ge=1)
+    baseline_rank: int = Field(ge=1)
+    robust_rank: int = Field(ge=1)
+    median_amount_cny: float = Field(ge=0, allow_inf_nan=False)
+    mean_amount_cny: float = Field(ge=0, allow_inf_nan=False)
+    nonzero_ratio: float = Field(ge=0, le=1)
+    liquidity_pass: bool
+    latest_to_median: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    movement: Literal["ENTERED", "LEFT", "RETAINED", "OUTSIDE"]
+
+
+class SeedLiquidityComparison(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    method_version: Literal["seed-liquidity-shadow-v1", "seed-liquidity-shadow-v2"] = (
+        "seed-liquidity-shadow-v1"
+    )
+    status: Literal["PAIRED_DESCRIPTIVE", "NOT_EVALUABLE"]
+    scope: Literal["SNAPSHOT_ELIGIBLE", "FROZEN_SEEDS"]
+    as_of: AwareDatetime
+    release_id: str
+    release_hash: str | None = None
+    baseline_input_hash: str | None = None
+    prior_input_hashes: tuple[str, ...] = ()
+    completed_sessions: dict[str, str] = Field(default_factory=dict)
+    scope_hash: str
+    scope_count: int = Field(ge=0)
+    matched_count: int = Field(ge=0)
+    requested_seats: int = Field(ge=1)
+    reasons: dict[str, int]
+    ranks: list[SeedLiquidityRank] = Field(default_factory=list)
+    metrics: dict[str, float | int | None] = Field(default_factory=dict)
+    comparison_config_hash: str
+    calendar_definition_hash: str | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    session_window_hash: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    baseline_amount_basis: Literal["SEED_SNAPSHOT_SESSION_UNVERIFIED"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    prospective_trial_status: Literal["NOT_APPLICABLE_DESCRIPTIVE_COMPARISON"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    registered_trial_count: Literal[0] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    economic_outcome_status: Literal["NOT_EVALUABLE"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    observed_rule_count: Literal[2] = 2
+    historical_trial_count: None = None
+    recommendation_allowed: Literal[False] = False
+
+
 class ResearchSeedRequest(AStockModel):
     schema_version: str = "research-seed-request-v1"
     as_of: AwareDatetime
@@ -180,6 +236,9 @@ class ResearchSeedRequest(AStockModel):
     minimum_float_market_cap_cny: float = Field(default=2_000_000_000.0, ge=0)
     include_existing_candidates: bool = True
     feature_overlay: FactorPriorityOverlay | None = None
+    liquidity_release_id: str | None = Field(
+        default=None, min_length=1, max_length=160, exclude_if=lambda value: value is None,
+    )
     excluded_company_ids: list[str] = Field(default_factory=list, max_length=5000)
     live: bool = False
 
@@ -207,6 +266,9 @@ class ResearchSeedReport(AStockModel):
     source_snapshot_ids: list[str]
     source_object_hashes: list[str]
     warning_codes: list[str]
+    liquidity_comparison: SeedLiquidityComparison | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     market_coverage_ratios: dict[Market, float] = Field(default_factory=dict)
     universe_coverage_level: UniverseCoverageLevel = UniverseCoverageLevel.UNAVAILABLE
     universe_coverage_proof: UniverseCoverageProof | None = None

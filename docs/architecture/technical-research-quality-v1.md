@@ -45,7 +45,7 @@ CLI：`research-technical-schema`、`research-technical-analyze`。计算不联�
 
 `strategy-validation-run` 在构造评价器前，把完整 Plan、预声明假设、全部候选/窗口和未尝试项写入现有 Artifact Registry；每个实际查询先原子预约，再记录结果。负分、未选中、失败和未执行的候选均保留，不能只保存优胜结果。失败只保存阶段与异常类别，不记录可能含凭据的原始异常。假设未提供时明确 `UNSPECIFIED`；声明时间不构成从未接触历史数据的证明。
 
-成功 run 的同身份重放只核验既有报告和全部尝试，不重新评价；并发同 run 只允许一个 owner。中断状态保持 `INCOMPLETE`。`--recover-recorded` 仅在全部所需查询均已成功冻结且原选择封存仍有效时，重新组合报告，不追加网络、评价或留出集消费；缺一个结果就不能假装恢复完成。原 SQLite/工件登记承担唯一状态，不增加实验数据库或调度器。
+成功 run 的同身份重放只核验既有报告和全部尝试，不重新评价；并发同 run 只允许一个 owner。可捕获的键盘中止保留 `ABORTED` 结果，执行中当前查询同时记录中止。硬退出没有可证终态时保留 `INCOMPLETE`。在决定开展但主动撤回一个冻结方案时，`strategy-validation-run --abandon-before-evaluation` 对新预约写入 `ABANDONED`，所有候选仍为 `NOT_ATTEMPTED`；仅规划或查看方案不会创建试验。`--recover-recorded` 仅在全部所需查询均已成功冻结且原选择封存仍有效时，重新组合报告，不追加网络、评价或留出集消费；缺一个结果就不能假装恢复完成。原 SQLite/工件登记承担唯一状态，不增加实验数据库或调度器。
 
 换手来自实际逐期成交额相对于期初 NAV 的比例，费用/滑点分别保留，不能将费用金额叫作换手。参数稳定性只比较同策略、同训练窗口中预先声明的相邻数值网格及容忍度；未声明网格或容忍度时为未知，不在样本外结果上重新选择“稳定”区间。验证入口为 `test_strategy_validation.py`、`test_selection_seal.py` 和真实 CLI 集成测试；通过数以最近验收回执为准。
 
@@ -60,6 +60,19 @@ CSCV PBO 使用偶数个等长连续块的全部互补半块组合：训练半�
 同一冻结输入已实际对照 purgedcv 1.0.0、ml4t-diagnostic 0.2.1 与 vectorbt 1.2.1。两种标签场景各6折：显式把闭区间终点转为半开终点后，purgedcv与本地CPCV全部一致；固定最大horizon的ml4t在变长标签中多剔除样本。本次数值对照显式使用MEAN作为选择/排名度量：无平局CSCV三者PBO均为2/3；对称平局例分别为本地中性2/3、purgedcv严格负logit的1/3、ml4t首次最大值/排序的1，差异保留。该对照不冒称默认Sharpe度量也已与外部实现逐值相等。DSR本地0.750449、purgedcv0.751257、ml4t统一矩条件后0.834369，审计具体记录自由度、矩估计与null-Sharpe方差/rescaling定义；不强凑同值。论文expected-max-Z（100试验）数值完全一致。vectorbt六组lookback×shares的合成零费用TRAIN逐日净值与实际canonical评价器完全相同；这不验证A股费用、停牌、涨跌停或T+1。最终维持本地可核验统计与执行权威，不引入重复runtime依赖。
 
 研究依据：[Deflated Sharpe Ratio 原文](https://www.davidhbailey.com/dhbpapers/deflated-sharpe.pdf)、[Probability of Backtest Overfitting 原文](https://www.davidhbailey.com/dhbpapers/backtest-prob.pdf)。现有 LRU 证据缓存、工作量/CPU 上限及单一执行语义继续保留。
+
+#### 量化验证入口与数据边界
+
+| 入口 | 样本、特征、标签及血缘 | 选择、留出与输出 |
+| --- | --- | --- |
+| `strategy-market-assemble` | 原始未复权日线、同交易日基准、日历、当时可见证券身份和逐日交易分类。上一日价格修订若晚于下一次决策则拒绝；窗口内公司行动或历史停复牌等证明不足返回 `MISSING_PROOF`。单券结果不给出历史成分、退市覆盖或全市场选股结论。 | 只按请求组装受限 canonical release；注册时保存父哈希和 source snapshot。 |
+| `strategy-validation-plan`、`strategy-validation-diagnose` | 前者只冻结候选、成本、标签跨度和窗口；后者核对已经注册的指定结果窗口，不验证外部回报生产者。 | 不拟合、封存或消费实际留出，不能为历史试验补造 N。 |
+| `strategy-validation-run`（含 standalone） | 可执行版本只用前期收盘信号、扣费/滑点日收益与同期基准；锁定请求、市场 release、query、每日执行和回报工件。真实标签区间到达留出边界时清除训练前缀，OOS 标签不能跨入最终留出。 | 每折训练选择日均净超额，再统一封存所有优胜者。OOS/最终留出读取必须验证完整的经济家族和上海交易日原子声明；更换运行名、基准或版本不能重用相交的留出日期。 |
+| 已登记 run 的 `selection_statistics` | 从所有 `FINAL_TRAIN` 候选执行行核对相同日期后计算日净超额，保留来源 query 哈希。一次 run 的候选数可数，未登记的历史家族总数和有效独立试验数均未知。 | DSR 在缺少独立 N 时留空；CSCV 对实际均值选择规则使用八个连续等长块。在总状态 `INSUFFICIENT_INPUT` 下，一个有足够输入的方法仍能单独报告 `COMPUTED`；单候选对本 run 为 `NOT_APPLICABLE`。这些统计在封存后生成，不回流选参。 |
+| `strategy-validation-cpcv` | 逐证券预测时点、特征可见时点、标签结束与成熟时点、完整固定候选响应；来源/PIT 为调用方声明。 | 上海日截面成组，清除跨标签与 embargo。如有被清空的折显式保留状态。没有模型重拟合、部署 OOS 或账户权限。 |
+| `prospective-trial-register` / `prospective-trials-report` / `prospective-statistics-plan` | 冻结决策时间、输入证据与独立单位。漏斗事件和正式前向观测分别计数。 | 前向计划以官方 A 股开市日计算 purge 和 embargo，盘后及休市日事件映射到下一交易时段。同一独立单位的首个决策至最后事件实际可用时点须完整落在同一侧，跨界单位在该折剔除。日历覆盖不全返回原因且不生成折，样本不足会减少可用折数。该计划不产生回报。实际前向证据仍走现役 shadow 观察和独立准入。 |
+
+2026-11-28 对实际 CLI 发现的 `runtime/state.sqlite` 以只读事务计数。已登记的 canonical market release、experiment run/result、daily execution、selection family session 和 prospective trial record 各为 0（运行回执 `20261128T154724Z-d95466ba`）。这限定于上述六类工件；未登记历史搜索次数未知。当前可选标签/模型实验为 `NOT_EVALUABLE`：缺少已准入日线回放、冻结主策略 OOF/前向输出及可与固定期限净收益比较的真实执行样本。未训练 Triple Barrier、meta-label 或浅 GBDT，未估计投资收益或变更角色权重。
 
 ### WP-65 争议与结果反馈
 

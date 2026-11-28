@@ -1,0 +1,341 @@
+"""Frozen policy and financial counterexamples through the existing research contracts."""
+
+from datetime import date, timedelta
+from decimal import Decimal
+
+import pytest
+from pydantic import ValidationError
+
+from astock.candidates.discovery_features import build_discovery_features
+from astock.evidence.repository import EvidenceRepository
+from astock.schemas.evidence import (
+    Claim,
+    ClaimEvidenceBundle,
+    ClaimEvidenceLink,
+    ClaimStatus,
+    ClaimType,
+    EvidenceRelation,
+    ReviewerStatus,
+)
+from astock.schemas.financial import FinancialFieldCode as Field
+from astock.schemas.financial import FinancialFindingStatus as Status
+from astock.schemas.financial import FinancialIndustryProfile as Industry
+from astock.schemas.financial import FinancialUnit as Unit
+from astock.schemas.financial_sources import FinancialStatementScope as Scope
+from astock.schemas.full_research import IndustryResearchOutcome
+from astock.schemas.policy_transmission import (
+    AttributedExpectation,
+    EvidenceQuote,
+    ObservedLag,
+    OperatingDependency,
+    PolicyEvent,
+    PolicyMeasure,
+    TransmissionLink,
+    contains_complete_statement,
+)
+from astock.schemas.research_team import PolicyRegimeProfile, ResearchRoleOutput
+from tests.unit.test_discovery_features import fact, packet
+from tests.unit.test_research_team import (
+    NOW,
+    _register_acquisition_report,
+    _register_output,
+    _register_typed_component,
+    _service,
+    _typed_role_evidence,
+)
+
+
+def test_mixed_policy_retains_stage_dated_originals_and_issuer_identity(tmp_path):
+    team, state, objects = _service(tmp_path)
+    report, _ = _register_acquisition_report(state, objects, ready=True)
+    plan = team.create_company_plan(company_id="600000", acquisition_report_artifact_id=report)
+    sources = {}
+    for excerpt in (
+        "budget announced", "no receipt observed", "permit requirement enforced", "grant received",
+    ):
+        key = _typed_role_evidence(state, objects, suffix=excerpt)
+        sources[excerpt] = EvidenceQuote(evidence_id=key, excerpt=excerpt)
+    grant = PolicyMeasure(
+        measure="grant", issuer="agency", applies_to="qualifying plants", instrument="FISCAL",
+        tool="subsidy", stage="ANNOUNCED", executor="municipality",
+        events=(PolicyEvent(event="PUBLISHED", occurred_on=NOW.date(),
+                            source=sources["budget announced"]),),
+        counterevidence=(sources["no receipt observed"],),
+        invalidation_condition="expiry before approval",
+    )
+    permit = PolicyMeasure(
+        measure="permit", issuer="regulator", applies_to="plant", instrument="REGULATORY",
+        tool="permit", stage="ENFORCED",
+        events=(PolicyEvent(
+            event="ENFORCEMENT_OBSERVED", source=sources["permit requirement enforced"],
+        ),),
+        invalidation_condition="permit exemption",
+    )
+    profile = PolicyRegimeProfile(
+        company_id="600000", as_of=NOW, measures=(grant, permit), summary="Mixed instruments.",
+        evidence_ids=sorted(c.evidence_id for c in sources.values()),
+    )
+
+    def submit(key, value):
+        _register_typed_component(state, objects, artifact_id=key, component=value)
+        return team.register_role_output(ResearchRoleOutput(
+            plan_id=plan.plan_id, task_id="policy-regime", output_contract="PolicyRegimeProfile",
+            member_artifact_ids=[key], evidence_ids=profile.evidence_ids, summary="Mixed.",
+            readiness_check_results={"POLICY_REGIME": True},
+        ))
+
+    assert submit("mixed-frozen", profile)["status"] == "REGISTERED"
+    _register_output(state, objects, "untyped-policy")
+    with pytest.raises(ValueError, match="POLICY_REGIME must be derived"):
+        team.register_role_output(ResearchRoleOutput(
+            plan_id=plan.plan_id, task_id="policy-regime", output_contract="PolicyRegimeProfile",
+            member_artifact_ids=["untyped-policy"], evidence_ids=profile.evidence_ids,
+            readiness_check_results={"POLICY_REGIME": True}, summary="arbitrary member",
+        ))
+    cash_event = PolicyEvent(
+        event="CASH_RECEIPT_OBSERVED", occurred_on=NOW.date(), validated_claim_id="receipt",
+        source=sources["grant received"],
+    )
+    cash = profile.model_copy(update={"measures": (
+        grant.model_copy(update={"stage": "CASH_RECEIVED", "events": (cash_event,)}),
+    )})
+    with pytest.raises(ValueError, match="validated issuer/measure/date"):
+        submit("missing-receipt", cash)
+    EvidenceRepository(state).register_claim_bundle(ClaimEvidenceBundle(
+        claim=Claim(
+            claim_id="receipt", subject_id="company:600000", predicate="policy.cash_received",
+            object_json={"measure": "grant", "received_on": NOW.date().isoformat()},
+            as_of=NOW, claim_type=ClaimType.FACT, status=ClaimStatus.VALIDATED, confidence=1.0,
+        ),
+        links=[ClaimEvidenceLink(
+            claim_id="receipt", evidence_id=sources["grant received"].evidence_id,
+            relation=EvidenceRelation.SUPPORT, reviewer_status=ReviewerStatus.HUMAN_APPROVED,
+        )],
+    ))
+    assert submit("verified-receipt", cash)["status"] == "REGISTERED"
+    unrelated = cash_event.model_copy(update={"source": sources["budget announced"]})
+    with pytest.raises(ValueError, match="validated issuer/measure/date"):
+        submit("not-receipt", cash.model_copy(update={"measures": (
+            cash.measures[0].model_copy(update={"events": (unrelated,)}),
+        )}))
+    assert permit.funding_source is None and permit.events[0].occurred_on is None
+    with pytest.raises(ValidationError, match="corresponding observation"):
+        PolicyMeasure.model_validate({**grant.model_dump(), "stage": "CASH_RECEIVED"})
+    forged_quote = grant.events[0].source.model_copy(update={"excerpt": "cash received"})
+    event = grant.events[0].model_copy(update={"source": forged_quote})
+    forged_grant = grant.model_copy(update={"events": (event,)})
+    forged = profile.model_copy(update={"measures": (forged_grant,)})
+    with pytest.raises(ValueError, match="absent from the frozen excerpt"):
+        submit("fabricated", forged)
+    with pytest.raises(ValueError, match="company mismatch"):
+        submit("foreign", profile.model_copy(update={"company_id": "000001"}))
+
+
+@pytest.mark.parametrize(
+    ("original", "statement", "expected"),
+    [
+        ("Target 10.50 CNY.", "Target 10.50 CNY.", True),
+        ("Target 10.50 CNY.", "Target 10.", False),
+        ("Target 10.50 CNY.", "50 CNY.", False),
+        ("Target .50 CNY.", "Target .50 CNY.", True),
+        ("Target .50 CNY.", "Target .", False),
+        ("Target .50 CNY.", "50 CNY.", False),
+        ("Target is 10. 2027 follows.", "Target is 10.", True),
+        ("Target is 10. 2027 follows.", "2027 follows.", True),
+        ("Approved.2027 follows.", "2027 follows.", False),
+        ("目标为10。随后复核。", "目标为10。", True),
+        ("We reject the claim that margins will recover.", "margins will recover.", False),
+        ("Margins may temporarily recover.", "Margins recover.", False),
+    ],
+)
+def test_complete_statement_preserves_numbers_and_sentence_edges(original, statement, expected):
+    assert contains_complete_statement(original, statement) is expected
+
+
+def test_business_mix_unknown_lag_and_attributed_forecast_remain_separate(tmp_path):
+    team, state, objects = _service(tmp_path)
+    report, _ = _register_acquisition_report(state, objects, ready=True)
+    plan = team.create_company_plan(company_id="600000", acquisition_report_artifact_id=report)
+    def source(text):
+        key = _typed_role_evidence(state, objects, suffix=text)
+        return EvidenceQuote(evidence_id=key, excerpt=text)
+    quote = source("Orders have grown.")
+    other = source("Returns also grew.")
+    statement = "Our 2027 scenario targets 10.50 CNY at year-end 2027."
+    signed = source("Author: Analyst A. " + statement)
+    observed = TransmissionLink(
+        driver="orders", business_scope="retail segment", outcome="CASH_FLOW",
+        condition="on customer payment", observation="Returns offset some orders.",
+        status="CONFLICTED", sources=(quote,), counterevidence=(other,),
+    )
+    unknown = TransmissionLink(
+        driver="administered fuel price", business_scope="refinery",
+        condition="depends on purchase and inventory cycle", outcome="COST",
+        observation="segment mix and tax unknown", status="UNKNOWN",
+    )
+    assert unknown.lag is None and not unknown.sources
+    dims = ("demand", "supply_capacity", "inventory", "pricing", "capital_expenditure",
+            "competition", "policy", "technology", "cycle_position", "value_chain_bargaining_power",
+            "valuation_percentile")
+    outcome = IndustryResearchOutcome(
+        industry_id="mixed", industry_score=Decimal("0"), cycle_phase="MIXED",
+        competitive_intensity="UNKNOWN", dimensions=dict.fromkeys(dims, "UNKNOWN"),
+        industry_catalysts=(), industry_risks=(),
+        evidence_ids=(quote.evidence_id, other.evidence_id, signed.evidence_id),
+        peer_set=(), peer_set_exception_reason="market boundary not verified",
+        transmission=(observed, unknown),
+        operating_dependencies=(OperatingDependency(
+            kind="CHANNEL", dependency="wholesale distributor", alternative=None,
+            substitution_constraint="unknown switching cost", source=quote,
+        ),),
+        attributed_expectations=(AttributedExpectation(
+            institution="TEST_EXCHANGE", author="Analyst A", published_on=NOW.date(),
+            forecast_period="2027", forecast_or_opinion=statement,
+            source=signed,
+        ),),
+    )
+    def submit(key, value):
+        _register_typed_component(state, objects, artifact_id=key, component=value)
+        return team.register_role_output(ResearchRoleOutput(
+            plan_id=plan.plan_id, task_id="industry-value-chain",
+            output_contract="IndustryResearchOutcome",
+            member_artifact_ids=[key], evidence_ids=sorted(value.evidence_ids), summary="Mixed.",
+            readiness_check_results={
+                check: False for task in plan.tasks if task.task_id == "industry-value-chain"
+                for check in task.readiness_checks
+            },
+        ))
+    assert submit("attributed", outcome)["status"] == "REGISTERED"
+    forecast = outcome.attributed_expectations[0]
+    with pytest.raises(ValidationError, match="quoted verbatim"):
+        AttributedExpectation.model_validate(
+            {**forecast.model_dump(), "source": other.model_dump()}
+        )
+    with pytest.raises(ValidationError, match="byline"):
+        AttributedExpectation.model_validate({**forecast.model_dump(), "author": "Analyst B"})
+    for change in (
+        {"institution": "Other Publisher"}, {"published_on": NOW.date() + timedelta(days=1)},
+    ):
+        with pytest.raises(ValueError, match="source document|postdates frozen source"):
+            submit("forged-" + next(iter(change)), outcome.model_copy(update={
+                "attributed_expectations": (forecast.model_copy(update=change),),
+            }))
+    clipped = source("We reject the claim that margins will recover in 2027.")
+    claim_words = "margins will recover in 2027."
+    cropped = forecast.model_copy(update={
+        "author": None, "forecast_period": "2027", "forecast_or_opinion": claim_words,
+        "source": clipped.model_copy(update={"excerpt": claim_words}),
+    })
+    with pytest.raises(ValueError, match="cuts a sentence"):
+        submit("cut-negation", outcome.model_copy(update={
+            "evidence_ids": (*outcome.evidence_ids, clipped.evidence_id),
+            "attributed_expectations": (cropped,),
+        }))
+    for key, cut in (
+        ("truncated-price", "Our 2027 scenario targets 10."),
+        ("fraction-as-price", "50 CNY at year-end 2027."),
+    ):
+        partial = forecast.model_copy(update={
+            "author": None, "forecast_or_opinion": cut,
+            "source": signed.model_copy(update={"excerpt": cut}),
+        })
+        with pytest.raises(ValueError, match="cuts a sentence in the frozen source"):
+            submit(key, outcome.model_copy(update={"attributed_expectations": (partial,)}))
+    lag = ObservedLag(
+        validated_claim_id="lag-fact", minimum_days=1, maximum_days=2, sample="observed orders",
+        observation_start=NOW.date(), observation_end=NOW.date() + timedelta(days=1), source=quote,
+    )
+    with pytest.raises(ValueError, match="postdates frozen source"):
+        submit("future-lag", outcome.model_copy(update={
+            "transmission": (observed.model_copy(update={"lag": lag}),),
+        }))
+    past_lag = lag.model_copy(update={"observation_end": NOW.date()})
+    def with_lag(value):
+        return outcome.model_copy(update={
+            "transmission": (observed.model_copy(update={"lag": value}),),
+        })
+    with pytest.raises(ValueError, match="verified sample, dates and day range"):
+        submit("unmeasured", with_lag(past_lag))
+    measured = source("Two contingent orders on 24 August had lags of one and two days.")
+    past_lag = past_lag.model_copy(update={"source": measured})
+    outcome = outcome.model_copy(update={
+        "evidence_ids": (*outcome.evidence_ids, measured.evidence_id),
+    })
+    EvidenceRepository(state).register_claim_bundle(ClaimEvidenceBundle(
+        claim=Claim(
+            claim_id="lag-fact", subject_id="industry:mixed", predicate="industry.transmission_lag",
+            as_of=NOW, claim_type=ClaimType.FACT, status=ClaimStatus.VALIDATED, confidence=1,
+            object_json={
+                "sample": "observed orders", "unit": "DAYS", "minimum_days": 1, "maximum_days": 2,
+                "observation_start": NOW.date().isoformat(),
+                "observation_end": NOW.date().isoformat(),
+                "driver": observed.driver, "outcome": observed.outcome,
+                "business_scope": observed.business_scope,
+            },
+        ),
+        links=[ClaimEvidenceLink(
+            claim_id="lag-fact", evidence_id=measured.evidence_id,
+            relation=EvidenceRelation.SUPPORT, reviewer_status=ReviewerStatus.HUMAN_APPROVED,
+        )],
+    ))
+    assert submit("measured", with_lag(past_lag))["status"] == "REGISTERED"
+    with pytest.raises(ValueError, match="verified sample, dates and day range"):
+        submit("changed-range", with_lag(past_lag.model_copy(update={"maximum_days": 8})))
+    outcome = with_lag(past_lag)
+    assert not outcome.recommendation_peer_coverage_complete()
+    assert {item.evidence_id for item in outcome.citations()} == set(outcome.evidence_ids)
+    with pytest.raises(ValidationError, match="outcome-bound Evidence"):
+        IndustryResearchOutcome.model_validate(
+            {**outcome.model_dump(), "evidence_ids": [quote.evidence_id]}
+        )
+    with pytest.raises(ValidationError):
+        TransmissionLink.model_validate({**observed.model_dump(), "lag": {"maximum_days": 30}})
+    with pytest.raises(ValidationError, match="counterevidence"):
+        TransmissionLink.model_validate({**observed.model_dump(), "counterevidence": []})
+
+
+def test_dso_uses_opening_closing_balances_and_actual_leap_year_days():
+    rows = [
+        fact(Field.ACCOUNTS_RECEIVABLE, 100, 2023, 12),
+        fact(Field.ACCOUNTS_RECEIVABLE, 300, 2024, 12),
+        fact(Field.REVENUE, 1, 2024, 12, unit=Unit.THOUSAND_CNY),
+    ]
+    result = build_discovery_features(
+        company_id="600001", industry_profile=Industry.GENERAL_INDUSTRIAL,
+        business_group_id="equipment", period_end=date(2024, 12, 31),
+        fact_state_version="frozen", facts=rows,
+        scope_by_snapshot_id={str(row.source_snapshot_id): Scope.CONSOLIDATED for row in rows},
+    ).feature("DSO_TTM_DAYS")
+    assert result.value == Decimal("73.2") and result.unit is Unit.DAYS
+    assert result.period_start == date(2024, 1, 1)
+    assert set(result.source_fact_ids) == {row.fact_id for row in rows}
+    parent = build_discovery_features(
+        company_id="600001", industry_profile=Industry.GENERAL_INDUSTRIAL,
+        business_group_id="equipment", period_end=date(2024, 12, 31), fact_state_version="frozen",
+        facts=rows, statement_scope=Scope.PARENT_COMPANY,
+        scope_by_snapshot_id={str(row.source_snapshot_id): Scope.PARENT_COMPANY for row in rows},
+    ).feature("DSO_TTM_DAYS")
+    assert parent.value is None and parent.status is Status.NOT_APPLICABLE
+
+
+def test_interim_dso_and_unsustainable_cash_dividend_are_diagnostics():
+    rows = [
+        fact(Field.ACCOUNTS_RECEIVABLE, 100, 2025, 6),
+        fact(Field.ACCOUNTS_RECEIVABLE, 300),
+        fact(Field.REVENUE, 500, 2025, 12), fact(Field.REVENUE, 200, 2025, 6),
+        fact(Field.REVENUE, 700),
+    ]
+    dso = packet(rows).feature("DSO_TTM_DAYS")
+    assert dso.value == 73 and dso.period_start == date(2025, 7, 1)
+    assert packet(rows[1:]).feature("DSO_TTM_DAYS").status is Status.INSUFFICIENT_DATA
+    bank = packet(rows, industry=Industry.BANK).feature("DSO_TTM_DAYS")
+    assert bank.status is Status.NOT_APPLICABLE
+    for invalid in (-300, -301):
+        modified = [*rows[:-1], fact(Field.REVENUE, invalid)]
+        assert packet(modified).feature("DSO_TTM_DAYS").status is Status.NOT_APPLICABLE
+    wrong_unit = [*rows[:-1], fact(Field.REVENUE, 700, unit=Unit.DAYS)]
+    assert packet(wrong_unit).feature("DSO_TTM_DAYS").value is None
+    for field, amount in ((Field.NET_CASH_OPERATING, 30), (Field.CASH_DIVIDENDS_PAID, 60)):
+        rows.extend([fact(field, amount, 2025, 12), fact(field, 10, 2025, 6), fact(field, 10)])
+    coverage = packet(rows).feature("DIVIDEND_CASH_COVERAGE")
+    assert coverage.value == Decimal("0.5") and coverage.status is Status.CALCULATED

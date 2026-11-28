@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections import Counter
 from collections.abc import Callable
 from contextlib import closing
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, time, timedelta
+from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
-from astock.core.hashing import content_hash
+from astock.core.hashing import canonical_json_bytes, content_hash, sha256_bytes
 from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore
+from astock.market_data.official_calendar import (
+    OfficialTradingCalendarConfig,
+    load_official_trading_calendar,
+)
+from astock.schemas.market import Market
 from astock.schemas.prospective import (
     EndpointRole,
     ProspectiveAllTrialsReport,
@@ -109,6 +117,89 @@ def default_prospective_governance_config(
         purge_horizon_sessions=shadow_policy.final_horizon_days,
         embargo_sessions=5,
         cluster_bootstrap_replicates=shadow_policy.bootstrap_replicates,
+        created_at=created_at,
+    )
+
+
+def diagnose_selection_bias(
+    strategy_returns: dict[str, list[float]],
+    *,
+    effective_independent_trials: float | None = None,
+    return_frequency: str = "UNSPECIFIED",
+    cscv_blocks: int = 8,
+    created_at: datetime,
+    selection_metric: str = "SHARPE",
+    selected_candidate: str | None = None,
+) -> SelectionBiasDiagnostic:
+    if not strategy_returns:
+        raise ValueError("selection-bias diagnostic requires at least one candidate")
+    names = sorted(strategy_returns)
+    selection_count = len(names)
+    observation_counts = {len(strategy_returns[name]) for name in names}
+    observation_count = min(observation_counts) if observation_counts else 0
+    if selected_candidate is not None and selected_candidate not in strategy_returns:
+        raise ValueError("selected candidate is missing from the response panel")
+    # Candidate names are caller data; even a name like "created_at" must bind its returns.
+    method_version = "dsr-cscv-v2"
+    diagnostic_id = "selection-bias:" + sha256_bytes(canonical_json_bytes({
+        "returns": strategy_returns, "method_version": method_version,
+        "independent_trials": effective_independent_trials, "frequency": return_frequency,
+        "cscv_blocks": cscv_blocks, "selection_metric": selection_metric,
+        "selected_candidate": selected_candidate,
+    }))
+    if selection_count == 1:
+        return SelectionBiasDiagnostic(
+            diagnostic_id=diagnostic_id,
+            selection_candidate_count=1,
+            observation_count=observation_count,
+            status=SelectionBiasDiagnosticStatus.NOT_APPLICABLE,
+            method_version=method_version,
+            return_frequency=return_frequency,
+            finding_codes=["NO_REPEATED_MODEL_OR_PARAMETER_SELECTION"],
+            created_at=created_at,
+        )
+    if len(observation_counts) != 1:
+        raise ValueError("selection-bias candidate return series must have equal length")
+    sharpes = {name: sample_sharpe(strategy_returns[name]) for name in names}
+    available = {name: value for name, value in sharpes.items() if value is not None}
+    winner_name = selected_candidate or (
+        max(available, key=lambda name: (available[name], name)) if available else names[0]
+    )
+    # A declared candidate count alone cannot establish independent trials,
+    # full search coverage, or a common return frequency.
+    complete = len(available) == selection_count and return_frequency != "UNSPECIFIED"
+    dsr = deflated_sharpe_probability(
+        strategy_returns[winner_name],
+        selection_candidate_count=selection_count,
+        trial_sharpes=list(available.values()) if complete else None,
+        effective_trial_count=effective_independent_trials,
+    )
+    pbo = cscv_probability_of_backtest_overfitting(
+        [strategy_returns[name] for name in names],
+        block_count=cscv_blocks, metric=selection_metric,
+    )
+    if dsr is None or pbo is None:
+        status = SelectionBiasDiagnosticStatus.INSUFFICIENT_INPUT
+        findings = ["SELECTION_BIAS_DIAGNOSTIC_INSUFFICIENT_INPUT"]
+    else:
+        status = SelectionBiasDiagnosticStatus.COMPUTED
+        findings = ["CSCV_NOT_CHRONOLOGICAL_DEPLOYMENT", "DSR_PBO_DIAGNOSTIC_ONLY"]
+    if effective_independent_trials is None:
+        findings.append("INDEPENDENT_TRIAL_ASSUMPTION_UNSPECIFIED")
+    if return_frequency == "UNSPECIFIED":
+        findings.append("RETURN_FREQUENCY_UNSPECIFIED")
+    return SelectionBiasDiagnostic(
+        diagnostic_id=diagnostic_id,
+        selection_candidate_count=selection_count,
+        observation_count=observation_count,
+        status=status,
+        deflated_sharpe_ratio=dsr,
+        probability_of_backtest_overfitting=pbo,
+        method_version=method_version,
+        effective_independent_trials=effective_independent_trials,
+        return_frequency=return_frequency,
+        cscv_blocks=cscv_blocks,
+        finding_codes=sorted(findings),
         created_at=created_at,
     )
 
@@ -390,13 +481,20 @@ class ProspectiveGovernanceService:
             for row in rows
         ]
         earliest: dict[str, datetime] = {}
+        latest: dict[str, datetime] = {}
         for item in records:
             earliest[item.independence_unit_id] = min(
                 earliest.get(item.independence_unit_id, item.decision_time),
                 item.decision_time,
             )
-        units = sorted(earliest, key=lambda key: (earliest[key], key))
-        folds = self._purged_folds(units, earliest, config)
+            unit = item.independence_unit_id
+            latest[unit] = max(latest.get(unit, item.decision_time),
+                               item.decision_time, item.registered_at)
+        units = sorted(earliest)
+        root = Path(__file__).resolve().parents[3]
+        calendar_path = root / "configs/official_trading_calendar.yaml"
+        calendar = load_official_trading_calendar(calendar_path)
+        folds = self._purged_folds(earliest, latest, config, calendar)
         cluster_sets: dict[TrialClusterType, set[str]] = {kind: set() for kind in TrialClusterType}
         for record in records:
             for kind, values in record.cluster_ids.items():
@@ -408,6 +506,9 @@ class ProspectiveGovernanceService:
             item.endpoint_id for item in config.endpoints if item.role is EndpointRole.DIAGNOSTIC
         )
         findings: set[str] = set()
+        if folds is None:
+            findings.add("OFFICIAL_TRADING_CALENDAR_COVERAGE_UNAVAILABLE")
+            folds = []
         floor = len(units) >= config.minimum_independence_units
         if not floor:
             findings.add("INDEPENDENCE_SAMPLE_FLOOR_NOT_REACHED")
@@ -417,7 +518,10 @@ class ProspectiveGovernanceService:
             {
                 "config": content_hash(config),
                 "events": sorted(item.trial_event_sha256 for item in records),
-                "unit_times": {key: earliest[key].isoformat() for key in units},
+                "unit_times": {key: [earliest[key].isoformat(), latest[key].isoformat()]
+                               for key in units},
+                "calendar_hash": sha256_bytes(calendar_path.read_bytes()),
+                "fold_method": "OFFICIAL_SESSION_UNIT_INTERVAL_EXPANDING_V3",
             }
         )
         plan = ProspectiveStatisticsPlan(
@@ -462,11 +566,16 @@ class ProspectiveGovernanceService:
                 )
             elif str(existing["input_hash"]) != input_hash:
                 raise ValueError("prospective statistics plan identity collision")
+            else:
+                # Replay the first writer's creation time and exact registered bytes.
+                plan = ProspectiveStatisticsPlan.model_validate_json(
+                    self.objects.get_bytes(str(existing["object_hash"]))
+                )
         self.state.register_artifact(
             artifact_id=plan.plan_id,
             artifact_type="ProspectiveStatisticsPlan",
             schema_version=plan.schema_version,
-            object_hash=object_ref.sha256,
+            object_hash=object_ref.sha256 if existing is None else str(existing["object_hash"]),
             input_hashes=[
                 str(config_row["object_hash"]),
                 *sorted(str(row["object_hash"]) for row in rows),
@@ -483,72 +592,10 @@ class ProspectiveGovernanceService:
         cscv_blocks: int = 8,
         created_at: datetime | None = None,
     ) -> SelectionBiasDiagnostic:
-        if not strategy_returns:
-            raise ValueError("selection-bias diagnostic requires at least one candidate")
-        names = sorted(strategy_returns)
-        selection_count = len(names)
-        observation_counts = {len(strategy_returns[name]) for name in names}
-        observation_count = min(observation_counts) if observation_counts else 0
-        timestamp = created_at or self.clock()
-        if selection_count == 1:
-            return SelectionBiasDiagnostic(
-                diagnostic_id="selection-bias:"
-                + content_hash({"candidates": names, "returns": strategy_returns}),
-                selection_candidate_count=1,
-                observation_count=observation_count,
-                status=SelectionBiasDiagnosticStatus.NOT_APPLICABLE,
-                finding_codes=["NO_REPEATED_MODEL_OR_PARAMETER_SELECTION"],
-                created_at=timestamp,
-            )
-        if len(observation_counts) != 1:
-            raise ValueError("selection-bias candidate return series must have equal length")
-        sharpes = {name: sample_sharpe(strategy_returns[name]) for name in names}
-        available = {name: value for name, value in sharpes.items() if value is not None}
-        winner_name = (
-            max(available, key=lambda name: (available[name], name)) if available else names[0]
-        )
-        # A declared candidate count alone cannot establish independent trials,
-        # full search coverage, or a common return frequency.
-        complete = len(available) == selection_count and return_frequency != "UNSPECIFIED"
-        dsr = deflated_sharpe_probability(
-            strategy_returns[winner_name],
-            selection_candidate_count=selection_count,
-            trial_sharpes=list(available.values()) if complete else None,
-            effective_trial_count=effective_independent_trials,
-        )
-        pbo = cscv_probability_of_backtest_overfitting(
-            [strategy_returns[name] for name in names],
-            block_count=cscv_blocks,
-        )
-        if dsr is None or pbo is None:
-            status = SelectionBiasDiagnosticStatus.INSUFFICIENT_INPUT
-            findings = ["SELECTION_BIAS_DIAGNOSTIC_INSUFFICIENT_INPUT"]
-        else:
-            status = SelectionBiasDiagnosticStatus.COMPUTED
-            findings = ["CSCV_NOT_CHRONOLOGICAL_DEPLOYMENT", "DSR_PBO_DIAGNOSTIC_ONLY"]
-        if effective_independent_trials is None:
-            findings.append("INDEPENDENT_TRIAL_ASSUMPTION_UNSPECIFIED")
-        if return_frequency == "UNSPECIFIED":
-            findings.append("RETURN_FREQUENCY_UNSPECIFIED")
-        return SelectionBiasDiagnostic(
-            diagnostic_id="selection-bias:"
-            + content_hash({
-                "candidates": names, "returns": strategy_returns,
-                "independent_trials": effective_independent_trials,
-                "frequency": return_frequency, "cscv_blocks": cscv_blocks,
-                "method_version": "dsr-cscv-v2",
-            }),
-            selection_candidate_count=selection_count,
-            observation_count=observation_count,
-            status=status,
-            deflated_sharpe_ratio=dsr,
-            probability_of_backtest_overfitting=pbo,
-            method_version="dsr-cscv-v2",
-            effective_independent_trials=effective_independent_trials,
-            return_frequency=return_frequency,
-            cscv_blocks=cscv_blocks,
-            finding_codes=sorted(findings),
-            created_at=timestamp,
+        return diagnose_selection_bias(
+            strategy_returns, effective_independent_trials=effective_independent_trials,
+            return_frequency=return_frequency, cscv_blocks=cscv_blocks,
+            created_at=created_at or self.clock(),
         )
 
     def audit(self, artifact_id: str) -> dict[str, Any]:
@@ -626,48 +673,64 @@ class ProspectiveGovernanceService:
             if registered_at.astimezone(UTC) > request.decision_time.astimezone(UTC):
                 raise ValueError("prospective input was registered after the decision time")
 
+    @staticmethod
     def _purged_folds(
-        self,
-        units: list[str],
         earliest: dict[str, datetime],
+        latest: dict[str, datetime],
         config: ProspectiveGovernanceConfig,
-    ) -> list[PurgedFoldDefinition]:
-        if len(units) < config.walk_forward_folds:
+        calendar: OfficialTradingCalendarConfig,
+    ) -> list[PurgedFoldDefinition] | None:
+        if not earliest:
             return []
-        unique_dates = sorted({earliest[unit].date() for unit in units})
-        date_index = {date: index for index, date in enumerate(unique_dates)}
-        boundaries = [
-            round(index * len(units) / config.walk_forward_folds)
-            for index in range(config.walk_forward_folds + 1)
-        ]
+        exchange = ZoneInfo("Asia/Shanghai")
+
+        def session_floor(stamp: datetime) -> date:
+            local = stamp.astimezone(exchange)
+            return local.date() + timedelta(days=int(local.time() > time(15)))
+
+        spans = {
+            unit: (session_floor(earliest[unit]), session_floor(latest[unit]))
+            for unit in sorted(earliest)
+        }
+        first = min(start for start, _ in spans.values())
+        last = max(end for _, end in spans.values())
+        if not calendar.covers(Market.XSHG, first, last):
+            return None
+        # A closed day maps forward. Stop at the actual coverage boundary if the
+        # following year's official schedule has not yet been supplied.
+        upper = min(last + timedelta(days=31), date(max(calendar.years), 12, 31))
+        sessions = calendar.open_dates(Market.XSHG, first, upper)
+        if not sessions or sessions[-1] < last:
+            return None
+        intervals = {unit: (bisect_left(sessions, start), bisect_left(sessions, end))
+                     for unit, (start, end) in spans.items()}
+        starts = sorted({start for start, _ in intervals.values()})
+        warmup = max(bisect_left(starts, starts[0] + config.purge_horizon_sessions + 1),
+                     len(starts) // (config.walk_forward_folds + 1))
+        remaining = len(starts) - warmup
+        count = min(config.walk_forward_folds, remaining)
+        if count <= 0:
+            return []
+        boundaries = [warmup + i * remaining // count for i in range(count + 1)]
         folds: list[PurgedFoldDefinition] = []
-        for fold in range(config.walk_forward_folds):
-            start, end = boundaries[fold], boundaries[fold + 1]
-            test = units[start:end]
-            if not test:
-                continue
-            test_dates = [date_index[earliest[unit].date()] for unit in test]
-            first_test_date = min(test_dates)
-            last_test_date = max(test_dates)
-            purged: set[str] = set()
-            embargoed: set[str] = set()
-            train: set[str] = set(units) - set(test)
-            for unit in list(train):
-                index = date_index[earliest[unit].date()]
-                if first_test_date - config.purge_horizon_sessions <= index < first_test_date:
-                    purged.add(unit)
-                elif last_test_date < index <= last_test_date + config.embargo_sessions:
-                    embargoed.add(unit)
-            train -= purged | embargoed
-            folds.append(
-                PurgedFoldDefinition(
-                    fold_number=fold + 1,
-                    test_independence_unit_ids=sorted(test),
-                    train_independence_unit_ids=sorted(train),
-                    purged_independence_unit_ids=sorted(purged),
-                    embargoed_independence_unit_ids=sorted(embargoed),
-                )
-            )
+        for left, right in zip(boundaries, boundaries[1:], strict=False):
+            first_test, last_test = starts[left], starts[right - 1]
+            train, test, purged, embargoed = [], [], [], []
+            for unit, (start, end) in intervals.items():
+                if end < first_test - config.purge_horizon_sessions:
+                    train.append(unit)
+                elif first_test <= start <= end <= last_test:
+                    test.append(unit)
+                elif start <= last_test:
+                    purged.append(unit)
+                elif start <= last_test + config.embargo_sessions:
+                    embargoed.append(unit)
+            if train and test:
+                folds.append(PurgedFoldDefinition(
+                    fold_number=len(folds) + 1, test_independence_unit_ids=test,
+                    train_independence_unit_ids=train, purged_independence_unit_ids=purged,
+                    embargoed_independence_unit_ids=embargoed,
+                ))
         return folds
 
     def _persist_generic_report(

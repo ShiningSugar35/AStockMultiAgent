@@ -33,6 +33,7 @@ def verified_action_dates(
     end: date,
     as_of: datetime,
     max_bars: int,
+    release_id: str | None = None,
 ) -> tuple[set[date] | None, dict | None]:
     """Only a COMPLETE official-terms release covering the whole span proves absence.
 
@@ -46,11 +47,14 @@ def verified_action_dates(
         CanonicalRegimeReferenceViews,
     )
 
-    row = state.get_market_reference_release(
-        ReferenceDatasetKind.CORPORATE_ACTION.value,
-        instrument_id,
-        as_of=as_of,
-    )
+    view = None
+    if release_id is None:
+        row = state.get_market_reference_release(
+            ReferenceDatasetKind.CORPORATE_ACTION.value, instrument_id, as_of=as_of,
+        )
+    else:
+        view = CanonicalRegimeReferenceViews(state, objects, parquet_root)
+        row = view._release_row(release_id)
     if row is None or row.get("coverage_status") != ReferenceCoverageStatus.COMPLETE.value:
         return None, None
     coverage = json.loads(row["coverage_json"])
@@ -69,9 +73,9 @@ def verified_action_dates(
     if first > start or last < end:
         return None, None
 
-    view = CanonicalRegimeReferenceViews(state, objects, parquet_root)
-    release = view._release_row(str(row["release_id"]))
-    manifest = view.reference._verified_manifest(release)
+    if view is None:
+        view = CanonicalRegimeReferenceViews(state, objects, parquet_root)
+    manifest = view.reference._verified_manifest(row)
     if (
         manifest.dataset_kind is not ReferenceDatasetKind.CORPORATE_ACTION
         or manifest.scope_key != instrument_id
@@ -110,8 +114,8 @@ def verified_action_dates(
         raise QualityError("CORPORATE_ACTION_RELEASE_COUNT_MISMATCH")
     return events, {
         "release_id": manifest.release_id,
-        "artifact_id": str(release["manifest_artifact_id"]),
-        "object_hash": str(release["manifest_object_hash"]),
+        "artifact_id": str(row["manifest_artifact_id"]),
+        "object_hash": str(row["manifest_object_hash"]),
         "coverage_start": first.isoformat(),
         "coverage_end": last.isoformat(),
         "official_terms_verified": True,

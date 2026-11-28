@@ -186,23 +186,7 @@ def test_duplicate_source_issue_and_roundtrip():
 
 
 def test_host_dispute_reviewer_once_and_reserved_failure(tmp_path):
-    from astock.core.object_store import ObjectStore
-    from astock.core.state import StateStore
-    from astock.investor_orchestration.store import InvestorOrchestrationStore
-    from astock.research.team import ResearchTeamService
-
-    store = InvestorOrchestrationStore(tmp_path / "state.sqlite")
-    store.initialize()
-    team = object.__new__(ResearchTeamService)
-    team.state = StateStore(store.path)
-    team.objects = ObjectStore(tmp_path / "objects")
-    payload = {
-        "status": "DISPUTED",
-        "maximum_rounds": 1,
-        "generation_limit": 50,
-        "artifact_id": "frozen-input",
-    }
-    team.reviewer_input = lambda plan_id: payload
+    team = _registered_case_team(tmp_path / "completed")
     calls = []
 
     def reviewer(value):
@@ -214,17 +198,17 @@ def test_host_dispute_reviewer_once_and_reserved_failure(tmp_path):
     assert team.run_dispute_reviewer("plan", reviewer) == first
     assert len(calls) == 1
     assert first["publication_authority"] is False
-    payload.update(status="NO_DISAGREEMENT", artifact_id="empty")
-    assert team.run_dispute_reviewer("plan", reviewer)["status"] == "SKIPPED"
+    agreed = _registered_case_team(tmp_path / "agreed", same_value=True)
+    assert agreed.run_dispute_reviewer("plan", reviewer)["status"] == "SKIPPED"
     assert len(calls) == 1
-    payload.update(status="DISPUTED", artifact_id="interrupted")
+    interrupted = _registered_case_team(tmp_path / "interrupted")
 
     def broken(_):
         raise RuntimeError("interrupted")
 
     with pytest.raises(RuntimeError, match="interrupted"):
-        team.run_dispute_reviewer("plan", broken)
-    assert team.run_dispute_reviewer("plan", reviewer)["status"] == "RESERVED"
+        interrupted.run_dispute_reviewer("plan", broken)
+    assert interrupted.run_dispute_reviewer("plan", reviewer)["status"] == "RESERVED"
     assert len(calls) == 1
 
 
@@ -239,7 +223,7 @@ def test_dispute_reviewer_rejects_over_budget_response(tmp_path):
     team = object.__new__(ResearchTeamService)
     team.state = StateStore(store.path)
     team.objects = ObjectStore(tmp_path / "objects")
-    team.reviewer_input = lambda plan_id: {
+    team.reviewer_input = lambda plan_id, *, persist=True: {
         "status": "DISPUTED",
         "maximum_rounds": 1,
         "generation_limit": 3,

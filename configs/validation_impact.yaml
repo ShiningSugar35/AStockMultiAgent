@@ -11,6 +11,48 @@ full_suite_paths:
   - uv.lock
   - tests/conftest.py
 rules:
+  - name: regime-liquidity-shadow
+    changed:
+      - src/astock/investor_orchestration/regime_features.py
+      - src/astock/investor_orchestration/regime_liquidity.py
+    tests:
+      - tests/unit/test_regime_liquidity.py
+      - tests/unit/test_regime_feature_pipeline.py
+      - tests/unit/test_regime_registered_pipeline.py
+      - tests/unit/test_regime_registered_integrity.py
+      - tests/unit/test_regime_challenger.py
+      - tests/integration/test_regime_reference_views.py
+      - tests/integration/test_registered_factor_diagnostics.py
+  - name: dataset-semantic-audits
+    changed:
+      - src/astock/core/dataset_contracts.py
+      - src/astock/core/metric_registry.py
+      - src/astock/market_data/official_calendar.py
+      - src/astock/investor_orchestration/macro.py
+      - src/astock/investor_orchestration/scheduled_input_coverage.py
+      - configs/macro_current_releases_v1.yaml
+    tests:
+      - tests/unit/test_dataset_contracts.py
+      - tests/unit/test_metric_registry.py
+      - tests/unit/test_tushare_reference.py
+      - tests/unit/test_macro*.py
+      - tests/unit/test_discovery_features.py
+      - tests/unit/test_regime_liquidity.py
+      - tests/integration/test_market_reference.py
+      - tests/integration/test_scheduled*.py
+  - name: role-context-and-policy-transmission
+    changed:
+      - src/astock/research/role_context.py
+      - src/astock/schemas/policy_transmission.py
+    tests:
+      - tests/unit/test_research_role_context.py
+      - tests/unit/test_policy_transmission.py
+      - tests/unit/test_research_team.py
+      - tests/unit/test_continuation_external_wave.py
+      - tests/unit/test_debate_evaluation.py
+      - tests/unit/test_full_research_recommendation.py
+      - tests/unit/test_full_research_source_binding.py
+      - tests/unit/test_discovery_features.py
   # Existing uncommitted collector retirement is integrated with its surviving local consumers.
   - name: local-knowledge-and-retired-collectors
     changed:
@@ -117,6 +159,7 @@ rules:
     changed:
       - src/astock/portfolio/decision.py
       - src/astock/portfolio/implementation.py
+      - src/astock/portfolio/discrete.py
       - src/astock/schemas/portfolio_decision.py
       - src/astock/portfolio/analytics.py
       - src/astock/portfolio/allocators.py
@@ -239,6 +282,8 @@ rules:
       - tests/unit/test_verified_discovery_candidate_seam.py
       - tests/unit/test_verified_discovery_promotion_chain.py
       - tests/unit/test_research_seeds.py
+      - tests/unit/test_seed_liquidity.py
+      - tests/unit/test_policy_transmission.py
       - tests/unit/test_candidate_scan.py
       - tests/unit/test_candidate_promotion.py
       - tests/unit/test_candidate_*policy.py

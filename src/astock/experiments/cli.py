@@ -72,21 +72,30 @@ def plan_document(path: str, policy_path: str | None = None) -> dict[str, Any]:
 
 def run_document(
     plan: Plan, state: Any, objects: Any, artifact_id: str,
-    *, recover_recorded: bool = False,
+    *, recover_recorded: bool = False, abandon_before_evaluation: bool = False,
 ) -> dict[str, Any]:
     from astock.experiments.market_evaluator import CanonicalMarketEvaluator
     from astock.experiments.validation import Coordinator
 
+    if recover_recorded and abandon_before_evaluation:
+        raise ValueError("recorded recovery and abandonment are mutually exclusive")
     run = RegisteredExperimentRun(state, objects, plan, artifact_id)
     previous = run.begin(recover_recorded=recover_recorded)
     if previous is not None:
+        if abandon_before_evaluation:
+            raise ValueError("completed experiment cannot be abandoned")
         return previous
+    if abandon_before_evaluation:
+        return run.abandon_before_evaluation()
     stage = "CONSTRUCT_EVALUATOR"
     try:
         evaluator = CanonicalMarketEvaluator(state, objects, artifact_id, plan)
         stage = "COORDINATE"
         result = Coordinator(plan, evaluator, run.seal, recorder=run).run()
         return run.complete(result)
+    except KeyboardInterrupt as exc:
+        run.fail(stage, exc)
+        raise
     except Exception as exc:
         raise ExperimentRunUnavailable(run.fail(stage, exc)) from None
 
@@ -141,12 +150,14 @@ def register_commands(app: Any, services: Any, emit: Any) -> None:
     @app.command("strategy-validation-run")
     def run_command(
         request: str, market_release_artifact_id: str, recover_recorded: bool = False,
+        abandon_before_evaluation: bool = False,
     ) -> None:
         try:
             plan = load_plan(request)
             _, state, objects = services()
             result = run_document(
                 plan, state, objects, market_release_artifact_id, recover_recorded=recover_recorded,
+                abandon_before_evaluation=abandon_before_evaluation,
             )
         except ExperimentRunUnavailable as exc:
             emit(exc.report)
@@ -240,6 +251,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--objects-dir")
     parser.add_argument("--market-release")
     parser.add_argument("--recover-recorded", action="store_true")
+    parser.add_argument("--abandon-before-evaluation", action="store_true")
     args = parser.parse_args(argv)
     try:
         if args.command == "plan":
@@ -263,6 +275,7 @@ def main(argv: list[str] | None = None) -> int:
                 StateStore(database),
                 ObjectStore(objects_dir),
                 args.market_release, recover_recorded=args.recover_recorded,
+                abandon_before_evaluation=args.abandon_before_evaluation,
             )
     except ExperimentRunUnavailable as exc:
         print(canonical_json_bytes(exc.report).decode("utf-8"), file=sys.stderr)

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import AwareDatetime, Field, model_validator
 
@@ -29,6 +29,10 @@ class SourceSnapshot(AStockModel):
     headers_hash: str | None = None
     fetch_status: FetchStatus = FetchStatus.SUCCEEDED
     rights_status: str = "LOCAL_RESEARCH"
+    capture_representation: Literal[
+        "HTTP_RESPONSE_BODY", "RECORDED_RESPONSE_BODY", "SDK_NORMALIZED_OUTPUT",
+        "DERIVED_RECONSTRUCTION", "UNKNOWN",
+    ] = Field(default="UNKNOWN", exclude_if=lambda value: value == "UNKNOWN")
 
 
 class EvidenceGrade(StrEnum):

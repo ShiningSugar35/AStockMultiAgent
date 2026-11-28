@@ -18,6 +18,8 @@ from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore
 from astock.external_accounts import ExternalAccountRepository
 from astock.local_portfolio import LocalPortfolioService
+from astock.paper_trading.operation import PaperTradingRuleBook, load_paper_trading_rules
+from astock.paper_trading.replay import load_fee_schedule
 from astock.portfolio.analytics import portfolio_risk_statistics
 from astock.portfolio.service import PortfolioService, _History
 from astock.schemas.external_accounts import (
@@ -62,7 +64,6 @@ from astock.schemas.portfolio_decision import (
     PositionTargetBand,
     ProductConstituentSnapshot,
     RebalanceBandPolicy,
-    SettlementCycle,
     UserDeclaredTradeCapture,
     UserPortfolioPosition,
     UserPortfolioSnapshot,
@@ -1467,6 +1468,11 @@ class PortfolioDecisionService:
             source_ids.update(item.source_artifact_ids)
             source_hashes.update(item.source_object_hashes)
         explicit_rules = {item.instrument_id: item for item in request.trading_rules}
+        rulebook = load_paper_trading_rules(
+            self.project_root / "configs" / "paper_trading_rules.yaml"
+        )
+        fee_schedule = load_fee_schedule(self.project_root / "configs" / "fee_rules.yaml")
+        resolved_units: dict[str, InstrumentTradingUnitRule] = {}
         target_bands: list[PositionTargetBand] = []
         for index, symbol in enumerate(union_symbols):
             market, instrument_type = instrument_meta[symbol]
@@ -1481,14 +1487,12 @@ class PortfolioDecisionService:
             lower = max(0.0, target_weight - half_band)
             upper = min(max_single, max_total, target_weight + half_band)
             action = self._band_action(current_weight, target_weight, lower, upper)
-            rule = explicit_rules.get(instrument_id)
-            if rule is None and instrument_type is InstrumentType.STOCK:
-                rule = self._stock_rule(instrument_id)
-            if instrument_type is InstrumentType.ETF:
-                profile = etf_profiles.get(instrument_id)
-                if profile is None:
-                    raise ValueError("ETF target lacks a registered product profile")
-                rule = profile.trading_rule
+            rule = self._transition_unit(
+                rulebook, market, symbol, instrument_type, request.intent.as_of,
+                explicit_rules.get(instrument_id), etf_profiles.get(instrument_id),
+            )
+            if rule is not None:
+                resolved_units[symbol] = rule
             quantity_values = self._quantity_band(
                 action=action,
                 current_quantity=request.current_quantities.get(symbol),
@@ -1543,11 +1547,29 @@ class PortfolioDecisionService:
 
         from astock.portfolio.implementation import assess_transition_implementation
 
+        def check_projected_risk(weights: dict[str, float]) -> None:
+            variant = self._variant(
+                "TARGET", union_symbols, weights, aligned, created_at=request.intent.as_of,
+            )
+            self._enforce_target_risk_constraints(variant, request.intent)
+
+        units_id, units_hash = self._freeze(
+            "PortfolioDeclarationRules", "portfolio-declaration-rules-v2",
+            {key: unit.model_dump(mode="json") for key, unit in sorted(resolved_units.items())},
+        )
+        fees_id, fees_hash = self._freeze(
+            "ImplementationFeeAssumptions", fee_schedule.schema_version,
+            fee_schedule.model_dump(mode="json", exclude={"created_at"}),
+        )
+        source_hashes.update((units_hash, fees_hash))
+        source_ids.update((units_id, fees_id))
         implementation_assessment = assess_transition_implementation(
             self.state, self.objects, request, construction, proposal, aligned, target_bands,
             {symbol: history_by_symbol[symbol].latest_close_fen for symbol in union_symbols},
             current_weights, target_weights, max_total=max_total, max_single=max_single,
             max_group=float(self.portfolio.committee_rules.max_industry_exposure),
+            rules=resolved_units, fees=fee_schedule, solver_policy=self._config["discrete_solver"],
+            check_risk=check_projected_risk,
             return_basis=(
                 "PARTIAL_GROSS_TOTAL_RETURN"
                 if any(item.corporate_action_release_id for item in histories) else "PRICE_ONLY"
@@ -1840,6 +1862,38 @@ class PortfolioDecisionService:
             return PositionAction.EXIT if target_weight <= 1e-12 else PositionAction.TRIM
         return PositionAction.HOLD
 
+    @staticmethod
+    def _transition_unit(
+        rulebook: PaperTradingRuleBook, market: Market, symbol: str,
+        instrument_type: InstrumentType,
+        as_of: datetime, rule: InstrumentTradingUnitRule | None,
+        etf_profile: ETFProductProfile | None,
+    ) -> InstrumentTradingUnitRule | None:
+        if instrument_type is InstrumentType.STOCK:
+            try:
+                official = rulebook.stock_unit(market, symbol, as_of)
+            except PolicyError:
+                official = None
+            if rule is not None and (official is None or rule.model_dump(
+                exclude={"created_at"}
+            ) != official.model_dump(exclude={"created_at"})):
+                raise ValueError("explicit stock declaration differs from effective rule")
+            rule = official
+        elif instrument_type is InstrumentType.ETF:
+            if etf_profile is None:
+                raise ValueError("ETF target lacks a registered product profile")
+            rule = etf_profile.trading_rule
+        if rule is None:
+            return None
+        trade_date = as_of.astimezone(ZoneInfo("Asia/Shanghai")).date()
+        if (
+            rule.instrument_type is not instrument_type or rule.order_method != "LIMIT"
+            or rule.effective_from > trade_date
+            or (rule.effective_until is not None and trade_date > rule.effective_until)
+        ):
+            return None
+        return rule
+
     def _quantity_band(
         self,
         *,
@@ -1863,57 +1917,25 @@ class PortfolioDecisionService:
             if not (min_qty_raw <= current_quantity <= max_qty_raw):
                 return None
             return min_qty_raw, max_qty_raw, 0, 0
-        if action is PositionAction.ADD:
-            add_min_raw = max(0, min_qty_raw - current_quantity)
-            add_max_raw = max(0, max_qty_raw - current_quantity)
-            add_min = self._round_up(add_min_raw, rule.buy_lot_size) if add_min_raw else 0
-            add_max = self._round_target_quantity(add_max_raw, rule.buy_lot_size)
-            if add_max < add_min:
-                return None
-            return (
-                current_quantity + add_min,
-                current_quantity + add_max,
-                add_min,
-                add_max,
-            )
+        sell = action is not PositionAction.ADD
         if action is PositionAction.EXIT:
-            if not rule.allow_odd_lot_full_exit and current_quantity % rule.sell_lot_size:
-                return None
-            return 0, 0, -current_quantity, -current_quantity
-        trim_min_raw = max(0, current_quantity - max_qty_raw)
-        trim_max_raw = max(0, current_quantity - min_qty_raw)
-        trim_min = self._round_up(trim_min_raw, rule.sell_lot_size) if trim_min_raw else 0
-        trim_max = self._round_target_quantity(trim_max_raw, rule.sell_lot_size)
-        if trim_max < trim_min:
-            return None
-        target_min = current_quantity - trim_max
-        target_max = current_quantity - trim_min
-        if target_min < min_qty_raw or target_max > max_qty_raw:
-            return None
-        return target_min, target_max, -trim_max, -trim_min
-
-    @staticmethod
-    def _round_target_quantity(quantity: int, lot: int) -> int:
-        return max(0, quantity // lot * lot)
-
-    @staticmethod
-    def _round_up(quantity: int, lot: int) -> int:
-        return ((quantity + lot - 1) // lot) * lot
-
-    def _stock_rule(self, instrument_id: str) -> InstrumentTradingUnitRule:
-        raw = self._config["stock_trading_rule"]
-        return InstrumentTradingUnitRule(
-            instrument_id=instrument_id,
-            instrument_type=InstrumentType.STOCK,
-            buy_lot_size=int(raw["buy_lot_size"]),
-            sell_lot_size=int(raw["sell_lot_size"]),
-            allow_odd_lot_full_exit=bool(raw["allow_odd_lot_full_exit"]),
-            tick_size_cny=Decimal(str(raw["tick_size_cny"])),
-            settlement_cycle=SettlementCycle(str(raw["settlement_cycle"])),
-            effective_from=datetime.fromisoformat(str(raw["effective_from"])).date(),
-            source_urls=sorted(str(item) for item in raw["source_urls"]),
-            created_at=datetime.now(UTC),
+            lower_delta = upper_delta = current_quantity
+        elif sell:
+            lower_delta = current_quantity - max_qty_raw
+            upper_delta = current_quantity - min_qty_raw
+        else:
+            lower_delta = min_qty_raw - current_quantity
+            upper_delta = max_qty_raw - current_quantity
+        ranges = rule.quantity_ranges(
+            sell=sell, balance=current_quantity, lower=lower_delta, upper=upper_delta,
         )
+        if not ranges:
+            return None
+        first = min(values[0] for values in ranges)
+        last = max(values[-1] for values in ranges)
+        if sell:
+            return current_quantity - last, current_quantity - first, -last, -first
+        return current_quantity + first, current_quantity + last, first, last
 
     @staticmethod
     def _correlation_with_status(left: np.ndarray, right: np.ndarray) -> tuple[float, bool]:

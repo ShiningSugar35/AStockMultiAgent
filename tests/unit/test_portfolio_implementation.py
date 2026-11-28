@@ -137,6 +137,51 @@ def test_transition_calls_shared_exit_after_existing_lot_and_band_projection(tmp
     assert not report.paper_ledger_write_allowed
 
 
+def test_milp_compares_admitted_band_against_feasible_heuristic(tmp_path, monkeypatch):
+    service, request = inputs(tmp_path, monkeypatch, nav_fen=20_000_000)
+    report = service.transition(request.model_copy(update={"compare_milp": True}))
+    assessment = report.implementation_assessment
+    assert assessment is not None and assessment.status == "RESEARCH_PROJECTED"
+    comparison = assessment.solver_comparison
+    assert comparison is not None and comparison.status == "OPTIMAL" and comparison.feasible
+    assert comparison.selected_method == "MILP"
+    assert comparison.objective is not None and comparison.heuristic_objective is not None
+    assert comparison.objective < comparison.heuristic_objective
+    assert assessment.projected_quantities == {"600000": 2000, "600001": 2000}
+    assert not assessment.execution_allowed
+
+
+def test_illegal_timeout_incumbent_falls_back_after_revalidation(tmp_path, monkeypatch):
+    from astock.schemas.portfolio_decision import DiscreteSolverComparison
+
+    service, request = inputs(tmp_path, monkeypatch, nav_fen=20_000_000)
+    expected = service.transition(request).implementation_assessment
+    audit = DiscreteSolverComparison(status="LIMIT", elapsed_seconds=0.1, relative_gap=.8)
+    monkeypatch.setattr("astock.portfolio.implementation.solve_discrete", lambda *args, **kwargs: (
+        audit, {"600000": 1801, "600001": 2000},
+    ))
+    report = service.transition(request.model_copy(update={"compare_milp": True}))
+    assessment = report.implementation_assessment
+    assert assessment is not None and expected is not None
+    assert assessment.projected_quantities == expected.projected_quantities
+    comparison = assessment.solver_comparison
+    assert comparison is not None and comparison.reason == "ILLEGAL_DECLARATION"
+    assert comparison.selected_method == "HEURISTIC"
+    assert not comparison.feasible
+
+
+def test_minimum_commission_and_sell_tax_use_fen_schedule():
+    from astock.paper_trading.replay import load_fee_schedule
+    from astock.portfolio.discrete import TradeLeg
+    from tests.unit.test_portfolio_decision import PROJECT_ROOT
+
+    fees = load_fee_schedule(PROJECT_ROOT / "configs" / "fee_rules.yaml")
+    leg = TradeLeg("600000", 101, 1000, -1, (range(1, 102),), 0, 0)
+    assert leg.cost(0, fees) == 0
+    assert leg.cost(1, fees) == 500
+    assert leg.cost(-101, fees) == 500 + 51 + 1
+
+
 def test_transition_cannot_apply_continuous_target_to_changed_account(tmp_path, monkeypatch):
     service, request = inputs(tmp_path, monkeypatch, drift=True)
     assessment = service.transition(request).implementation_assessment

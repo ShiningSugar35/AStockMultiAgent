@@ -1,5 +1,5 @@
 schema_version: industry-research-archetypes-v1
-registry_version: industry-research-archetypes-v1
+registry_version: industry-research-archetypes-v2
 taxonomy_kind: INTERNAL_RESEARCH_ARCHETYPE
 certified_external_taxonomy: false
 archetypes:
@@ -98,7 +98,7 @@ archetypes:
     aliases: [化工, 化学制品, 新材料]
     key_metrics: [价差, 开工率, 库存, 单位成本, 新增产能]
     valuation_methods: [周期中枢PE, EV-EBITDA, DCF]
-    key_risks: [产能过剩, 原料波动, 安环保]
+    key_risks: [产能过剩, 原料波动, 安环保, 业务组合与库存结算使规则价格偏离实际毛利]
   - archetype_id: MACHINERY
     name: 机械与高端装备
     aliases: [机械, 设备, 专用设备, 通用设备, 自动化]

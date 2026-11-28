@@ -33,6 +33,8 @@ class QualityPolicy(DataModel):
     max_sources: int = Field(gt=0, le=4096, strict=True)
     max_issues: int = Field(gt=0, le=128, strict=True)
     max_questions: int = Field(gt=0, le=32, strict=True)
+    context_page_size: int = Field(default=8, gt=0, le=64, strict=True)
+    context_excerpt_chars: int = Field(default=800, ge=2, le=8192, strict=True)
     cross_response_rounds: Literal[0, 1]
     cross_response_limit: int = Field(gt=0, le=8192, strict=True)
     importance_order: tuple[Literal["CRITICAL", "HIGH", "NORMAL"], ...]

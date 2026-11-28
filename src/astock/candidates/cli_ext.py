@@ -48,6 +48,40 @@ def _read_feature_overlay(path: Path | None) -> FactorPriorityOverlay | None:
     return FactorPriorityOverlay.model_validate_json(raw)
 
 
+def _register_seed_liquidity_command(
+    app: typer.Typer, seed_service: Callable[[], ResearchSeedService], emit: Callable[[Any], None],
+) -> None:
+    @app.command("research-seeds-liquidity-compare")
+    def research_seeds_liquidity_compare(
+        baseline_id: Annotated[str, typer.Argument()],
+        release_id: Annotated[str, typer.Argument()],
+        seats: Annotated[int, typer.Option(min=1, max=60)] = 10,
+        prior_baseline: Annotated[str | None, typer.Option()] = None,
+        prior_release: Annotated[str | None, typer.Option()] = None,
+        register: Annotated[bool, typer.Option(help="Archive this descriptive comparison")] = False,
+    ) -> None:
+        from astock.candidates.seed_liquidity import compare_membership_over_time
+
+        if (prior_baseline is None) != (prior_release is None):
+            raise typer.BadParameter("previous baseline and release must be supplied together")
+        service = seed_service()
+        result = service.compare_frozen_liquidity(baseline_id, release_id, seats=seats)
+        if prior_baseline is not None and prior_release is not None:
+            previous = service.compare_frozen_liquidity(prior_baseline, prior_release, seats=seats)
+            result = compare_membership_over_time(previous, result)
+        if register:
+            obj = service.objects.put_json(result.model_dump(mode="json"))
+            service.state.register_artifact(
+                artifact_id="SeedLiquidityComparison:"+obj.sha256,
+                artifact_type="SeedLiquidityComparison", schema_version=result.method_version,
+                object_hash=obj.sha256, input_hashes=sorted({
+                    h for h in (result.baseline_input_hash, result.release_hash,
+                                *result.prior_input_hashes) if h is not None
+                }),
+            )
+        emit(result)
+
+
 def register_candidate_input_commands(
     app: typer.Typer,
     services: Callable[[], tuple[Any, Any, Any]],
@@ -195,6 +229,7 @@ def register_candidate_input_commands(
     def research_seeds(
         as_of: Annotated[str | None, typer.Option("--as-of")] = None,
         live: Annotated[bool, typer.Option("--live")] = False,
+        liquidity_release: Annotated[str | None, typer.Option("--liquidity-release")] = None,
         feature_overlay: Annotated[
             Path | None,
             typer.Option("--feature-overlay", exists=True, dir_okay=False, readable=True)
@@ -216,6 +251,7 @@ def register_candidate_input_commands(
             live=live,
             max_total_seeds=max_total_seeds,
             feature_overlay=_read_feature_overlay(feature_overlay),
+            liquidity_release_id=liquidity_release,
             max_market_seeds=max_market_seeds,
             max_breadth_challenger_seeds=team_policy.max_breadth_challenger_seeds,
             max_long_horizon_value_seeds=(
@@ -232,6 +268,8 @@ def register_candidate_input_commands(
             created_at=timestamp,
         )
         emit(seed_service(live=live).generate(request))
+
+    _register_seed_liquidity_command(app, seed_service, emit)
 
     @app.command("research-seeds-status")
     def research_seeds_status() -> None:

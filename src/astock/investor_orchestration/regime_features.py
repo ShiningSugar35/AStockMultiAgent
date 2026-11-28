@@ -20,6 +20,10 @@ from pydantic import AwareDatetime, BaseModel, Field, model_validator
 from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore
 from astock.investor_orchestration.models import MarketRegimeFeatureSnapshot, StrictModel
+from astock.investor_orchestration.regime_liquidity import (
+    LiquidityPanelReader,
+    LiquiditySeriesSpec,
+)
 from astock.investor_orchestration.utils import content_hash, utc_now
 
 FAMILY_FIELDS = {
@@ -108,7 +112,7 @@ class RegimeFeaturePolicy(StrictModel):
     schema_version: Literal["regime-feature-policy-v1"] = "regime-feature-policy-v1"
     version: str = Field(min_length=1)
     history_tier: Literal["CORE_LONG_HISTORY", "ENRICHED_HISTORY"]
-    series: tuple[RegimeSeriesSpec, ...] = Field(min_length=1)
+    series: tuple[RegimeSeriesSpec | LiquiditySeriesSpec, ...] = Field(min_length=1)
     # Selection happens after availability filtering, never using final revised history.
     vintage: Literal["FIRST_OBSERVED", "LATEST_AS_OF"] = "LATEST_AS_OF"
 
@@ -116,6 +120,10 @@ class RegimeFeaturePolicy(StrictModel):
     def unique_series(self) -> RegimeFeaturePolicy:
         if len({item.series_id for item in self.series}) != len(self.series):
             raise ValueError("regime feature policy has duplicate series ids")
+        if self.history_tier != "ENRICHED_HISTORY" and any(
+            isinstance(item, LiquiditySeriesSpec) for item in self.series
+        ):
+            raise ValueError("shadow liquidity panels require their own enriched history policy")
         return self
 
 
@@ -131,6 +139,14 @@ class RegimeSeriesAudit(StrictModel):
     ood_score: float | None = None
 
 
+class LiquiditySeriesAudit(RegimeSeriesAudit):
+    metric_definition_hash: str
+    impact_definition_hash: str
+    cohort_size: int
+    requested_sessions: int
+    reason_code: str | None
+
+
 class RegimeFeatureBuildReport(StrictModel):
     schema_version: Literal["regime-feature-build-report-v1"] = "regime-feature-build-report-v1"
     as_of: AwareDatetime
@@ -138,7 +154,7 @@ class RegimeFeatureBuildReport(StrictModel):
     history_tier: str
     vintage: str
     snapshot: MarketRegimeFeatureSnapshot
-    series_audits: tuple[RegimeSeriesAudit, ...]
+    series_audits: tuple[RegimeSeriesAudit | LiquiditySeriesAudit, ...]
     report_hash: str
     production_admission: Literal["NOT_ADMITTED"] = "NOT_ADMITTED"
 
@@ -233,8 +249,17 @@ class RegimeFeatureBuilder:
             raise ValueError(f"series not registered by the feature policy: {sorted(unknown)}")
         # Only an invocation-local payload cache; all reads verify immutable bytes.
         cache: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
-        audits = []
+        audits: list[RegimeSeriesAudit | LiquiditySeriesAudit] = []
+        liquidity = None
         for spec in self.policy.series:
+            if isinstance(spec, LiquiditySeriesSpec):
+                if liquidity is None:
+                    liquidity = LiquidityPanelReader(
+                        self.state, self.objects, as_of, self.policy_hash,
+                    )
+                result = liquidity.build(spec, artifact_ids_by_series.get(spec.series_id, ()))
+                audits.append(LiquiditySeriesAudit.model_validate(result))
+                continue
             points = self._visible_points(
                 spec, artifact_ids_by_series.get(spec.series_id, ()), as_of, cache
             )
@@ -252,6 +277,11 @@ class RegimeFeatureBuilder:
             total_weight = sum(item.weight for item in specs)
             ready_weight = sum(item.weight for item, _ in ready)
             coverage[family] = ready_weight / total_weight if total_weight else 0.0
+            if any(isinstance(item, LiquiditySeriesSpec) and by_series[item.series_id].status
+                   != "READY" for item in specs):
+                # A partial panel must not masquerade as the enriched ablation.
+                fields[field] = None
+                continue
             fields[field] = (
                 sum(item.weight * float(value) for item, value in ready if value is not None)
                 / ready_weight

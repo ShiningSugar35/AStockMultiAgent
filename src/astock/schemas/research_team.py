@@ -9,6 +9,7 @@ from typing import Literal
 from pydantic import AwareDatetime, Field, field_validator, model_validator
 
 from astock.schemas.base import AStockModel
+from astock.schemas.policy_transmission import EvidenceQuote, PolicyMeasure
 
 
 class ResearchExecutionBackend(StrEnum):
@@ -84,6 +85,9 @@ class CompanyResearchIntent(AStockModel):
 
 class PolicyRegimeProfile(AStockModel):
     schema_version: str = "policy-regime-profile-v1"
+    measures: tuple[PolicyMeasure, ...] = Field(
+        default=(), max_length=16, exclude_if=lambda v: not v,
+    )
     as_of: AwareDatetime
     company_id: str = Field(pattern=r"^\d{6}$")
     evidence_ids: list[str] = Field(min_length=1)
@@ -95,6 +99,22 @@ class PolicyRegimeProfile(AStockModel):
         if value != sorted(set(value)):
             raise ValueError("policy evidence ids must be sorted and unique")
         return value
+
+
+    def citations(self) -> tuple[EvidenceQuote, ...]:
+        return tuple(cite for measure in self.measures for cite in measure.citations())
+
+    @model_validator(mode="after")
+    def bound_observations(self) -> PolicyRegimeProfile:
+        if not {cite.evidence_id for cite in self.citations()}.issubset(self.evidence_ids):
+            raise ValueError("policy observations require profile-bound Evidence")
+        if any(
+            event.occurred_on and event.occurred_on > self.as_of.date()
+            and event.event != "EFFECTIVE"
+            for measure in self.measures for event in measure.events
+        ):
+            raise ValueError("a future event cannot establish an observed policy stage")
+        return self
 
 
 class MarketRiskProfile(AStockModel):

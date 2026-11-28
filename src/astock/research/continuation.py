@@ -11,6 +11,7 @@ from typing import Literal
 
 import httpx
 
+from astock.core.errors import StorageError
 from astock.core.hashing import content_hash
 from astock.core.logging import emit_operational_event
 from astock.core.object_store import ObjectStore
@@ -1139,16 +1140,21 @@ class CurrentResearchContinuationService:
 
     def get(self, continuation_id: str) -> CurrentResearchContinuation | None:
         checkpoint = self.state.get_checkpoint("current-research-continuation", continuation_id)
+        return self._checkpoint_record(checkpoint)
+
+    def _checkpoint_record(self, checkpoint: dict | None) -> CurrentResearchContinuation | None:
         if checkpoint is None or not checkpoint.get("object_hash"):
             return None
         object_hash = str(checkpoint["object_hash"])
-        if not self.objects.verify(object_hash):
+        try:
+            payload = json.loads(self.objects.get_bytes(object_hash))
+        except StorageError:
             return None
-        payload = json.loads(self.objects.get_bytes(object_hash))
         return CurrentResearchContinuation.model_validate(self._project_legacy_budget_stop(payload))
 
     def status(self, continuation_id: str) -> dict[str, object]:
-        record = self.get(continuation_id)
+        checkpoint = self.state.get_checkpoint("current-research-continuation", continuation_id)
+        record = self._checkpoint_record(checkpoint)
         if record is None:
             return {"status": "NOT_FOUND", "continuation_id": continuation_id}
         team_status: dict[str, object] | None = None
@@ -1158,6 +1164,7 @@ class CurrentResearchContinuationService:
             "status": record.status.value,
             "continuation": record.model_dump(mode="json"),
             "team_status": team_status,
+            "handoff": self._handoff(record, checkpoint or {}),
             "same_request_continuation_required": record.status
             in {
                 CurrentResearchContinuationStatus.AUTO_RESOLUTION_REQUIRED,
@@ -1179,6 +1186,38 @@ class CurrentResearchContinuationService:
             ),
             "investor_view_allowed": record.investor_view_allowed,
             "full_research_input_ready": record.full_research_input_ready,
+        }
+
+    def _handoff(self, record: CurrentResearchContinuation, checkpoint: dict) -> dict[str, object]:
+        budget = RequestExecutionBudget.checkpoint(self.state, record.request_id)
+        scheduler = CurrentResearchSlaService(self.state, self.objects, clock=self.clock)
+        run_ids = {task.scheduler_run_id for task in record.external_tasks if task.scheduler_run_id}
+        scheduled = {
+            (task.run_id, task.node_id): task
+            for run_id in run_ids for task in scheduler.tasks(run_id)
+        }
+        bindings = []
+        for task in record.external_tasks:
+            current = scheduled.get((task.scheduler_run_id or "", task.task_id))
+            bound = current is not None and external_dispatch_id(current) == task.dispatch_id
+            bindings.append({
+                "task_id": task.task_id, "run_id": task.scheduler_run_id,
+                "dispatch_id": task.dispatch_id, "operation_id": task.external_operation_id,
+                "generation": current.generation if bound and current else None,
+                "lease_owner": current.lease_owner if bound and current else None,
+                "lease_expires_at": (
+                    current.lease_expires_at.isoformat()
+                    if bound and current and current.lease_expires_at else None
+                ),
+                "status": task.status.value, "scheduler_binding_verified": bound,
+            })
+        return {
+            "request_id": record.request_id, "checkpoint_hash": checkpoint.get("object_hash"),
+            "deadline_at": record.deadline_at.isoformat(),
+            "budget": dict(budget["cursor"]) if budget else None,
+            "dispatches": bindings, "team_plan_id": record.team_plan_id,
+            "investor_view_allowed": record.investor_view_allowed,
+            "paper_ledger_write_allowed": record.paper_ledger_write_allowed,
         }
 
     def _require(self, continuation_id: str) -> CurrentResearchContinuation:

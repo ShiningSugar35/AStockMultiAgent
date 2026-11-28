@@ -96,6 +96,8 @@ def test_phase11_rejected_trial_is_registered_without_inflating_forward_count(
     plan = governance.statistics_plan(study.study_id)
     assert not plan.independence_sample_floor_reached
     assert "INDEPENDENCE_SAMPLE_FLOOR_NOT_REACHED" in plan.finding_codes
+    governance.clock = lambda: NOW + timedelta(days=1)
+    assert governance.statistics_plan(study.study_id) == plan
 
 
 def test_phase11_trial_schema_forbids_marking_research_event_as_trade() -> None:
@@ -143,3 +145,68 @@ def test_phase11_cluster_statistics_respect_cluster_unit() -> None:
     )
     assert pbo is not None
     assert 0 <= pbo <= 1
+
+
+def test_prospective_walk_forward_respects_shanghai_date_and_past_only_training(tmp_path):
+    from zoneinfo import ZoneInfo
+
+    from astock.shadow.governance import default_prospective_governance_config
+
+    shadow, governance = _services(tmp_path)
+    study, _ = ensure_default_formal_study(shadow, now=NOW)
+    config = default_prospective_governance_config(
+        study_id=study.study_id, effective_from=study.effective_from,
+        shadow_policy=governance.shadow_policy, created_at=NOW,
+    ).model_copy(update={"purge_horizon_sessions": 1, "embargo_sessions": 1,
+                          "walk_forward_folds": 3})
+    exchange = ZoneInfo("Asia/Shanghai")
+    from astock.market_data.official_calendar import load_official_trading_calendar
+
+    calendar = load_official_trading_calendar(
+        PROJECT_ROOT / "configs/official_trading_calendar.yaml"
+    )
+    dates = {}
+    for day in range(12):
+        # Both decisions are visible on the same Shanghai date, spanning midnight in UTC.
+        first = datetime(2026, 8, 2, 20, tzinfo=UTC) + timedelta(days=day)
+        dates[f"early-{day}"] = first
+        dates[f"late-{day}"] = first + timedelta(hours=8)
+    config = config.model_copy(update={"purge_horizon_sessions": 2, "walk_forward_folds": 12})
+    latest = dict(dates)
+    dates["multi-event"] = dates["early-0"]
+    latest["multi-event"] = dates["late-8"]
+    folds = governance._purged_folds(dates, latest, config, calendar)
+    assert folds
+    monday = next(f for f in folds if "early-7" in f.test_independence_unit_ids)
+    assert set(monday.test_independence_unit_ids) == {
+        f"{time}-{day}" for day in (5, 6, 7) for time in ("early", "late")
+    }
+    assert {"early-3", "late-4", "multi-event"} <= set(monday.purged_independence_unit_ids)
+    assert "late-2" in monday.train_independence_unit_ids
+    assert set(monday.embargoed_independence_unit_ids) == {"early-8", "late-8"}
+    for fold in folds:
+        for unit in fold.test_independence_unit_ids:
+            assert not unit.startswith("early-") or (
+                unit.replace("early-", "late-") in fold.test_independence_unit_ids
+            )
+        if fold.train_independence_unit_ids:
+            train_end = max(latest[u] for u in fold.train_independence_unit_ids)
+            test_start = min(dates[u] for u in fold.test_independence_unit_ids)
+            assert train_end.astimezone(exchange) < test_start.astimezone(exchange)
+    unknown = {"unit": datetime(2010, 1, 3, tzinfo=UTC)}
+    assert governance._purged_folds(unknown, unknown, config, calendar) is None
+
+
+def test_single_trial_identity_binds_frequency_and_return_series():
+    from astock.shadow.governance import diagnose_selection_bias
+
+    def diagnostic(frequency, value=0.0):
+        return diagnose_selection_bias(
+            {"created_at": [value]}, created_at=NOW, return_frequency=frequency,
+        )
+
+    daily = diagnostic("DAILY")
+    assert daily.status.value == "NOT_APPLICABLE"
+    assert daily == diagnostic("DAILY")
+    assert daily.diagnostic_id != diagnostic("MONTHLY").diagnostic_id
+    assert daily.diagnostic_id != diagnostic("DAILY", 0.01).diagnostic_id

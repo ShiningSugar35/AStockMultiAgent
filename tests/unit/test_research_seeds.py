@@ -304,6 +304,19 @@ def test_expert_domain_gate_uses_absolute_skill_count_not_author_share(tmp_path:
     assert profiles[0].domains[0].skill_share < 0.015
 
 
+def test_shadow_missing_history_preserves_seed_membership_and_capabilities(tmp_path: Path) -> None:
+    service, _, _ = _service(tmp_path)
+    request = ResearchSeedRequest(as_of=NOW, max_market_seeds=3, created_at=NOW)
+    baseline = service.generate(request)
+    shadow = service.generate(request.model_copy(update={"liquidity_release_id": "missing"}))
+    assert shadow.seeds == baseline.seeds
+    assert shadow.liquidity_comparison is not None
+    assert shadow.liquidity_comparison.status == "NOT_EVALUABLE"
+    assert "REGISTERED_CANDIDATE_RELEASE_UNAVAILABLE" in shadow.liquidity_comparison.reasons
+    assert shadow.universe_coverage_proof == baseline.universe_coverage_proof
+    assert not shadow.recommendation_allowed and not shadow.candidate_record_write_allowed
+
+
 def test_research_seed_report_excludes_legacy_visual_overlay_and_audits(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

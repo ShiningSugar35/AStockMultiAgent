@@ -890,7 +890,19 @@ class TradingClassificationService:
         payload = {
             "schema_version": "trading-classification-rulebook-v1",
             "rule_version": self.trading_rules.rule_version,
-            "board_rules": [asdict(item) for item in self.trading_rules.board_rules],
+            # Quantity declarations have a separate per-order version. Preserve the six
+            # fields that identify already registered price classification rulebooks.
+            "board_rules": [
+                {
+                    "market": item.market, "board": item.board,
+                    "symbol_prefixes": item.symbol_prefixes, "effective_from": item.effective_from,
+                    "no_fixed_price_limit_first_n_sessions": (
+                        item.no_fixed_price_limit_first_n_sessions
+                    ),
+                    "source_urls": item.source_urls,
+                }
+                for item in self.trading_rules.board_rules
+            ],
             "price_limit_rules": [asdict(item) for item in self.trading_rules.price_limit_rules],
         }
         object_ref = self.objects.put_json(payload)

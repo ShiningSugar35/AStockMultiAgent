@@ -10,14 +10,16 @@ from contextvars import copy_context
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from functools import cached_property
 from math import log1p
 from pathlib import Path
 from threading import Lock
-from typing import Any, Protocol, cast
+from typing import Any, Literal, Protocol, cast
 
 import yaml
 from pydantic import ValidationError
 
+from astock.candidates.config import load_candidate_scan_config
 from astock.candidates.discovery_bridge import (
     VERIFIED_DISCOVERY_MARKER,
     apply_factor_priority_overlay,
@@ -28,6 +30,7 @@ from astock.candidates.discovery_runtime import (
     active_discovery_registry_binding,
 )
 from astock.candidates.repository import CandidateRepository
+from astock.candidates.seed_liquidity import RankInput, compare_liquidity, liquidity_score
 from astock.core.errors import AStockError
 from astock.core.hashing import content_hash
 from astock.core.object_store import ObjectStore
@@ -40,7 +43,13 @@ from astock.core.source_resilience import (
 from astock.core.state import StateStore
 from astock.data_standardization import normalize_provider_snapshot
 from astock.knowledge.visual_skill_repository import VisualSkillRepository
+from astock.market_data.official_calendar import load_official_trading_calendar
 from astock.providers.config import load_provider_registry
+from astock.schemas.candidates import (
+    CandidateInputRelease,
+    CandidateScanReport,
+    CandidateSourceMode,
+)
 from astock.schemas.evidence import FetchStatus, SourceSnapshot
 from astock.schemas.market import CompletenessSemantics, Market
 from astock.schemas.provider import ProviderOfficiality, ProviderRegistry
@@ -58,6 +67,7 @@ from astock.schemas.research_seeds import (
     ResearchSeedRequest,
     ResearchSeedStatus,
     ResearchUniverseCoverageStatus,
+    SeedLiquidityComparison,
 )
 from astock.schemas.universe_coverage import (
     MarketCoverageReconciliation,
@@ -1607,37 +1617,37 @@ class ResearchSeedService:
             if seed.industry_label:
                 selected_industry_counts[seed.industry_label] += 1
         coverage_level = universe_coverage_proof.coverage_level
-        engineering_full_universe = coverage_level in {
-            UniverseCoverageLevel.ENGINEERING_HIGH_COVERAGE,
-            UniverseCoverageLevel.OFFICIAL_DENOMINATOR_RECONCILED,
-        }
         formal_full_universe = universe_coverage_proof.formal_full_market_coverage_allowed
-        universe_coverage_status = (
-            ResearchUniverseCoverageStatus.FULL
-            if engineering_full_universe
-            else (
-                ResearchUniverseCoverageStatus.PARTIAL
-                if coverage_level is UniverseCoverageLevel.PARTIAL
-                else ResearchUniverseCoverageStatus.UNAVAILABLE
-            )
+        universe_coverage_status = self._market_coverage_status(
+            coverage_level, bool(market_rows), warnings,
         )
         status = (
             ResearchSeedStatus.READY
             if seeds
             else (
                 ResearchSeedStatus.EMPTY
-                if engineering_full_universe
+                if universe_coverage_status is ResearchUniverseCoverageStatus.FULL
                 else ResearchSeedStatus.NEEDS_INFO
             )
         )
-        if universe_coverage_status is ResearchUniverseCoverageStatus.UNAVAILABLE:
-            warnings.add("CURRENT_MARKET_SEED_UNIVERSE_UNAVAILABLE")
-        elif not market_rows and engineering_full_universe:
-            warnings.add("CURRENT_MARKET_SCAN_ZERO_ELIGIBLE_CANDIDATES")
-        elif not market_rows:
-            warnings.add("CURRENT_MARKET_PARTIAL_UNIVERSE_NO_ELIGIBLE_OBSERVATIONS")
         if release is not None and not profiles:
             warnings.add("NO_EXPERT_DOMAIN_PASSED_SKILL_COUNT_GATE")
+
+        comparison = None
+        if request.liquidity_release_id is not None and request.max_market_seeds:
+            value_ids = {row.company_id for row in long_horizon_value_rows}
+            comparison = self._compare_liquidity(
+                [RankInput(
+                    f"{row.market.value}:{key}", row.market, row.market_score, row.amount_cny,
+                    row.float_market_cap_cny, row.turnover_rate, row.industry_label,
+                    key in value_ids, key in blind_company_ids,
+                ) for key, row in selection_market_rows.items()],
+                request.liquidity_release_id, as_of=cutoff, seats=request.max_market_seeds,
+                scope="SNAPSHOT_ELIGIBLE", proxy_markets=activity_proxy_markets,
+                baseline_hash=content_hash(sorted(source_snapshots.items())),
+            )
+            if comparison.release_hash:
+                source_hashes.add(comparison.release_hash)
 
         report_id = "research-seeds:" + content_hash(
             {
@@ -1653,6 +1663,8 @@ class ResearchSeedService:
                 "universe_coverage_level": coverage_level.value,
                 "universe_coverage_status": universe_coverage_status.value,
                 "seed_ids": [item.seed_id for item in seeds],
+                **({"liquidity": content_hash(comparison.model_dump(mode="json"))}
+                   if comparison else {}),
                 "profiles": [item.model_dump(mode="json") for item in profiles],
             }
         )
@@ -1668,6 +1680,7 @@ class ResearchSeedService:
             excluded_company_ids=request.excluded_company_ids,
             source_snapshot_ids=sorted(source_snapshots),
             source_object_hashes=sorted(source_hashes),
+            liquidity_comparison=comparison,
             warning_codes=sorted(warnings),
             market_coverage_ratios=market_coverage_ratios,
             universe_coverage_level=coverage_level,
@@ -1693,6 +1706,131 @@ class ResearchSeedService:
             created_at=request.as_of,
         )
         return self._persist(report)
+
+    @staticmethod
+    def _market_coverage_status(
+        level: UniverseCoverageLevel, has_rows: bool, warnings: set[str],
+    ) -> ResearchUniverseCoverageStatus:
+        if level in {
+            UniverseCoverageLevel.ENGINEERING_HIGH_COVERAGE,
+            UniverseCoverageLevel.OFFICIAL_DENOMINATOR_RECONCILED,
+        }:
+            if not has_rows:
+                warnings.add("CURRENT_MARKET_SCAN_ZERO_ELIGIBLE_CANDIDATES")
+            return ResearchUniverseCoverageStatus.FULL
+        if level is UniverseCoverageLevel.PARTIAL:
+            if not has_rows:
+                warnings.add("CURRENT_MARKET_PARTIAL_UNIVERSE_NO_ELIGIBLE_OBSERVATIONS")
+            return ResearchUniverseCoverageStatus.PARTIAL
+        warnings.add("CURRENT_MARKET_SEED_UNIVERSE_UNAVAILABLE")
+        return ResearchUniverseCoverageStatus.UNAVAILABLE
+
+    @cached_property
+    def _liquidity_policy(self):
+        return load_candidate_scan_config(self.project_root / "configs" / "candidate_scan.yaml")
+
+    @cached_property
+    def _liquidity_calendar(self):
+        return load_official_trading_calendar(
+            self.project_root / "configs" / "official_trading_calendar.yaml"
+        )
+
+    def compare_frozen_liquidity(
+        self, baseline_id: str, release_id: str, *, seats: int,
+    ) -> SeedLiquidityComparison:
+        """Read a frozen published Seed cohort without acquisition or account activity."""
+        if not 1 <= seats <= 60:
+            raise ValueError("historical liquidity comparison requires 1..60 seats")
+        baseline = self.state.artifact_record(baseline_id)
+        if baseline is None or baseline["type"] != "ResearchSeedReport":
+            raise ValueError("registered ResearchSeedReport required")
+        if self.objects.path_for(str(baseline["object_hash"])).stat().st_size > 8*1024*1024:
+            raise ValueError("Seed baseline exceeds bounded historical replay input")
+        raw = self.objects.get_bytes(str(baseline["object_hash"]))
+        # Analytical replay consumes validated fields from immutable historical versions.
+        report = ResearchSeedReport.model_validate_json(raw, extra="ignore")
+        if baseline_id != f"ResearchSeedReport:{report.report_id}":
+            raise ValueError("frozen Seed report identity mismatch")
+        rows = [
+            RankInput(
+                f"{seed.market.value}:{seed.company_id}", seed.market, seed.market_liquidity_score,
+                seed.amount_cny, seed.float_market_cap_cny, seed.turnover_rate, seed.industry_label,
+                ResearchSeedOrigin.LONG_HORIZON_VALUE in seed.origins,
+                ResearchSeedOrigin.MARKET in seed.origins,
+            )
+            for seed in report.seeds
+            if seed.market_liquidity_score is not None and seed.amount_cny is not None
+            and seed.float_market_cap_cny is not None and seed.turnover_rate is not None
+        ]
+        proxy = {m for m in _EQUITY_MARKETS if f"SINA_ACTIVITY_PROXY_USED:{m.value}"
+                 in report.warning_codes}
+        return self._compare_liquidity(
+            rows, release_id, as_of=report.data_cutoff_at, seats=seats,
+            scope="FROZEN_SEEDS", proxy_markets=proxy, baseline_hash=str(baseline["object_hash"]),
+        )
+
+    def _compare_liquidity(
+        self, rows: list[RankInput], release_id: str, *, as_of: datetime, seats: int,
+        scope: Literal["FROZEN_SEEDS", "SNAPSHOT_ELIGIBLE"], proxy_markets: set[Market],
+        baseline_hash: str,
+    ) -> SeedLiquidityComparison:
+        release = None
+        digest = None
+        reason = None
+        try:
+            record = self.candidates.get_input_release(release_id)
+            if record is None:
+                raise ValueError("REGISTERED_CANDIDATE_RELEASE_UNAVAILABLE")
+            digest = str(record["manifest_object_hash"])
+            manifest = self.state.artifact_record(str(record["manifest_artifact_id"]))
+            if not manifest or manifest["type"] != "CandidateInputRelease" or (
+                manifest["object_hash"] != digest
+            ):
+                raise ValueError("DAILY_RELEASE_REGISTRY_MISMATCH")
+            if (int(record["company_count"]) > 500
+                    or self.objects.path_for(digest).stat().st_size > 16*1024*1024):
+                raise ValueError("DAILY_INPUT_BUDGET_EXCEEDED")
+            # A completed scan already verified the normalized daily history against its
+            # released reference objects. Consume that receipt once for the whole cohort.
+            with self.state.connect() as connection:
+                scan = connection.execute(
+                    "SELECT report_object_hash FROM candidate_scan_run WHERE input_release_id=? "
+                    "AND status='SUCCEEDED' AND checkpoint_step='COMPLETE' "
+                    "ORDER BY scan_id LIMIT 1",
+                    (release_id,),
+                ).fetchone()
+            if scan is None:
+                raise ValueError("VERIFIED_DAILY_SCAN_UNAVAILABLE")
+            receipt = CandidateScanReport.model_validate_json(
+                self.objects.get_bytes(scan[0]), extra="ignore",
+            )
+            release = CandidateInputRelease.model_validate_json(
+                self.objects.get_bytes(digest), extra="ignore",
+            )
+            if (receipt.input_release_id != release_id or release.input_release_id != release_id
+                    or receipt.status.value != "SUCCEEDED" or receipt.needs_info_codes
+                    or receipt.as_of != release.as_of
+                    or release.source_mode is CandidateSourceMode.RECORDED):
+                raise ValueError("DAILY_RELEASE_BINDING_UNQUALIFIED")
+            if release.as_of > as_of:
+                raise ValueError("FUTURE_RELEASE")
+        except (AStockError, OSError, ValueError) as exc:
+            reason = str(exc) if type(exc) is ValueError else "DAILY_SOURCE_INVALID"
+            release = None
+            digest = None
+        comparison = compare_liquidity(
+            [row for row in rows if row.market not in proxy_markets], release, digest,
+            as_of=as_of, release_id=release_id, scope=scope, seats=seats, input_error=reason,
+            policy=self._liquidity_policy, calendar=self._liquidity_calendar,
+            percentiles=self._percentile_ranks,
+        )
+        if proxy_markets:
+            comparison = comparison.model_copy(update={"reasons": {
+                **comparison.reasons, "PROXY_ACTIVITY_OUTSIDE_SCOPE": sum(
+                    row.market in proxy_markets for row in rows
+                ),
+            }})
+        return comparison.model_copy(update={"baseline_input_hash": baseline_hash})
 
     def _apply_feature_priorities(
         self, seeds: list[ResearchSeed], request: ResearchSeedRequest,
@@ -2320,8 +2458,6 @@ class ResearchSeedService:
             )
             if len(company_id) != 6 or not company_id.isdigit() or not name:
                 continue
-            if self._excluded_name(name):
-                continue
             if price <= 0 or amount < 0 or turnover < 0 or float_cap < 0:
                 continue
             result.append(
@@ -2351,7 +2487,8 @@ class ResearchSeedService:
         eligible = [
             row
             for row in rows
-            if row.amount_cny >= minimum_amount and row.float_market_cap_cny >= minimum_float_cap
+            if not ResearchSeedService._excluded_name(row.name)
+            and row.amount_cny >= minimum_amount and row.float_market_cap_cny >= minimum_float_cap
         ]
         if not eligible:
             return []
@@ -2383,7 +2520,7 @@ class ResearchSeedService:
                 )
         result: list[_MarketRow] = []
         for index, row in enumerate(eligible):
-            score = 0.50 * amount_rank[index] + 0.35 * cap_rank[index] + 0.15 * turnover_rank[index]
+            score = liquidity_score(amount_rank[index], cap_rank[index], turnover_rank[index])
             result.append(
                 _MarketRow(
                     company_id=row.company_id,
@@ -2581,7 +2718,12 @@ class ResearchSeedService:
     @staticmethod
     def _excluded_name(name: str) -> bool:
         normalized = name.upper().replace(" ", "")
-        return "ST" in normalized or "退" in normalized
+        # Only the ordinary quote-ranked universe uses this check. A verified thesis
+        # or existing Candidate has a separate evidence-bound intake.
+        return (
+            normalized.startswith(("ST", "*ST", "SST", "S*ST", "退市"))
+            or normalized.endswith("退")
+        )
 
     @staticmethod
     def _market_from_instrument_id(instrument_id: str) -> Market:

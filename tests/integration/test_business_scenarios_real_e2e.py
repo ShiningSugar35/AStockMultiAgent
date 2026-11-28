@@ -109,6 +109,7 @@ from astock.schemas.research_runtime import (
 )
 from astock.schemas.research_team import (
     FullResearchInputReadinessRequest,
+    PolicyRegimeProfile,
     ResearchRoleOutput,
     ResearchRoleResult,
     ResearchTaskRole,
@@ -272,6 +273,7 @@ def _typed_team_members(
     assert plan is not None
     task = next(item for item in plan.tasks if item.task_id == task_id)
     if task.role not in {
+        ResearchTaskRole.POLICY,
         ResearchTaskRole.MACRO,
         ResearchTaskRole.INDUSTRY,
         ResearchTaskRole.FUNDAMENTAL,
@@ -284,6 +286,20 @@ def _typed_team_members(
         return None
 
     suffix = f"{plan_id}:{task_id}"
+    if task.role is ResearchTaskRole.POLICY:
+        evidence = EvidenceRepository(team.state).get_evidence(evidence_id)
+        assert evidence is not None and company_id in evidence.entity_ids
+        profile = PolicyRegimeProfile(
+            company_id=company_id,
+            as_of=plan.as_of,
+            evidence_ids=[evidence_id],
+            summary="已复核场景内登记的发行人公告；该样本未记录具体政策措施。",
+            created_at=TEAM_NOW,
+        )
+        return [_register_model(
+            team.state, team.objects, profile, artifact_id=f"PolicyRegimeProfile:{suffix}",
+            input_hashes=[evidence.excerpt_object_sha256],
+        )]
     if task.role is ResearchTaskRole.MACRO:
         component = MacroResearchOutcome(
             macro_regime="NORMAL",
@@ -766,7 +782,6 @@ def _full_market_readiness(
     members = {
         "cio-intent": company_research_id,
         "macro-regime": current_market_id,
-        "policy-regime": industry_id,
         "liquidity-risk": current_market_id,
         "universe-acquisition": universe_id,
         "blind-candidate-scan": company_research_id,

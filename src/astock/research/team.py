@@ -17,8 +17,20 @@ from astock.core.errors import StorageError
 from astock.core.hashing import content_hash
 from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore
+from astock.documents.repository import DocumentRepository
 from astock.evidence.repository import EvidenceRepository
+from astock.research.debate_evaluation import QualityPolicy
 from astock.research.policy import load_default_current_research_policy
+from astock.research.role_context import (
+    REVIEW_ANCHORS,
+    RoleFieldError,
+    StructuredReview,
+    evidence_window,
+    project_evidence,
+    role_method,
+    validate_review,
+)
+from astock.schemas.evidence import ClaimEvidenceBundle, Evidence
 from astock.schemas.financial import FinancialCoverageStatus, FinancialIntegrityEvidencePack
 from astock.schemas.full_research import (
     ChallengerAssessment,
@@ -30,6 +42,7 @@ from astock.schemas.full_research import (
     NewsEventResearchPack,
     QuantFactorResearchPack,
 )
+from astock.schemas.policy_transmission import contains_complete_statement
 from astock.schemas.research_acquisition import (
     CurrentResearchAcquisitionReport,
     CurrentResearchAcquisitionStatus,
@@ -41,6 +54,7 @@ from astock.schemas.research_team import (
     FullResearchInputReadinessStatus,
     HardwareBudget,
     MarketContextPack,
+    PolicyRegimeProfile,
     ResearchCoverageReport,
     ResearchCoverageRequest,
     ResearchCoverageScore,
@@ -435,9 +449,11 @@ class ResearchTeamService:
         if record is None or str(record["type"]) != "ResearchTeamPlan":
             return None
         object_hash = str(record["object_hash"])
-        if not self.objects.verify(object_hash):
+        try:
+            raw = self.objects.get_bytes(object_hash)
+        except StorageError:
             return None
-        return ResearchTeamPlan.model_validate_json(self.objects.get_bytes(object_hash))
+        return ResearchTeamPlan.model_validate_json(raw)
 
     def register_role_output(self, output: ResearchRoleOutput) -> dict[str, object]:
         plan = self.get_plan(output.plan_id)
@@ -449,17 +465,25 @@ class ResearchTeamService:
         if task.role is ResearchTaskRole.RECOMMENDATION_GATE:
             raise ValueError("deterministic recommendation gate owns its output")
         if output.output_contract != task.output_contract:
-            raise ValueError("role output contract does not match the planned task")
+            raise RoleFieldError(
+                "output_contract",
+                "role output contract does not match the planned task",
+            )
         if set(output.readiness_check_results) != set(task.readiness_checks):
-            raise ValueError("role output readiness checks do not match the planned task")
+            raise RoleFieldError(
+                "readiness_check_results",
+                "role output readiness checks do not match the planned task",
+            )
         if task.required_for_recommendation and not output.member_artifact_ids:
             raise ValueError(
                 "recommendation-required role output requires at least one "
                 "registered member artifact"
             )
 
+        citation_quotes: dict[str, set[str]] = {}
+        source_models: list[PolicyRegimeProfile | IndustryResearchOutcome] = []
         output, member_hashes, technical_observations = self._resolve_role_output_members(
-            output, task, plan,
+            output, task, plan, citation_quotes, source_models,
         )
         if task.role is ResearchTaskRole.UNIVERSE:
             universe_is_full = self._universe_output_has_full_coverage(output)
@@ -474,7 +498,7 @@ class ResearchTeamService:
                     "FINANCIAL_INTEGRITY must be derived from COMPLETE SUCCEEDED financial packs "
                     "plus typed accounting-quality evidence"
                 )
-        typed_checks = self._typed_full_research_role_checks(task, output)
+        typed_checks = self._typed_full_research_role_checks(task, output, plan, source_models)
         if typed_checks is not None:
             for check, expected in typed_checks.items():
                 if output.readiness_check_results.get(check) is not expected:
@@ -486,18 +510,12 @@ class ResearchTeamService:
             and output.readiness_check_results.get("VALUATION") is True
             and self._derived_readiness_checks(plan).get("FINANCIAL_INTEGRITY") is not True
         ):
-            raise ValueError("precise VALUATION requires COMPLETE SUCCEEDED financial packs")
+            raise RoleFieldError(
+                "readiness_check_results.VALUATION",
+                "precise VALUATION requires COMPLETE SUCCEEDED financial packs",
+            )
 
-        evidence_hashes: list[str] = []
-        evidence_repository = EvidenceRepository(self.state)
-        for evidence_id in output.evidence_ids:
-            evidence = evidence_repository.get_evidence(evidence_id)
-            if evidence is None:
-                raise ValueError("role output references unknown Evidence")
-            if not self.objects.verify(evidence.excerpt_object_sha256):
-                raise ValueError("role output Evidence object is unavailable")
-            evidence_hashes.append(evidence.excerpt_object_sha256)
-
+        evidence_hashes = self._role_evidence_hashes(output, citation_quotes, source_models)
         ref = self.objects.put_json(output.model_dump(mode="json"))
         artifact_id = "ResearchRoleOutput:" + content_hash(
             {
@@ -534,8 +552,160 @@ class ResearchTeamService:
             "object_hash": ref.sha256,
         }
 
+    def _role_evidence_hashes(
+        self, output: ResearchRoleOutput, citation_quotes: dict[str, set[str]],
+        source_models: list[PolicyRegimeProfile | IndustryResearchOutcome],
+    ) -> list[str]:
+        """Verify each bound Evidence original and use those same bytes for quoted claims."""
+        if not citation_quotes.keys() <= set(output.evidence_ids):
+            raise RoleFieldError(
+                "evidence_ids", "role must bind the cited policy/industry Evidence",
+            )
+        evidence_hashes: list[str] = []
+        cited_evidence: dict[str, Evidence] = {}
+        statements: dict[str, set[str]] = {}
+        for source_model in source_models:
+            if isinstance(source_model, IndustryResearchOutcome):
+                for estimate in source_model.attributed_expectations:
+                    statements.setdefault(estimate.source.evidence_id, set()).add(
+                        estimate.forecast_or_opinion
+                    )
+        evidence_repository = EvidenceRepository(self.state)
+        for evidence_id in output.evidence_ids:
+            evidence = evidence_repository.get_evidence(evidence_id)
+            if evidence is None:
+                raise RoleFieldError(
+                    "evidence_ids",
+                    "role output references unknown Evidence",
+                )
+            try:
+                original = self.objects.get_bytes(evidence.excerpt_object_sha256)
+            except StorageError as exc:
+                raise RoleFieldError(
+                    "evidence_ids", "role output Evidence object is unavailable",
+                ) from exc
+            if evidence_id in citation_quotes:
+                cited_evidence[evidence_id] = evidence
+            quotes = citation_quotes.get(evidence_id)
+            original_text = original.decode("utf-8") if quotes else ""
+            if quotes and (
+                evidence.excerpt_object_sha256 != evidence.excerpt_sha256
+                or not all(quote in original_text for quote in quotes)
+            ):
+                raise RoleFieldError(
+                    "evidence_ids",
+                    "policy or industry quote is absent from the frozen excerpt",
+                )
+            if not all(
+                contains_complete_statement(original_text, words)
+                for words in statements.get(evidence_id, ())
+            ):
+                raise RoleFieldError("attribution", "forecast cuts a sentence in the frozen source")
+            evidence_hashes.append(evidence.excerpt_object_sha256)
+
+        for source_model in source_models:
+            self._verify_transmission_sources(source_model, cited_evidence)
+        return evidence_hashes
+
+    def _verify_transmission_sources(
+        self, item: PolicyRegimeProfile | IndustryResearchOutcome, evidence: dict[str, Evidence],
+    ) -> None:
+        """Check asserted observations against frozen sources and existing validated claims."""
+        repository = EvidenceRepository(self.state)
+        if isinstance(item, IndustryResearchOutcome):
+            documents = DocumentRepository(self.state)
+            by_document = {}
+            dated_sources = [
+                (lag.source, lag.observation_end, None) for link in item.transmission
+                if (lag := link.lag) is not None
+            ] + [
+                (estimate.source, estimate.published_on, estimate.institution)
+                for estimate in item.attributed_expectations
+            ]
+            for source, observed_on, institution in dated_sources:
+                frozen = evidence[source.evidence_id]
+                if frozen.document_id not in by_document:
+                    by_document[frozen.document_id] = documents.get_model(frozen.document_id)
+                document = by_document[frozen.document_id]
+                if (
+                    document is None
+                    or document.published_at > frozen.available_to_system_at
+                    or observed_on > document.published_at.date()
+                    or frozen.available_to_system_at > datetime.now(UTC)
+                ):
+                    raise RoleFieldError("observation_date", "observation postdates frozen source")
+                if institution is not None and (
+                    document.publisher != institution or document.published_at.date() != observed_on
+                ):
+                    raise RoleFieldError(
+                        "attribution", "institution/date differs from source document",
+                    )
+            for link in item.transmission:
+                lag = link.lag
+                if lag is None:
+                    continue
+                fields = {
+                    "sample": lag.sample, "observation_start": lag.observation_start.isoformat(),
+                    "observation_end": lag.observation_end.isoformat(), "unit": "DAYS",
+                    "minimum_days": lag.minimum_days, "maximum_days": lag.maximum_days,
+                    "driver": link.driver, "outcome": link.outcome,
+                    "business_scope": link.business_scope,
+                }
+                bundle = repository.get_claim_bundle(lag.validated_claim_id)
+                if (
+                    bundle is None or bundle.claim.predicate != "industry.transmission_lag"
+                    or bundle.claim.subject_id != f"industry:{item.industry_id}"
+                    or not all(
+                        type(bundle.claim.object_json.get(key)) is type(value)
+                        and bundle.claim.object_json[key] == value for key, value in fields.items()
+                    )
+                    or bundle.claim.as_of.date() < lag.observation_end
+                    or not self._reviewed_fact_support(bundle, evidence[lag.source.evidence_id])
+                ):
+                    raise RoleFieldError(
+                        "lag", "observed lag lacks verified sample, dates and day range",
+                    )
+            return
+        for measure in item.measures:
+            for event in measure.events:
+                if event.event != "CASH_RECEIPT_OBSERVED":
+                    continue
+                frozen = evidence[event.source.evidence_id]
+                bundle = repository.get_claim_bundle(str(event.validated_claim_id))
+                subject = f"company:{item.company_id}"
+                if (
+                    bundle is None or event.occurred_on is None
+                    or bundle.claim.subject_id != subject
+                    or bundle.claim.predicate != "policy.cash_received"
+                    or bundle.claim.object_json.get("measure") != measure.measure
+                    or bundle.claim.object_json.get("received_on") != event.occurred_on.isoformat()
+                    or bundle.claim.as_of > item.as_of
+                    or event.occurred_on > bundle.claim.as_of.date()
+                    or subject not in frozen.entity_ids
+                    or not self._reviewed_fact_support(bundle, frozen)
+                ):
+                    raise RoleFieldError(
+                        "cash_receipt", "receipt lacks a validated issuer/measure/date fact",
+                    )
+
+    @staticmethod
+    def _reviewed_fact_support(bundle: ClaimEvidenceBundle, frozen: Evidence) -> bool:
+        return (
+            bundle.claim.status.value == "VALIDATED" and bundle.claim.claim_type.value == "FACT"
+            and frozen.fact_status.value == "DIRECT"
+            and frozen.available_to_system_at <= bundle.claim.as_of <= datetime.now(UTC)
+            and (bundle.conflict is None or bundle.conflict.resolution_status.value == "RESOLVED")
+            and any(
+                link.evidence_id == frozen.evidence_id and link.relation.value == "SUPPORT"
+                and link.reviewer_status.value in {"AUTO_VALIDATED", "HUMAN_APPROVED"}
+                for link in bundle.links
+            )
+        )
+
     def _resolve_role_output_members(
         self, output: ResearchRoleOutput, task: ResearchTeamTask, plan: ResearchTeamPlan,
+        citation_quotes: dict[str, set[str]],
+        source_models: list[PolicyRegimeProfile | IndustryResearchOutcome],
     ) -> tuple[ResearchRoleOutput, list[str], list[dict[str, str]]]:
         """Resolve immutable member lineage and optional canonical technical enrichment."""
         member_hashes: list[str] = []
@@ -543,21 +713,49 @@ class ResearchTeamService:
         technical_observations: list[dict[str, str]] = []
         for member_artifact_id in output.member_artifact_ids:
             record = self.state.artifact_record(member_artifact_id)
-            if record is None or not self.objects.verify(str(record["object_hash"])):
-                raise ValueError("role output references an unavailable member artifact")
+            if record is None:
+                raise RoleFieldError(
+                    "member_artifact_ids", "role output references an unavailable member artifact",
+                )
             member_hash = str(record["object_hash"])
+            try:
+                original = self.objects.get_bytes(member_hash)
+            except StorageError as exc:
+                raise RoleFieldError(
+                    "member_artifact_ids", "role output references an unavailable member artifact",
+                ) from exc
+            if record["type"] in {"PolicyRegimeProfile", "IndustryResearchOutcome"}:
+                model = (
+                    PolicyRegimeProfile if record["type"] == "PolicyRegimeProfile"
+                    else IndustryResearchOutcome
+                )
+                item = model.model_validate_json(original)
+                if (
+                    isinstance(item, PolicyRegimeProfile) and plan.company_id
+                    and item.company_id != plan.company_id
+                ):
+                    raise RoleFieldError(
+                        "member_artifact_ids.company_id", "policy company mismatch",
+                    )
+                source_models.append(item)
+                for cite in item.citations():
+                    citation_quotes.setdefault(cite.evidence_id, set()).add(cite.excerpt)
             if (
                 task.role is ResearchTaskRole.MARKET_CONTEXT
                 and record["type"] == "MarketContextPack"
             ):
-                context = MarketContextPack.model_validate_json(
-                    self.objects.get_bytes(member_hash)
-                )
+                context = MarketContextPack.model_validate_json(original)
                 if plan.company_id is not None and context.company_id != plan.company_id:
-                    raise ValueError("market-context company mismatch")
+                    raise RoleFieldError(
+                        "member_artifact_ids.company_id",
+                        "market-context company mismatch",
+                    )
                 if context.technical_snapshot_artifact_id is not None:
                     if not self._market_context_technical_valid(context):
-                        raise ValueError("technical market-context provenance mismatch")
+                        raise RoleFieldError(
+                            "member_artifact_ids.technical_snapshot_object_hash",
+                            "technical market-context provenance mismatch",
+                        )
                 else:
                     from astock.technical.policy import load_technical_analysis_policy
                     from astock.technical.registered import attach_market_context
@@ -753,6 +951,165 @@ class ResearchTeamService:
             "next_ready_tasks": self.status(plan.plan_id)["ready_tasks"],
         }
 
+    def task_context(
+        self, plan_id: str, task_id: str, *, page: int = 0,
+        evidence_id: str | None = None, offset: int | None = None, include_method: bool = False,
+        member_artifact_id: str | None = None, output_artifact_id: str | None = None,
+        output_page: int = 0, member_page: int = 0,
+    ) -> dict[str, Any]:
+        """Project only this role's declared predecessors. No dispatch or state write."""
+        from astock.research.debate_evaluation import load_quality_policy
+
+        plan = self.get_plan(plan_id)
+        if plan is None:
+            raise ValueError("unknown research-team plan")
+        task = next((t for t in plan.tasks if t.task_id == task_id), None)
+        if task is None:
+            raise ValueError("unknown research-team task")
+        quality = load_quality_policy(self.project_root / "configs/research_quality.yaml")
+        bindings: dict[str, list[frozenset[str]]] = {}
+        if member_artifact_id and (evidence_id or page):
+            raise ValueError("select one bound member or one evidence page")
+        expanding = page != 0 or evidence_id is not None or member_artifact_id is not None
+        size = quality.context_page_size
+        if output_page < 0 or member_page < 0 or (member_page and not output_artifact_id):
+            raise ValueError("invalid output/member page selector")
+        if output_page and (output_artifact_id or evidence_id or member_artifact_id):
+            raise ValueError("select a page or a specific frozen output")
+        total_outputs = 0
+        matched_output = False
+        dependencies = []
+        for predecessor in task.dependencies:
+            checkpoint = self._task_checkpoint(plan_id, predecessor)
+            if not checkpoint or checkpoint["status"] != ResearchTeamTaskState.COMPLETE.value:
+                dependencies.append({
+                    "task_id": predecessor,
+                    "state": checkpoint["status"] if checkpoint else "PENDING",
+                })
+                continue
+            result_hash = str(checkpoint["object_hash"])
+            artifact = self.state.artifact_record(checkpoint["cursor"].get("artifact_id", ""))
+            if (
+                not artifact or artifact["object_hash"] != result_hash
+                or artifact["type"] != "ResearchRoleResult"
+            ):
+                raise RoleFieldError("dependencies", "result checkpoint lineage mismatch")
+            result = ResearchRoleResult.model_validate_json(self.objects.get_bytes(result_hash))
+            if (result.plan_id, result.task_id, result.state.value) != (
+                plan_id, predecessor, "COMPLETE",
+            ):
+                raise RoleFieldError("dependencies", "result identity mismatch")
+            outputs = []
+            first = total_outputs
+            total_outputs += len(result.output_artifact_ids)
+            result_inputs = set(artifact["input_hashes"])
+            for index, output_id in enumerate(result.output_artifact_ids, start=first):
+                if output_artifact_id and output_id != output_artifact_id:
+                    continue
+                if not (output_artifact_id or evidence_id or member_artifact_id) and (
+                    index // size != output_page
+                ):
+                    continue
+                matched_output = True
+                view = self._project_context_output(
+                    output_id, result_inputs, plan_id, predecessor, bindings, quality,
+                    evidence_id=evidence_id, member_artifact_id=member_artifact_id,
+                    page=page, member_page=member_page, offset=offset,
+                )
+                if view is not None:
+                    if evidence_id is not None or member_artifact_id is not None:
+                        return {"plan_id": plan_id, "task_id": task_id, **view}
+                    outputs.append(view)
+            dependencies.append({
+                "task_id": predecessor, "state": "COMPLETE", "result_hash": result_hash,
+                "output_count": len(result.output_artifact_ids), "outputs": outputs,
+            })
+        if (output_artifact_id or output_page) and not matched_output:
+            raise ValueError("output outside this task's frozen dependencies")
+        if member_artifact_id is not None:
+            raise ValueError("member outside this task's frozen dependencies")
+        evidence = project_evidence(
+            self.state, self.objects, bindings, quality, page=page,
+            evidence_id=evidence_id, offset=offset,
+        )
+        if expanding:
+            return {"plan_id": plan_id, "task_id": task_id, "evidence": evidence}
+        return {
+            "stable_method": role_method(self.project_root, plan, task, include_method),
+            "task": {
+                "plan_id": plan_id, "company_id": plan.company_id, "as_of": plan.as_of.isoformat(),
+                **task.model_dump(mode="json"), "predecessors": dependencies,
+                "output_count": total_outputs, "output_page": output_page,
+                "next_output_page": (
+                    output_page + 1
+                    if not output_artifact_id and (output_page + 1) * size < total_outputs else None
+                ),
+                "acquisition_report_artifact_id": plan.acquisition_report_artifact_id,
+            },
+            "evidence": evidence,
+        }
+
+    def _project_context_output(
+        self, output_id: str, result_inputs: set[str], plan_id: str, predecessor: str,
+        bindings: dict[str, list[frozenset[str]]], quality: QualityPolicy, *,
+        evidence_id: str | None, member_artifact_id: str | None, page: int,
+        member_page: int, offset: int | None,
+    ) -> dict[str, Any] | None:
+        """Read the selected output once and project only its requested information."""
+        record = self.state.artifact_record(output_id)
+        if (
+            not record or record["type"] != "ResearchRoleOutput"
+            or record["object_hash"] not in result_inputs
+        ):
+            raise RoleFieldError("output_artifact_ids", "output not bound to result")
+        output = ResearchRoleOutput.model_validate_json(
+            self.objects.get_bytes(record["object_hash"])
+        )
+        if (output.plan_id, output.task_id) != (plan_id, predecessor):
+            raise RoleFieldError("output_artifact_ids", "role-output identity mismatch")
+        source_hashes = frozenset(record["input_hashes"])
+        if member_artifact_id is not None:
+            if member_artifact_id not in output.member_artifact_ids:
+                return None
+            member = self.state.artifact_record(member_artifact_id)
+            if not member or member["object_hash"] not in source_hashes:
+                raise RoleFieldError("member_artifact_ids", "member lineage mismatch")
+            raw = self.objects.get_bytes(member["object_hash"]).decode("utf-8")
+            return {
+                "artifact_id": member_artifact_id,
+                "schema_version": member["schema_version"],
+                "object_hash": member["object_hash"],
+                "member_type": member["type"],
+                **evidence_window(raw, quality.context_excerpt_chars, offset),
+            }
+        if evidence_id is not None:
+            if evidence_id in output.evidence_ids:
+                selected = project_evidence(
+                    self.state, self.objects, {evidence_id: [source_hashes]}, quality,
+                    page=0, evidence_id=evidence_id, offset=offset,
+                )
+                return {"evidence": selected}
+            return None
+        for key in output.evidence_ids:
+            bindings.setdefault(key, []).append(source_hashes)
+        if page:
+            return None
+        size = quality.context_page_size
+        begin = member_page * size
+        if member_page and begin >= len(output.member_artifact_ids):
+            raise ValueError("member page outside this output")
+        return {
+            "artifact_id": output_id, "object_hash": record["object_hash"],
+            "schema_version": output.schema_version,
+            "evidence_count": len(output.evidence_ids),
+            "member_count": len(output.member_artifact_ids),
+            "member_artifact_ids": output.member_artifact_ids[begin:begin + size],
+            "next_member_page": (
+                member_page + 1 if begin + size < len(output.member_artifact_ids) else None
+            ),
+            "summary": evidence_window(output.summary, quality.context_excerpt_chars),
+        }
+
     def status(self, plan_id: str) -> dict[str, object]:
         plan = self.get_plan(plan_id)
         if plan is None:
@@ -781,13 +1138,17 @@ class ResearchTeamService:
             "blocked_tasks": sorted(blocked),
             "pending_tasks": sorted(pending),
             "ready_tasks": sorted(ready),
-            "reviewer_input": self.reviewer_input(plan_id)
+            "role_contexts": [
+                {"command": "research-team-task-context", "plan_id": plan_id, "task_id": task_id}
+                for task_id in sorted(ready)
+            ] if plan.backend == ResearchExecutionBackend.CHAT_ORCHESTRATED else [],
+            "reviewer_input": self.reviewer_input(plan_id, persist=False)
             if "investment-red-team" in ready
             else None,
             "full_research_input_ready": False,
         }
 
-    def reviewer_input(self, plan_id: str) -> dict[str, Any]:
+    def reviewer_input(self, plan_id: str, *, persist: bool = True) -> dict[str, Any]:
         """Reuse the existing Reviewer task; freeze one bounded dispute input.
 
         No model is called to discover disputes. Different registered valuations
@@ -810,8 +1171,6 @@ class ResearchTeamService:
             checkpoint = self._task_checkpoint(plan_id, task_id)
             if checkpoint is None or checkpoint["status"] != "COMPLETE":
                 return {"status": "INDEPENDENT_CASES_PENDING", "publication_authority": False}
-            if not self.objects.verify(str(checkpoint["object_hash"])):
-                raise ValueError("REVIEWER_INPUT_UNAVAILABLE")
             result = ResearchRoleResult.model_validate_json(
                 self.objects.get_bytes(str(checkpoint["object_hash"]))
             )
@@ -819,7 +1178,7 @@ class ResearchTeamService:
                 raise ValueError("REVIEWER_INPUT_LINEAGE_MISMATCH")
             for output_id in result.output_artifact_ids:
                 record = self.state.artifact_record(output_id)
-                if record is None or not self.objects.verify(str(record["object_hash"])):
+                if record is None:
                     raise ValueError("REVIEWER_INPUT_UNAVAILABLE")
                 output = ResearchRoleOutput.model_validate_json(
                     self.objects.get_bytes(str(record["object_hash"]))
@@ -830,8 +1189,6 @@ class ResearchTeamService:
                     member = self.state.artifact_record(member_id)
                     if member is None or member["type"] != model.__name__:
                         continue
-                    if not self.objects.verify(str(member["object_hash"])):
-                        raise ValueError("REVIEWER_INPUT_UNAVAILABLE")
                     case = model.model_validate_json(
                         self.objects.get_bytes(str(member["object_hash"]))
                     )
@@ -887,7 +1244,7 @@ class ResearchTeamService:
         )
         identity = "ReviewerDisputeInput:" + digest({"plan": plan_id, "frozen_input": body})
         existing = self.state.artifact_record(identity)
-        if existing is None:
+        if existing is None and persist:
             ref = self.objects.put_json(body)
             self.state.register_artifact(
                 artifact_id=identity,
@@ -901,6 +1258,10 @@ class ResearchTeamService:
             **body,
             "artifact_id": identity,
             "cross_review": dict(review["cursor"]) if review else None,
+            "rubric": (
+                {"anchors": REVIEW_ANCHORS, "schema": StructuredReview.model_json_schema()}
+                if persist else {"schema_version": "role-review-v1"}
+            ),
         }
 
     def _reviewer_position_questions(
@@ -918,6 +1279,7 @@ class ResearchTeamService:
             "DriverTree": DriverTree, "ForecastPack": ForecastPack, "ValuationPack": ValuationPack,
         }
         positions = {}
+        sources: dict[tuple[str, str, str], Any] = {}
         for side, case in (("BULL", bull), ("BEAR", bear)):
             indexed = {}
             for position in case.positions:
@@ -926,7 +1288,7 @@ class ResearchTeamService:
                 bindings = []
                 for artifact_id in position.evidence_artifact_ids:
                     record = self.state.artifact_record(artifact_id)
-                    if record is None or not self.objects.verify(str(record["object_hash"])):
+                    if record is None:
                         raise ValueError("REVIEWER_POSITION_SOURCE_UNAVAILABLE")
                     source_hash = str(record["object_hash"])
                     if source_hash not in case_source_hashes[side.lower() + "-case"]:
@@ -934,10 +1296,13 @@ class ResearchTeamService:
                     model = source_models.get(str(record["type"]))
                     if model is None:
                         raise ValueError("REVIEWER_POSITION_SOURCE_SCOPE_MISMATCH")
-                    source = decode_registered_artifact(
-                        self.objects.get_bytes(source_hash), model,
-                        registry_schema_version=record["schema_version"],
-                    )
+                    key = (source_hash, record["type"], record["schema_version"])
+                    if key not in sources:
+                        sources[key] = decode_registered_artifact(
+                            self.objects.get_bytes(source_hash), model,
+                            registry_schema_version=record["schema_version"],
+                        )
+                    source = sources[key]
                     source_as_of = getattr(source, "as_of", None)
                     if (
                         getattr(source, "company_id", None) != case.company_id
@@ -981,7 +1346,10 @@ class ResearchTeamService:
         from astock.core.state import utc_now_text
         from astock.research.debate_evaluation import digest
 
-        input_hash = digest({k: v for k, v in payload.items() if k != "cross_review"})
+        # The presentation rubric is versioned independently of the frozen call identity.
+        input_hash = digest({
+            k: v for k, v in payload.items() if k not in {"cross_review", "rubric"}
+        })
         operation_id = "dispute-review:" + digest({"input": key, "hash": input_hash})
         reserved = {
             "status": "RESERVED", "reason": "REVIEWER_CALL_ALREADY_RESERVED",
@@ -1044,6 +1412,10 @@ class ResearchTeamService:
             return reservation
         if reservation.get("status") != "RESERVED":
             raise ValueError("REVIEWER_OPERATION_NOT_RESERVED")
+        frozen = self.state.artifact_record(input_artifact_id)
+        if not frozen or frozen["type"] != "ReviewerDisputeInput":
+            raise ValueError("REVIEWER_INPUT_UNAVAILABLE")
+        validate_review(response, set(frozen["input_hashes"]))
         ref = self.objects.put_json({
             "input_artifact_id": input_artifact_id, "input_hash": input_hash,
             "operation_id": operation_id, "response": response, "publication_authority": False,
@@ -1262,7 +1634,9 @@ class ResearchTeamService:
                     self._financial_output_has_formal_coverage(output) for output in outputs
                 )
                 continue
-            typed = [self._typed_full_research_role_checks(task, output) for output in outputs]
+            typed = [
+                self._typed_full_research_role_checks(task, output, plan) for output in outputs
+            ]
             if typed and all(item is not None for item in typed):
                 for check in task.readiness_checks:
                     derived[check] = all(bool(item and item.get(check)) for item in typed)
@@ -1532,7 +1906,25 @@ class ResearchTeamService:
         self,
         task: ResearchTeamTask,
         output: ResearchRoleOutput,
+        plan: ResearchTeamPlan,
+        resolved: list[PolicyRegimeProfile | IndustryResearchOutcome] | None = None,
     ) -> dict[str, bool] | None:
+        if task.role is ResearchTaskRole.POLICY:
+            values = (
+                resolved if resolved is not None
+                else self._load_typed_member_artifacts(output, PolicyRegimeProfile)
+            )
+            bound = set(output.evidence_ids)
+            formal = bool(values) and len(values) == len(output.member_artifact_ids) and all(
+                isinstance(item, PolicyRegimeProfile)
+                and (plan.company_id is None or item.company_id == plan.company_id)
+                and set(item.evidence_ids) <= bound
+                for item in values
+            )
+            return {
+                check: bool(formal and output.readiness_check_results.get(check))
+                for check in task.readiness_checks
+            }
         if task.role is ResearchTaskRole.MACRO:
             values = self._load_typed_member_artifacts(output, MacroResearchOutcome)
             formal = bool(values) and all(

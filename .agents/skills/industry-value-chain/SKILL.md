@@ -20,6 +20,17 @@ Use the [shared team execution contract](../../../docs/architecture/research-spe
 3. Select peers before observing the desired valuation conclusion. Use business mix, geography, customer/end-market, scale, capital intensity and accounting scope; show exclusions and retain a valid “no comparable peer” outcome.
 4. Normalize period, currency, consolidation scope and one-off items. Produce cycle state, unit-economics drivers, base rates, competitive advantages/disadvantages and falsifiers.
 
+For material links use `IndustryResearchOutcome.transmission`. State the business segment,
+condition and observable operating outcome. Cite the source and counterevidence; a lag range
+needs a dated sample. Identify critical suppliers, channels and approvals in
+`operating_dependencies`; formal veto decisions remain with CriticalVeto. Retain signed
+institutional forecasts or target prices in `attributed_expectations`. Preserve the complete
+quoted forecast with its horizon and any negation, the report publisher and publication date,
+and the literal byline if naming an author. Put analyst interpretation in an INFERENCE link.
+An observed lag uses the registered validated FACT claim `industry.transmission_lag` for this
+industry, driver, outcome and business scope. Bind its reviewed source, sample, start date,
+end date and minimum/maximum in days. Leave `lag` empty when only the hypothesis is available.
+
 ## Required output contract
 
 - Set `INDUSTRY_PROFILE=true` only when value-chain evidence, profit-pool position, normalized peer methodology and falsifiers are frozen.

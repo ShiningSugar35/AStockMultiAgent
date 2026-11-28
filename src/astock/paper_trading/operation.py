@@ -52,6 +52,7 @@ from astock.schemas import (
     ReplayFeeSchedule,
     TradingSession,
 )
+from astock.schemas.portfolio_decision import InstrumentTradingUnitRule, SettlementCycle
 
 _SHANGHAI = ZoneInfo("Asia/Shanghai")
 _CONFIRMATION_DOMAIN = b"ASTOCK:PAPER_OPERATION_CONFIRMATION:v2\x00"
@@ -111,6 +112,10 @@ class PaperBoardRule:
     effective_from: date
     no_fixed_price_limit_first_n_sessions: int
     source_urls: tuple[str, ...]
+    minimum_quantity: int | None = None
+    quantity_step: int | None = None
+    limit_maximum: int | None = None
+    market_maximum: int | None = None
 
     def matches(self, symbol: str, trade_date: date) -> bool:
         return self.effective_from <= trade_date and any(
@@ -134,6 +139,29 @@ class PaperTradingRuleBook:
     effective_from: date
     price_limit_rules: tuple[PaperPriceLimitRule, ...]
     board_rules: tuple[PaperBoardRule, ...] = ()
+
+    def stock_unit(
+        self, market: Market, symbol: str, as_of: datetime, *, market_order: bool = False,
+    ) -> InstrumentTradingUnitRule:
+        board = self.board_rule(
+            market=market, symbol=symbol, trade_date=as_of.astimezone(_SHANGHAI).date(),
+        )
+        maximum = board.market_maximum if market_order else board.limit_maximum
+        if board.minimum_quantity is None or board.quantity_step is None or maximum is None:
+            raise _needs_info("Board classification lacks explicit declaration quantities")
+        return InstrumentTradingUnitRule(
+            schema_version="stock-declaration-unit-v2", instrument_id=f"{market.value}:{symbol}",
+            instrument_type=InstrumentType.STOCK, board=board.board,
+            order_method="MARKET" if market_order else "LIMIT",
+            minimum_buy_quantity=board.minimum_quantity,
+            minimum_sell_quantity=board.minimum_quantity,
+            buy_lot_size=board.quantity_step, sell_lot_size=board.quantity_step,
+            maximum_order_quantity=maximum,
+            allow_odd_lot_with_whole_lots=board.quantity_step > 1,
+            tick_size_cny=Decimal("0.01"), settlement_cycle=SettlementCycle.T1,
+            effective_from=board.effective_from, source_urls=sorted(board.source_urls),
+            created_at=as_of,
+        )
 
     def board_rule(
         self,
@@ -207,6 +235,10 @@ def load_paper_trading_rules(path: Path) -> PaperTradingRuleBook:
                 symbol_prefixes=prefixes,
                 effective_from=datetime.fromisoformat(str(value["effective_from"])).date(),
                 no_fixed_price_limit_first_n_sessions=first_n,
+                minimum_quantity=int(value["minimum_quantity"]),
+                quantity_step=int(value["quantity_step"]),
+                limit_maximum=int(value["limit_maximum"]),
+                market_maximum=int(value["market_maximum"]),
                 source_urls=tuple(str(item) for item in value.get("source_urls", [])),
             )
         )
@@ -958,6 +990,28 @@ class PaperOperationService:
             return self._recover(request, payload)
         raise AssertionError("unreachable operation payload")
 
+    def _stock_order_rules(
+        self, instrument: InstrumentRecord, payload: PaperPlaceOrderPayload,
+        *, submitted_at: datetime,
+    ) -> tuple[PaperInstrumentTradingFacts, InstrumentTradingUnitRule]:
+        if payload.limit_price_milli_yuan is not None:
+            raise _policy("Stock orders must keep the historical fen-only price contract")
+        classification = self.references.trading_classification(instrument, visible_at=submitted_at)
+        if (
+            classification.board not in {"MAIN", "STAR", "CHINEXT", "BSE"}
+            or classification.risk_status not in {"NORMAL", "RISK_WARNING"}
+            or not classification.fixed_price_limit_eligible
+            or not classification.suspension_status_verified
+            or classification.suspended
+        ):
+            raise _needs_info("Instrument trading classification is unknown or excluded")
+        if payload.market is Market.BJSE:
+            raise _needs_info("BSE order-price rounding semantics are not yet frozen")
+        unit = self.trading_rules.stock_unit(payload.market, payload.symbol, submitted_at)
+        if unit.board != classification.board:
+            raise _needs_info("Stock quantity rule disagrees with verified board")
+        return classification, unit
+
     def _place(
         self, request: PaperOperationRequest, payload: PaperPlaceOrderPayload
     ) -> dict[str, object]:
@@ -995,36 +1049,24 @@ class PaperOperationService:
             or instrument.status_date > local.date()
         ):
             raise _policy("Instrument is not proven tradable for the order session")
+        stock_unit: InstrumentTradingUnitRule | None = None
         etf_rule: ETFInstrumentExecutionRule | None = None
         execution_policy_rule_version: str | None = None
         execution_policy_hash: str | None = None
         if instrument.instrument_type is InstrumentType.STOCK:
-            if payload.limit_price_milli_yuan is not None:
-                raise _policy("Stock orders must keep the historical fen-only price contract")
-            if payload.qty % 100:
-                raise _policy("A-share stock order quantity must use 100-share lots")
-            fee_schedule = self.fee_schedule
-            classification = self.references.trading_classification(
-                instrument, visible_at=request.requested_at
+            classification, stock_unit = self._stock_order_rules(
+                instrument, payload, submitted_at=request.requested_at,
             )
-            if (
-                classification.board not in {"MAIN", "STAR", "CHINEXT", "BSE"}
-                or classification.risk_status not in {"NORMAL", "RISK_WARNING"}
-                or not classification.fixed_price_limit_eligible
-                or not classification.suspension_status_verified
-                or classification.suspended
-            ):
-                raise _needs_info("Instrument trading classification is unknown or excluded")
-            if payload.market is Market.BJSE:
-                raise _needs_info("BSE order-price rounding semantics are not yet frozen")
+            fee_schedule = self.fee_schedule
             board = classification.board
             risk_status = classification.risk_status
             trading_rule_version = self.trading_rules.rule_version
-            buy_lot_size = 100
-            sell_lot_size = 100
-            allow_odd_lot_full_exit = False
+            buy_lot_size = stock_unit.buy_lot_size
+            sell_lot_size = stock_unit.sell_lot_size
+            allow_odd_lot_full_exit = stock_unit.allow_odd_lot_full_exit
             tick_size_milli_yuan = 10
-            settlement_cycle = "T1"
+            settlement_cycle = stock_unit.settlement_cycle.value
+            # Stock bindings keep the independent ETF execution-policy fields NULL.
             is_st = instrument.is_st
         elif instrument.instrument_type is InstrumentType.ETF:
             policy = self.etf_execution_policy
@@ -1146,6 +1188,22 @@ class PaperOperationService:
         self._register_fee_schedule(fee_schedule)
         if self.etf_execution_policy is not None and etf_rule is not None:
             self._register_etf_execution_policy(self.etf_execution_policy)
+        if stock_unit is not None:
+            sell = payload.side.value == "SELL"
+            balances = [0]
+            if sell:
+                # execute() holds ledger.atomic() across validation and reservation.
+                with self.ledger.transaction() as connection:
+                    position = connection.execute(
+                        "SELECT qty_total,qty_available FROM position "
+                        "WHERE account_id=? AND symbol=?",
+                        (request.account_id, payload.symbol),
+                    ).fetchone()
+                balances = list(position) if position else [0]
+            if not all(stock_unit.quantity_ranges(
+                sell=sell, balance=int(balance), lower=payload.qty, upper=payload.qty,
+            ) for balance in balances):
+                raise _policy("Stock order violates effective declaration quantity rule")
         natural_lot = buy_lot_size if payload.side.value == "BUY" else sell_lot_size
         ledger_lot_size = natural_lot if payload.qty % natural_lot == 0 else 1
         order = self.ledger.place_order(
@@ -1162,6 +1220,9 @@ class PaperOperationService:
             lot_size=ledger_lot_size,
             position_identity=(payload.market, instrument.instrument_id),
         )
+        if stock_unit is not None:
+            ref = self.objects.put_json(stock_unit.model_dump(mode="json"))
+            trading_rule_version += "+unit-v2:" + ref.sha256
         expires_at = (
             datetime.combine(local.date(), time(15, 0), _SHANGHAI)
             if payload.validity is PaperOrderValidity.DAY
@@ -1194,7 +1255,7 @@ class PaperOperationService:
                 payload.daily_release_id,
                 payload.fee_rule_version,
                 paper_fee_schedule_hash(fee_schedule),
-                trading_rule_version,
+                self.trading_rules.rule_version if stock_unit else trading_rule_version,
                 execution_policy_rule_version,
                 execution_policy_hash,
                 buy_lot_size,
@@ -1578,6 +1639,16 @@ class PaperOperationService:
                         issues.append(f"REPORT_BINDING_MISMATCH:{row['operation_id']}")
             object_queries = (
                 (
+                    "stock_declaration_unit",
+                    "SELECT b.order_id,substr(b.trading_rule_version, "
+                    "instr(b.trading_rule_version,'+unit-v2:')+9) AS unit_hash "
+                    "FROM paper_order_rule_binding b JOIN order_record o ON o.order_id=b.order_id "
+                    "WHERE o.account_id=? AND b.instrument_type='STOCK' "
+                    "AND instr(b.trading_rule_version,'+unit-v2:')>0",
+                    "order_id",
+                    "unit_hash",
+                ),
+                (
                     "paper_fee_schedule_release",
                     "SELECT DISTINCT f.rule_version,f.schedule_object_hash "
                     "FROM paper_fee_schedule_release f "
@@ -1638,7 +1709,11 @@ class PaperOperationService:
             for table, query, identity, object_column in object_queries:
                 rows = connection.execute(query, (account_id,)).fetchall()
                 for row in rows:
-                    if not self.objects.verify(str(row[object_column])):
+                    try:
+                        verified = self.objects.verify(str(row[object_column]))
+                    except ValueError:
+                        verified = False
+                    if not verified:
                         issues.append(f"OBJECT_CORRUPT:{table}:{row[identity]}")
         return issues
 

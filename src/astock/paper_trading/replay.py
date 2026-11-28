@@ -33,6 +33,7 @@ from astock.schemas import (
     TimestampSemantics,
     TradingSession,
 )
+from astock.schemas.portfolio_decision import InstrumentTradingUnitRule
 
 _SHANGHAI = ZoneInfo("Asia/Shanghai")
 
@@ -453,11 +454,46 @@ class PaperReplayService:
                 failure_class=FailureClass.CONFLICT,
             )
         if request.instrument_type is InstrumentType.STOCK:
+            price_version, marker, digest = str(binding.get("trading_rule_version")).partition(
+                "+unit-v2:"
+            )
+            if marker:
+                objects = self.ledger.objects
+                if (objects is None or len(digest) != 64
+                        or any(char not in "0123456789abcdef" for char in digest)
+                        or not objects.verify(digest)):
+                    raise PolicyError("Frozen stock declaration rule is unavailable",
+                                      failure_class=FailureClass.DATA_QUALITY)
+                rule = InstrumentTradingUnitRule.model_validate_json(objects.get_bytes(digest))
+                trade_date = order.submitted_at.astimezone(_SHANGHAI).date()
+                if (
+                    rule.schema_version != "stock-declaration-unit-v2"
+                    or binding.get("execution_policy_rule_version") is not None
+                    or binding.get("execution_policy_hash") is not None
+                    or binding.get("price_limit_rule_version") != price_version
+                    or rule.instrument_type is not InstrumentType.STOCK
+                    or rule.order_method != "LIMIT"
+                    or rule.instrument_id != binding.get("instrument_id")
+                    or rule.board != binding.get("board") or rule.created_at != order.submitted_at
+                    or not rule.effective_from <= trade_date <= (rule.effective_until or trade_date)
+                    or rule.buy_lot_size != _binding_int(binding, "buy_lot_size")
+                    or rule.sell_lot_size != _binding_int(binding, "sell_lot_size")
+                    or rule.allow_odd_lot_full_exit != _binding_int(
+                        binding, "allow_odd_lot_full_exit"
+                    )
+                    or _binding_int(binding, "tick_size_milli_yuan") != 10
+                    or binding.get("settlement_cycle") != rule.settlement_cycle.value
+                ):
+                    raise PolicyError("Stock replay declaration binding mismatch",
+                                      failure_class=FailureClass.CONFLICT)
+                step = rule.buy_lot_size if order.side is OrderSide.BUY else rule.sell_lot_size
+                return step, 10, order.side is OrderSide.SELL and rule.allow_odd_lot_full_exit
             if (
                 binding.get("execution_policy_rule_version") is not None
                 or binding.get("execution_policy_hash") is not None
                 or _binding_int(binding, "buy_lot_size", default=0) != 100
                 or _binding_int(binding, "sell_lot_size", default=0) != 100
+                or _binding_int(binding, "allow_odd_lot_full_exit", default=0) != 0
                 or _binding_int(binding, "tick_size_milli_yuan", default=0) != 10
                 or binding.get("settlement_cycle") != "T1"
             ):

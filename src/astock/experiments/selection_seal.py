@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import json
 from contextlib import closing
+from datetime import datetime
 from typing import Any, Final
 from zoneinfo import ZoneInfo
 
+from astock.core.errors import StorageError
 from astock.core.hashing import canonical_json_bytes
 from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore, utc_now_text
@@ -211,9 +213,11 @@ class RegisteredSelectionSeal:
 _RECORD_VERSION: Final = "strategy-experiment-record-v1"
 
 
-def _safe_failure(stage: str, error: Exception) -> dict[str, str]:
+def _safe_failure(stage: str, error: Exception | KeyboardInterrupt) -> dict[str, str]:
     """Only fixed classifications; never exception messages, paths or environment values."""
-    if isinstance(error, OSError):
+    if isinstance(error, KeyboardInterrupt):
+        category = "OPERATOR_INTERRUPT"
+    elif isinstance(error, OSError):
         category = "IO_ERROR"
     elif isinstance(error, (ValueError, TypeError)):
         category = "INPUT_OR_CONTRACT_ERROR"
@@ -369,7 +373,12 @@ class RegisteredExperimentRun:
                     raise ValueError("registered experiment report binding mismatch")
                 self._verify_completed_report(report)
                 return report
-            raise ExperimentRunUnavailable(self._unavailable("FAILED", result))
+            status = result.get("status")
+            if status not in {"FAILED", "ABORTED", "ABANDONED"}:
+                raise ValueError("unknown registered experiment status")
+            envelope = {"schema_version", "record_kind", "run_artifact_id", "input_hashes"}
+            details = {key: value for key, value in result.items() if key not in envelope}
+            raise ExperimentRunUnavailable(self._unavailable(status, details))
         if recover_recorded:
             report = self._recover()
             if report is not None:
@@ -410,10 +419,11 @@ class RegisteredExperimentRun:
             raise ValueError("successful attempt query binding mismatch")
         self._finish_attempt(query, {"status": "SUCCEEDED", "trial": trial})
 
-    def failed(self, query: Query, stage: str, error: Exception) -> None:
+    def failed(self, query: Query, stage: str, error: Exception | KeyboardInterrupt) -> None:
         if stage not in {"EVALUATE", "VALIDATE_EVIDENCE", "CALCULATE_METRICS"}:
             raise ValueError("unknown experiment failure stage")
-        self._finish_attempt(query, {"status": "FAILED", "failure": _safe_failure(stage, error)})
+        status = "ABORTED" if isinstance(error, KeyboardInterrupt) else "FAILED"
+        self._finish_attempt(query, {"status": status, "failure": _safe_failure(stage, error)})
 
     def _finish_attempt(self, query: Query, fields: dict[str, Any]) -> None:
         if not self._owned or self._read(
@@ -479,7 +489,7 @@ class RegisteredExperimentRun:
                 raise ValueError("recorded attempt start binding mismatch")
             if terminal is not None and (
                 started is None or terminal.get("query_hash") != digest(query)
-                or terminal.get("status") not in {"SUCCEEDED", "FAILED"}
+                or terminal.get("status") not in {"SUCCEEDED", "FAILED", "ABORTED"}
             ):
                 raise ValueError("recorded attempt terminal binding mismatch")
             rows.append({
@@ -564,6 +574,15 @@ class RegisteredExperimentRun:
             "market_validation_claim": False,
             "trust_boundary": "HOST_ADMITTED_CANONICAL_RELEASE_AND_LAGGED_DAILY_CLOSE_MODEL",
         }
+        from astock.experiments.market_evaluator import VERSION, registered_training_diagnostics
+
+        if self.plan.request.executor_version == VERSION:
+            record = self.state.artifact_record(self.artifact_id)
+            assert record is not None
+            report["selection_statistics"] = registered_training_diagnostics(
+                self.state, self.objects, self.plan, report,
+                created_at=datetime.fromisoformat(str(record["created_at"])),
+            )
         report.pop("report_hash", None)
         report["report_hash"] = digest(report)
         self._put(self.result_id, "StrategyExperimentResult", {
@@ -572,25 +591,50 @@ class RegisteredExperimentRun:
         self._owned = False
         return json.loads(canonical_json_bytes(report))
 
-    def fail(self, stage: str, error: Exception) -> dict[str, Any]:
-        if not self._owned or stage not in {"CONSTRUCT_EVALUATOR", "COORDINATE"}:
-            raise ValueError("unknown or unowned run failure stage")
-        details = {
-            "status": "FAILED", "failure": _safe_failure(stage, error),
-            **self._inventory(),
-        }
-        self._put(self.result_id, "StrategyExperimentResult", details)
+    def fail(self, stage: str, error: Exception | KeyboardInterrupt) -> dict[str, Any]:
+        if stage not in {"CONSTRUCT_EVALUATOR", "COORDINATE"}:
+            raise ValueError("unknown run failure stage")
+        status = "ABORTED" if isinstance(error, KeyboardInterrupt) else "FAILED"
+        return self._stop(status, _safe_failure(stage, error))
+
+    def abandon_before_evaluation(self) -> dict[str, Any]:
+        return self._stop("ABANDONED", {"stage": "BEFORE_EVALUATION",
+                                        "reason_code": "OPERATOR_ABANDONED"})
+
+    def _stop(self, status: str, failure: dict[str, str]) -> dict[str, Any]:
+        if not self._owned:
+            raise ValueError("experiment termination has no reserved owner")
+        try:
+            inventory = self._inventory()
+        except (ValueError, OSError, StorageError):
+            if status == "ABANDONED":
+                raise
+            # A broken seal cannot authorize evaluation or erase the observed failure.
+            inventory = {"inventory_status": "UNAVAILABLE", "selection_sealed": None}
+        if status == "ABANDONED" and (
+            inventory["selection_sealed"]
+            or any(item["status"] != "NOT_ATTEMPTED" for item in inventory["attempts"])
+        ):
+            raise ValueError("only a newly reserved unstarted plan can be abandoned")
+        details = {"status": status, "failure": failure, **inventory}
+        report = self._unavailable(status, details)
+        self._put(self.result_id, "StrategyExperimentResult", {
+            "status": status, **report["details"],
+        })
         self._owned = False
-        return self._unavailable("FAILED", details)
+        return report
 
     def _unavailable(self, status: str, details: dict[str, Any]) -> dict[str, Any]:
-        if len(canonical_json_bytes(details)) > self.plan.policy.max_artifact_bytes // 2:
+        if not details.get("details_truncated") and (
+            len(canonical_json_bytes(details)) > self.plan.policy.max_artifact_bytes // 2
+        ):
             attempts = details.get("attempts", [])
             details = {
+                "status": status,
                 "details_truncated": True,
                 "attempt_status_counts": {
                     state: sum(item["status"] == state for item in attempts)
-                    for state in ("NOT_ATTEMPTED", "INCOMPLETE", "SUCCEEDED", "FAILED")
+                    for state in ("NOT_ATTEMPTED", "INCOMPLETE", "SUCCEEDED", "FAILED", "ABORTED")
                 },
                 "failure": details.get("failure"),
             }
@@ -598,11 +642,12 @@ class RegisteredExperimentRun:
             "authority": "RESEARCH_ONLY", "status": "UNAVAILABLE",
             "experiment_status": status, "experiment_run_artifact_id": self.artifact_id,
             "experiment_result_artifact_id": (
-                self.result_id if status == "FAILED" else None
+                self.result_id if status in {"FAILED", "ABORTED", "ABANDONED"} else None
             ),
             "details": details,
             "reason_code": (
                 "EXPERIMENT_RECORDED_FAILURE" if status == "FAILED" else
+                "EXPERIMENT_RECORDED_" + status if status in {"ABORTED", "ABANDONED"} else
                 "LEGACY_SELECTION_ALREADY_CONSUMED_NO_RUN_RECORD"
                 if status == "LEGACY_SELECTION_CONSUMED" else
                 "EXPERIMENT_INCOMPLETE_REQUIRES_EXPLICIT_RECORDED_RECOVERY"

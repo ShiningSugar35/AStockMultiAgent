@@ -160,6 +160,9 @@ def _seed(
                 as_of=financial_as_of,
                 industry_profile=FinancialIndustryProfile.GENERAL_INDUSTRIAL,
                 facts=audit_facts,
+                requested_rule_ids=(
+                    ["inventory_operating_cost_ratio"] if financial_status == "NEEDS_INFO" else []
+                ),
             )
         )
         financial_audit_run_id = financial.pack.audit_run_id

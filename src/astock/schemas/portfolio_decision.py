@@ -232,18 +232,54 @@ class InstrumentTradingUnitRule(AStockModel):
     schema_version: str = "instrument-trading-unit-rule-v1"
     instrument_id: str = Field(min_length=1)
     instrument_type: InstrumentType
+    # Legacy lot fields are the increment. Historical ETF rules omit the minimum.
     buy_lot_size: int = Field(gt=0)
     sell_lot_size: int = Field(gt=0)
+    minimum_buy_quantity: int | None = Field(default=None, gt=0)
+    minimum_sell_quantity: int | None = Field(default=None, gt=0)
+    maximum_order_quantity: int | None = Field(default=None, gt=0)
+    order_method: Literal["LIMIT", "MARKET"] = "LIMIT"
+    board: str | None = None
+    effective_until: date | None = None
     allow_odd_lot_full_exit: bool = True
+    allow_odd_lot_with_whole_lots: bool = False
     tick_size_cny: Decimal = Field(gt=0)
     settlement_cycle: SettlementCycle
     effective_from: date
     source_urls: list[str] = Field(min_length=1)
 
+    def quantity_ranges(
+        self, *, sell: bool, balance: int, lower: int, upper: int,
+    ) -> list[range]:
+        """Legal nonzero declarations as compact arithmetic progressions."""
+        step = self.sell_lot_size if sell else self.buy_lot_size
+        minimum = (self.minimum_sell_quantity if sell else self.minimum_buy_quantity) or step
+        lower = max(1, lower)
+        if self.maximum_order_quantity is not None:
+            upper = min(upper, self.maximum_order_quantity)
+        if sell:
+            upper = min(upper, balance)
+        starts = [minimum]
+        if sell and self.allow_odd_lot_full_exit:
+            residual = balance % step
+            if residual and self.allow_odd_lot_with_whole_lots:
+                starts.append(residual)
+            elif balance < minimum or residual:
+                if lower <= balance <= upper:
+                    starts.append(balance)
+        ranges = []
+        for start in starts:
+            first = start + max(0, (lower - start + step - 1) // step) * step
+            if first <= upper:
+                ranges.append(range(first, upper + 1, step))
+        return ranges
+
     @model_validator(mode="after")
     def validate_rule(self) -> InstrumentTradingUnitRule:
         if self.source_urls != sorted(set(self.source_urls)):
             raise ValueError("trading rule source urls must be sorted and unique")
+        if self.effective_until is not None and self.effective_until < self.effective_from:
+            raise ValueError("inverted trading-rule effective dates")
         return self
 
 
@@ -901,6 +937,7 @@ class PortfolioTransitionRequest(AStockModel):
     current_quantities: dict[str, int] = Field(default_factory=dict)
     implementation_account_id: str | None = Field(default=None, min_length=1)
     implementation_lane: Literal["ACTUAL", "PAPER"] | None = None
+    compare_milp: bool = False
     implementation_costs: list[PortfolioImplementationCostInput] = Field(default_factory=list)
     trading_rules: list[InstrumentTradingUnitRule] = Field(default_factory=list)
     supplemental_assets: list[SupplementalPortfolioAsset] = Field(default_factory=list)
@@ -921,6 +958,17 @@ class PortfolioTransitionRequest(AStockModel):
         return self
 
 
+class DiscreteSolverComparison(AStockModel):
+    status: Literal["OPTIMAL", "LIMIT", "INFEASIBLE", "ERROR", "UNAVAILABLE"]
+    feasible: bool = False
+    objective: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    heuristic_objective: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    relative_gap: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    elapsed_seconds: float = Field(ge=0, allow_inf_nan=False)
+    reason: str | None = None
+    selected_method: Literal["MILP", "HEURISTIC", "NONE"] = "NONE"
+
+
 class PortfolioImplementationAssessment(AStockModel):
     """Read-only output after existing bands/lots; never an execution authorization."""
     schema_version: str = "portfolio-implementation-assessment-v1"
@@ -935,6 +983,7 @@ class PortfolioImplementationAssessment(AStockModel):
     cash_after_cost: float | None = Field(default=None, ge=0, le=1)
     annualized_volatility: float | None = Field(default=None, ge=0)
     target_exposure_deviation: float | None = None
+    solver_comparison: DiscreteSolverComparison | None = None
     optimality_claim: Literal[False] = False
     execution_allowed: Literal[False] = False
 

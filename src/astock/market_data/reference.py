@@ -18,6 +18,7 @@ import httpx
 from pydantic import ValidationError
 
 from astock.core.credentials import credential_is_configured
+from astock.core.dataset_contracts import DatasetStatus, assess_daily_coverage
 from astock.core.errors import AStockError, StorageError
 from astock.core.hashing import canonical_json_bytes, content_hash
 from astock.core.object_store import ObjectStore
@@ -472,6 +473,7 @@ class MarketReferenceService:
         end: date,
         *,
         live: bool,
+        suspended_sessions: set[date] | None = None,
     ) -> tuple[list[DailyBarObservation], list[str], datetime, list[str], bool]:
         provider = self._route_provider(step, "market.daily_unadjusted", live=live)
         if step.operation == "tushare-daily":
@@ -507,9 +509,13 @@ class MarketReferenceService:
                     ["BAOSTOCK_INCOMPLETE"],
                     False,
                 )
+            step_suspended: set[date] = set()
             records = _parse_baostock_daily(
-                envelope, snapshot.snapshot_id, symbol, market, start, end
+                envelope, snapshot.snapshot_id, symbol, market, start, end,
+                suspended_sessions=step_suspended,
             )
+            if suspended_sessions is not None:
+                suspended_sessions.update(step_suspended)
             complete = self._daily_window_complete(records, market, start, end)
             reasons = [] if complete else ["BAOSTOCK_DAILY_WINDOW_INCOMPLETE"]
             return (
@@ -607,6 +613,7 @@ class MarketReferenceService:
         attempted_provider_ids: set[str],
         symbol: str,
         market: Market,
+        suspended_sessions: set[date] | None = None,
     ) -> tuple[bool, list[str], datetime, list[str]]:
         latest = max(primary_records, key=lambda item: item.session_date)
         daily_volume_quantums = {
@@ -674,6 +681,7 @@ class MarketReferenceService:
                     latest.session_date,
                     latest.session_date,
                     live=True,
+                    suspended_sessions=suspended_sessions,
                 )
             except (
                 AStockError,
@@ -706,6 +714,9 @@ class MarketReferenceService:
             validation_snapshots.extend(shadow_snapshots)
             validation_available = max(validation_available, shadow_available)
             validation_reasons.extend(shadow_reasons)
+            if suspended_sessions is not None and latest.session_date in suspended_sessions:
+                validation_reasons.append("OHLCV_SUSPENSION_CONFLICTED")
+                return True, validation_snapshots, validation_available, validation_reasons
             shadow = next(
                 (item for item in shadow_records if item.session_date == latest.session_date),
                 None,
@@ -1343,6 +1354,22 @@ class MarketReferenceService:
         *,
         live: bool = False,
     ) -> ReferenceSyncReport:
+        if end < start:
+            raise ValueError("daily reference end precedes start")
+        expected = self.official_calendar.config.open_dates(market, start, end)
+        if expected == () and end <= datetime.now(UTC).astimezone(_SHANGHAI).date():
+            calendar = self.official_calendar.materialize(market, start, end)
+            if calendar is None:
+                raise ValueError("official calendar unexpectedly unavailable")
+            _, snapshot = calendar
+            return self._release(
+                command="sync-daily", dataset_kind=ReferenceDatasetKind.DAILY_UNADJUSTED,
+                scope_key=f"{market.value}:{symbol}", provider_id=snapshot.source_id,
+                raw_snapshot_ids=[snapshot.snapshot_id], records=[],
+                requested_start=start, requested_end=end,
+                available_at=snapshot.available_to_system_at, complete=True,
+                reasons=["OFFICIAL_MARKET_CLOSED_NO_PRICE_FILL"],
+            )
         route = self._capability_route(
             "market.daily_unadjusted",
             live=live,
@@ -1360,6 +1387,7 @@ class MarketReferenceService:
         best_partial: tuple[int, ReferenceRouteStep, list[DailyBarObservation]] | None = None
         observed_by_provider: dict[str, list[DailyBarObservation]] = {}
         attempted_provider_ids: set[str] = set()
+        suspended_sessions: set[date] = set()
         for step_index, step in enumerate(route):
             provider_id = step.provider_id
             attempted_provider_ids.add(provider_id)
@@ -1378,7 +1406,10 @@ class MarketReferenceService:
                     step_available,
                     step_reasons,
                     step_complete,
-                ) = self._run_daily_route_step(step, symbol, market, start, end, live=live)
+                ) = self._run_daily_route_step(
+                    step, symbol, market, start, end, live=live,
+                    suspended_sessions=suspended_sessions,
+                )
             except (
                 AStockError,
                 BaoStockCaptureError,
@@ -1457,6 +1488,7 @@ class MarketReferenceService:
                 attempted_provider_ids=attempted_provider_ids,
                 symbol=symbol,
                 market=market,
+                suspended_sessions=suspended_sessions,
             )
             snapshot_ids.extend(validation_snapshots)
             available_at = max(available_at, validation_available)
@@ -1476,6 +1508,7 @@ class MarketReferenceService:
             reasons=list(dict.fromkeys(reasons)),
             failed=not records,
             conflicted=conflicted,
+            suspended_sessions=suspended_sessions,
         )
 
     def sync_corporate_actions(
@@ -2383,8 +2416,41 @@ class MarketReferenceService:
         reasons: list[str],
         failed: bool = False,
         conflicted: bool = False,
+        suspended_sessions: set[date] | None = None,
     ) -> ReferenceSyncReport:
         actual_dates = [_record_date(item) for item in records]
+        assessment = None
+        if (
+            dataset_kind is ReferenceDatasetKind.DAILY_UNADJUSTED
+            and requested_start is not None and requested_end is not None
+        ):
+            market = Market(scope_key.split(":", 1)[0])
+            snapshots = [self.state.get_snapshot(item) for item in raw_snapshot_ids]
+            valid = [item for item in snapshots if item is not None]
+            suspended = suspended_sessions or set()
+            expected_sessions = self.official_calendar.config.open_dates(
+                market, requested_start, requested_end,
+            )
+            assessment = assess_daily_coverage(
+                expected_sessions=expected_sessions,
+                observed_sessions=actual_dates, suspended_sessions=sorted(suspended),
+                requested_end=requested_end,
+                checked_at=(
+                    available_at if valid and expected_sessions != () else datetime.now(UTC)
+                ),
+                available_at=available_at if valid else None,
+                transport_succeeded=any(
+                    item.fetch_status is FetchStatus.SUCCEEDED for item in valid
+                ),
+                source_revisions={item.snapshot_id: item.object_sha256 for item in valid},
+                conflicted=conflicted,
+            )
+            if assessment.status in {DatasetStatus.SUSPENDED, DatasetStatus.MARKET_CLOSED}:
+                failed = False
+            if assessment.status is DatasetStatus.FAILED and records:
+                conflicted = True
+                complete = False
+            reasons = list(dict.fromkeys([*reasons, assessment.reason]))
         status = (
             ReferenceCoverageStatus.CONFLICTED
             if records and conflicted
@@ -2409,6 +2475,7 @@ class MarketReferenceService:
             record_count=len(records),
             status=status,
             reason_codes=list(dict.fromkeys(reasons)),
+            dataset_assessment=assessment,
         )
         if not records or conflicted:
             return ReferenceSyncReport(
@@ -3014,6 +3081,8 @@ def _parse_baostock_daily(
     requested_market: Market,
     start: date,
     end: date,
+    *,
+    suspended_sessions: set[date] | None = None,
 ) -> list[DailyBarObservation]:
     fields = {name: index for index, name in enumerate(envelope.fields)}
     available = envelope.request_finished_at
@@ -3031,6 +3100,15 @@ def _parse_baostock_daily(
         session = date.fromisoformat(row[fields["date"]])
         if session < start or session > end:
             continue
+        if "tradestatus" in fields:
+            status = row[fields["tradestatus"]]
+            if status not in {"0", "1"}:
+                raise ValueError("BaoStock daily trade status is invalid")
+            if status == "0":
+                # SDK suspension rows can carry an unchanged close; never expose it as a trade.
+                if suspended_sessions is not None:
+                    suspended_sessions.add(session)
+                continue
         payload = {
             "market": market.value,
             "symbol": symbol,

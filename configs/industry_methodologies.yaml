@@ -1,6 +1,6 @@
 schema_version: industry-methodologies-v1
-registry_version: industry-methodologies-v1
-released_at: 2026-09-14T00:00:00Z
+registry_version: industry-methodologies-v2
+released_at: 2026-11-28T00:00:00Z
 policy:
   private_skill_required_for_analysis: false
   specialist_draft_required: false
@@ -71,6 +71,8 @@ methodologies:
       - 新进入者、替代品、客户议价、供应商议价和竞争强度如何改变利润池？
       - PESTLE 外部因素中哪些会改变需求、供给、成本、资本强度或监管约束？
       - 公司相对行业的竞争优势是否可由资源、能力和可验证经营指标支持？
+      - 订单、终端销售、库存、交付和收款分别由何种样本支持？滞后和弹性须注明业务、区间和适用期，缺数据留未知。
+      - CR5的市场边界、分母、观察期和实际定价行为是什么？技术替代在何种使用场景可与原产品共存？
     operating_metrics: [市场规模与增速, 市占率, 毛利率与经营利润率, ROIC, 销售资本比, 营运资本强度, 资本开支强度]
     valuation_lenses: [行业中枢利润率, ROIC与资本成本, 周期标准化盈利, 同业倍数可比性, DCF]
     red_flags: [把行业景气当公司护城河, 单一估值倍数跨行业比较, 忽略资本强度, 忽略会计口径和租赁研发调整, 用行业标签替代公司证据]
@@ -263,6 +265,7 @@ methodologies:
     source_ids: [cfa-industry-competitive-analysis, damodaran-sector-benchmarks]
     analysis_questions:
       - 原料价格、产品价格与加工价差如何决定单位盈利，价差处于周期什么位置？
+      - 成品油定价机制覆盖哪些产品？分业务核对库存计价、采购周期、税费、临时调控及现金成本，区分规则价格与实际利润。
       - 新增产能、开工率、库存与检修如何影响未来有效供给和议价权？
       - 能耗、环保、安全和技术路线变化是否会改变边际成本与资本开支需求？
     operating_metrics: [产品价格, 原料价格, 产品价差, 开工率, 库存, 新增产能, 单位能耗, 毛利率, 资本开支, ROIC]

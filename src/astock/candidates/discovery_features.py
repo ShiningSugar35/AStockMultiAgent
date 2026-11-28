@@ -17,6 +17,7 @@ from dataclasses import dataclass, replace
 from datetime import date, timedelta
 from decimal import Context, Decimal, DecimalException, Inexact, Underflow, localcontext
 
+from astock.core.metric_registry import FINANCIAL_DSO_TTM
 from astock.financial_integrity.advanced_calculations import midrank_percentile
 from astock.financial_integrity.calculations import decimal_ratio
 from astock.schemas.financial import (
@@ -606,6 +607,30 @@ def build_discovery_features(
             _ratio(_linear((current, prior), (1, -1)), prior) if applicable else not_industrial,
             "(current_balance - prior_comparable_balance) / positive_prior_balance",
         )
+    opening = index.exact(Field.ACCOUNTS_RECEIVABLE, None, ttm_start - timedelta(days=1))
+    closing = index.exact(Field.ACCOUNTS_RECEIVABLE, None, period_end)
+    elapsed_days = (period_end - ttm_start).days + 1
+    dso = not_industrial
+    if applicable and statement_scope is not Scope.CONSOLIDATED:
+        dso = _Value(Status.NOT_APPLICABLE, reasons=("CONSOLIDATED_STATEMENT_REQUIRED",))
+    elif applicable:
+        dso = _ratio(
+            _linear((opening, closing), (elapsed_days, elapsed_days)),
+            _linear((revenue,), (2,)),
+        )
+        if dso.value is not None and any(
+            item.value is not None and item.value < 0 for item in (opening, closing)
+        ):
+            dso = _collect(
+                (opening, closing, revenue), status=Status.INSUFFICIENT_DATA,
+                reason="NEGATIVE_RECEIVABLE_BALANCE",
+            )
+    add(
+        "DSO_TTM_DAYS", dso,
+        f"{FINANCIAL_DSO_TTM.metric_id}@{FINANCIAL_DSO_TTM.version}: "
+        "average(opening_receivables,closing_receivables) * actual_ttm_days / positive_revenue_ttm",
+        unit=Unit.DAYS, start=ttm_start,
+    )
     annual_end = period_end if period_end.month == 12 else prior_year_end
     years = [
         index.ytd(Field.NET_PROFIT_INCOME, annual_end.replace(year=annual_end.year - offset))

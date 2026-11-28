@@ -108,7 +108,7 @@ portfolio:
   target_position_max: 8
   allow_fewer_positions: true
   allow_cash: true
-  lot_size_shares: 100
+  # Declaration quantities use the effective stock board rule in paper_trading_rules.yaml.
   min_position_weight: 0.02
   max_order_adv_fraction: 0.05
   cvar_confidence: 0.95

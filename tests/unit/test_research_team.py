@@ -69,6 +69,7 @@ from astock.schemas.research_seeds import (
 from astock.schemas.research_team import (
     FullResearchInputReadinessRequest,
     FullResearchInputReadinessStatus,
+    PolicyRegimeProfile,
     ResearchCoverageRequest,
     ResearchExecutionBackend,
     ResearchRoleOutput,
@@ -321,9 +322,10 @@ def _typed_role_evidence(
     objects: ObjectStore,
     *,
     suffix: str,
+    company_id: str = "600000",
 ) -> str:
-    payload = f"typed role evidence {suffix}".encode()
-    raw_ref = objects.put_json({"suffix": suffix})
+    payload = f"typed role evidence for {company_id}: {suffix}".encode()
+    raw_ref = objects.put_json({"company_id": company_id, "suffix": suffix})
     snapshot = SourceSnapshot(
         snapshot_id=f"snapshot:{suffix}",
         source_id=f"official:{suffix}",
@@ -337,10 +339,10 @@ def _typed_role_evidence(
     state.register_snapshot(snapshot)
     document = SourceDocument(
         document_id=f"document:{suffix}",
-        title=f"Typed role evidence {suffix}",
+        title=f"Typed role evidence for {company_id}: {suffix}",
         publisher="TEST_EXCHANGE",
         document_type=DocumentType.ANNOUNCEMENT,
-        company_ids=["600000"],
+        company_ids=[company_id],
         published_at=NOW,
         effective_at=NOW,
         disclosure_id=f"disclosure:{suffix}",
@@ -385,7 +387,7 @@ def _typed_role_evidence(
             excerpt_object_sha256=page_ref.sha256,
             evidence_grade=EvidenceGrade.PRIMARY_OFFICIAL,
             fact_status=FactStatus.DIRECT,
-            entity_ids=["company:600000"],
+            entity_ids=[f"company:{company_id}"],
             valid_from=NOW,
             available_to_system_at=NOW,
             rights_status="TEST_FIXTURE",
@@ -427,6 +429,7 @@ def _typed_role_member_ids(
     assert plan is not None
     task = next(item for item in plan.tasks if item.task_id == task_id)
     if task.role not in {
+        ResearchTaskRole.POLICY,
         ResearchTaskRole.MACRO,
         ResearchTaskRole.INDUSTRY,
         ResearchTaskRole.FUNDAMENTAL,
@@ -439,13 +442,22 @@ def _typed_role_member_ids(
         return None
 
     suffix = f"{plan_id}:{task_id}"
-    evidence_id = _typed_role_evidence(state, objects, suffix=suffix)
+    instrument = plan.company_id or "600000"
+    evidence_id = _typed_role_evidence(state, objects, suffix=suffix, company_id=instrument)
     source_id = f"test-source:{suffix}"
     _register_output(state, objects, source_id)
     source_record = state.artifact_record(source_id)
     assert source_record is not None
     source_hash = str(source_record["object_hash"])
-    instrument = plan.company_id or "600000"
+
+    if task.role is ResearchTaskRole.POLICY:
+        return [_register_typed_component(
+            state, objects, artifact_id=f"PolicyRegimeProfile:{suffix}",
+            component=PolicyRegimeProfile(
+                as_of=NOW, company_id=instrument, evidence_ids=[evidence_id],
+                summary="frozen policy",
+            ),
+        )]
 
     if task.role is ResearchTaskRole.MACRO:
         value = "OK" if formal else "NOT_SEPARATELY_EXPOSED_BY_FIXTURE"
@@ -799,7 +811,9 @@ def _register_role_output(
             task_id=task_id,
             output_contract=task.output_contract,
             member_artifact_ids=member_artifact_ids,
-            evidence_ids=[],
+            evidence_ids=(
+                [f"evidence:{plan_id}:{task_id}"] if task.role is ResearchTaskRole.POLICY else []
+            ),
             readiness_check_results=(
                 readiness_check_results
                 if readiness_check_results is not None
@@ -837,7 +851,7 @@ def _complete_task(
             state=ResearchTeamTaskState.COMPLETE,
             independent_context_id=context_id or f"context:{task_id}",
             output_artifact_ids=[output_artifact_id],
-            evidence_ids=[],
+            evidence_ids=([f"evidence:{plan_id}:{task_id}"] if task_id == "policy-regime" else []),
             created_at=NOW,
         )
     )

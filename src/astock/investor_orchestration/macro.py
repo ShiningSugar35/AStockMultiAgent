@@ -16,6 +16,12 @@ import httpx
 import yaml
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
+from astock.core.dataset_contracts import (
+    DatasetAssessment,
+    DatasetStatus,
+    PublicationCalendar,
+    assess_publication,
+)
 from astock.core.network_ownership import owned_network_request
 from astock.core.request_budget import current_request_budget
 from astock.core.state import StateStore
@@ -35,7 +41,8 @@ class MacroReleaseSpec(BaseModel):
     release_family: str
     url: str
     parser: Literal["document-only", "regex-v1"] = "document-only"
-    max_age_days: int = 90
+    max_age_days: int = Field(default=90, ge=1, le=366)
+    publication_calendar: PublicationCalendar | None = None
     regex_observations: tuple[dict[str, Any], ...] = ()
 
 
@@ -431,6 +438,10 @@ class OfficialMacroCaptureService:
                 headers_hash=values["headers_hash"],
                 fetch_status=FetchStatus.SUCCEEDED,
                 rights_status=f"{capture['capture_mode']}_OFFICIAL_MACRO_CHECK",
+                capture_representation=(
+                    "HTTP_RESPONSE_BODY" if capture["capture_mode"] == "LIVE"
+                    else "RECORDED_RESPONSE_BODY"
+                ),
             )
         )
         receipt = MacroCaptureReceipt(source_snapshot_id=snapshot_id, **values)
@@ -652,6 +663,21 @@ class OfficialMacroCaptureService:
             raise ValueError("conflicting macro values have the same vintage timestamps")
         return min(selected, key=lambda item: item.observation_id)
 
+    def freshness_assessment(
+        self, release: MacroReleaseSnapshot, *, as_of: datetime,
+    ) -> DatasetAssessment | None:
+        """Evaluate economic period freshness separately from a recent fetch receipt."""
+        spec = self.spec(release.authority, release.release_family)
+        if spec.publication_calendar is None:
+            return None
+        periods = [self._normalize_period(item.observation_period) for item in release.observations]
+        return assess_publication(
+            contract_id=f"macro.{release.authority}.{release.release_family}",
+            calendar=spec.publication_calendar, as_of=as_of,
+            observed_period=max(periods, default=None), available_at=release.captured_at,
+            source_revisions={release.release_id: release.source_hash},
+        )
+
     def latest_valid_snapshot(
         self,
         *,
@@ -675,9 +701,17 @@ class OfficialMacroCaptureService:
             if release.parse_status != "FAILED"
             and release.captured_at <= as_of
             and release.published_at <= as_of
-            and release.published_at >= cutoff
             and (release.observations or not require_structured)
         ]
+        fresh = []
+        for release in candidates:
+            assessment = self.freshness_assessment(release, as_of=as_of)
+            if assessment is None:
+                if release.published_at >= cutoff:
+                    fresh.append(release)
+            elif assessment.status in {DatasetStatus.FRESH, DatasetStatus.WAITING_RELEASE}:
+                fresh.append(release)
+        candidates = fresh
         if not candidates:
             return None
         periods: dict[str, str] = {}

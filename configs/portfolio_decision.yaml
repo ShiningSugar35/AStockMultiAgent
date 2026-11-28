@@ -7,15 +7,10 @@ rebalance_band_policy:
   cost_to_band_multiplier: 2.0
   volatility_to_band_multiplier: 0.01
   material_weight_change: 0.01
-stock_trading_rule:
-  buy_lot_size: 100
-  sell_lot_size: 100
-  allow_odd_lot_full_exit: true
-  tick_size_cny: "0.01"
-  settlement_cycle: T1
-  effective_from: "2026-04-24"
-  source_urls:
-    - "https://www.sse.com.cn/lawandrules/sselawsrules2025/trade/universal/c/c_20260424_10816492.shtml"
+discrete_solver:
+  time_limit_seconds: 1.0
+  node_limit: 512
+  relative_gap: 0.0001
 etf_default_research_rule:
   buy_lot_size: 100
   sell_lot_size: 100

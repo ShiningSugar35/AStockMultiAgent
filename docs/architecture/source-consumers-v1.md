@@ -1,6 +1,6 @@
 # 数据消费者与原文续跑合同 v1
 
-本文是 WP-72、WP-73、WP-55 的现役实现说明；使用既有 SQLite、ObjectStore、Parquet、provider registry 与 continuation，不建立第二套事实库、费用账本或任务调度器。版本日期：2026-11-22。
+本文是 WP-72、WP-73、WP-55、WP-87 的现役实现说明；使用既有 SQLite、ObjectStore、Parquet、provider registry 与 continuation，不建立第二套事实库、费用账本或任务调度器。版本日期：2026-11-28。
 
 ## 1. Tushare 结构化数据进入现有消费者
 
@@ -127,3 +127,24 @@ Mootdx 沿用已跑通的隔离 SDK + MAC compatibility fallback。当前公开�
 - [Tushare GDP](https://tushare.pro/document/2?doc_id=227)、[CPI](https://tushare.pro/document/2?doc_id=228)、[积分与频次](https://tushare.pro/document/1?doc_id=290)。
 - [AKShare 股票研究文档](https://akshare.akfamily.xyz/data/stock/stock_research.html)及[官方适配器源码](https://github.com/akfamily/akshare/blob/main/akshare/stock/research/stock_research_report_em.py)。
 - [Docling 离线模型、remote services 与资源约束](https://docling-project.github.io/docling/usage/advanced_options/)。
+
+## 7. 数据集合同、采集形态与指标语义（WP-87）
+
+本节是现有消费者的补强，所有值仍由原领域计算器产生。审计投影跟随既有 ReferenceCoverage / ScheduledFamilyCheck 返回；没有另设同步事实表、行情库或全局三天空停机规则。
+
+| 入口 | 新增确定性行为 | 恢复与边界 |
+| --- | --- | --- |
+| MarketReferenceService.sync_daily | 官方日历无开市日的窗口返回 EMPTY + MARKET_CLOSED，不调用供应商、不伪造 Parquet 价格；实际日线回执含预期日、连续覆盖终点和缺口 | 部分响应仍为 PARTIAL；覆盖终点遇第一处缺口停止，补齐后才完整；UNKNOWN 日历不冒充完整 |
+| BaoStock 日线解析 / reference release | 明确 tradestatus=0 的记录不成为可执行 DailyBar；SDK 原件中的停牌日期单独出现在覆盖审计 | 零成交额或缺行不能自行推断停牌；SUSPENDED 不授予可交易价格或完整水位推进 |
+| ScheduledInputCoverageService | 官方公告已核原件、身份、范围、连续页与 terminal 后，零条明确为 NO_EVENTS；中断页为 PARTIAL | 逐页要求区间终点≤实际抓取≤入库≤审计时点，迟入库旧页不证明后来无公告；沿原 source coverage binding 与原事务推进水位，缺页/错范围继续阻断 |
+| 当前行情检查 | 已核日线在官方休市日或开市前仍以最后实际开市收盘为基准；正常开市时段及日内价保留配置年龄上限 | 新开市日缺行情仍 STALE，休市豁免不生成成交价，不改变停牌、涨跌停或模拟交易规则 |
+| OfficialMacroCaptureService.latest_valid_snapshot | 有版本发布日历时，比较经济观察期间与已到计划窗口；下一期未到为 WAITING_RELEASE，已到但仍旧值为 STALE | 重抓/重述旧期间不刷新经济期间；实际提前发布可覆盖计划。配置了发布日历的系列在未知年度或尚无已知应有期时明确 UNKNOWN，不能按抓取时间把旧期提升为当前；未配置日历的其他系列沿既有有界 max_age |
+
+SourceSnapshot 新增 capture_representation，迁移 0079 只扩展原 source_snapshot_detail。Tushare 保留 HTTP 响应体，BaoStock 明确 SDK_NORMALIZED_OUTPUT，官方日历为 DERIVED_RECONSTRUCTION，宏观录制与实际响应分别标记。这里的 HTTP_RESPONSE_BODY 指 HTTP 客户端交付的响应体，不声称含 TLS/压缩前的原始网络包。旧行保持 UNKNOWN；只读访问旧数据库不强制写迁移。正常读取只在 StateStore 实例首次查询一次列能力，并在本实例迁移后失效，避免逐条扫描 schema。
+
+低频首个实际消费者使用国家统计局 [2026 年发布日程](https://www.stats.gov.cn/xw/tjxw/tzgg/202512/t20251224_1962137.html) 的 PMI 明确日期，包含春节导致 2 月份数据于 3 月 4 日发布。该日程是计划、不是已发布证明；实际来源 URL / 原件、解析结果、可得时间仍是独立条件。本轮不把既有固定公告 URL 自动更名为最新一期，也不重新抓取整批财报。
+
+core.metric_registry 为有限、缓存的语义描述符，绑定单位/币种、期间/窗口、市场适用域、价格基础、合并与累计语义、缺失/零值、可得时间和唯一 calculator 路径。它不执行 YAML 公式、不改变官方认证权限。新 TushareMetricCapture v2 绑定每字段定义 hash；旧 v1 保持可读，数值继续从原响应 fields/items 由 normalize_tushare_metrics 重放。财务 CNY 转换、DSO、Amihud 和共同性条目只指向现役领域入口，具体窗口、证券集合和训练版本仍由各请求绑定。
+
+复杂度边界：日线覆盖采用集合成员判断与单次顺序缺口扫描；停牌审计仅检查本次有限快照；指标语义使用有界缓存；发布日历是有限年度表。审计对象保存日期/数量/来源 hash，不复制原始数据行。关键工程回归见 test_dataset_contracts、test_metric_registry、test_state、test_market_reference、test_scheduled_input_coverage、test_macro_vintage_semantics、test_tushare_reference；最终执行结果以本次进度验收为准。
+

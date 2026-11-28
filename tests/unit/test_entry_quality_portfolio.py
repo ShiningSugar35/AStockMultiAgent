@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from decimal import Decimal
+from pathlib import Path
 
 from astock.investor_orchestration.full_research import FullResearchRecommendationService
+from astock.paper_trading.operation import load_paper_trading_rules
 from astock.schemas.entry_quality import EntryQualityState
 from astock.schemas.full_research import (
     CandidateRankingEntry,
@@ -11,10 +14,12 @@ from astock.schemas.full_research import (
     ValuationScenario,
 )
 
+INSTRUMENT_ID = "600001.XSHG"
+
 
 def _factor() -> FactorSnapshot:
     return FactorSnapshot(
-        instrument_id="600001",
+        instrument_id=INSTRUMENT_ID,
         value=Decimal("0.5"),
         quality=Decimal("0.5"),
         growth=Decimal("0.5"),
@@ -30,7 +35,7 @@ def _factor() -> FactorSnapshot:
 
 def _candidate(entry_state: EntryQualityState | None) -> CandidateRankingEntry:
     return CandidateRankingEntry(
-        instrument_id="600001",
+        instrument_id=INSTRUMENT_ID,
         industry_id="INDUSTRY-A",
         expected_return=Decimal("0.20"),
         downside=Decimal("0.15"),
@@ -54,7 +59,7 @@ def _candidate(entry_state: EntryQualityState | None) -> CandidateRankingEntry:
 
 def _valuation() -> RecommendationValuationSnapshot:
     return RecommendationValuationSnapshot(
-        instrument_id="600001",
+        instrument_id=INSTRUMENT_ID,
         method_family="MULTI_LENS",
         methods=("DCF", "PE"),
         current_price=Decimal("10"),
@@ -87,23 +92,24 @@ def _valuation() -> RecommendationValuationSnapshot:
 
 
 def test_entry_quality_only_scales_already_eligible_initial_weight() -> None:
-    common = {
-        "capital": Decimal("1000000"),
-        "valuations": {"600001": _valuation()},
-        "max_single": Decimal("0.25"),
-        "max_industry": Decimal("0.40"),
-        "lot": 100,
-        "transaction_cost_rate": Decimal("0"),
-        "slippage_rate": Decimal("0"),
-        "entry_quality_multipliers": {"EXTENDED": Decimal("0.50")},
-    }
-    base_positions, _, _ = FullResearchRecommendationService._build_positions(
-        eligible=(_candidate(None),),
-        **common,
+    rules = load_paper_trading_rules(
+        Path(__file__).resolve().parents[2] / "configs" / "paper_trading_rules.yaml"
     )
-    extended_positions, _, _ = FullResearchRecommendationService._build_positions(
-        eligible=(_candidate(EntryQualityState.EXTENDED),),
-        **common,
+    valuations = {INSTRUMENT_ID: _valuation()}
+    base_positions, extended_positions = (
+        FullResearchRecommendationService._build_positions(
+            capital=Decimal("1000000"),
+            eligible=(_candidate(state),),
+            valuations=valuations,
+            max_single=Decimal("0.25"),
+            max_industry=Decimal("0.40"),
+            rules=rules,
+            as_of=datetime(2026, 9, 11, 1, tzinfo=UTC),
+            transaction_cost_rate=Decimal("0"),
+            slippage_rate=Decimal("0"),
+            entry_quality_multipliers={"EXTENDED": Decimal("0.50")},
+        )[0]
+        for state in (None, EntryQualityState.EXTENDED)
     )
 
     assert base_positions[0].target_weight == Decimal("0.25")

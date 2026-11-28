@@ -566,6 +566,7 @@ class TushareStructuredProvider:
             object_sha256=ref.sha256, fetched_at=now, available_to_system_at=now,
             source_url=HTTP_ENDPOINT + "#api=" + endpoint, mime="application/json",
             byte_size=ref.byte_size, headers_hash=content_hash({"transport": "HTTP_POST"}),
+            capture_representation="HTTP_RESPONSE_BODY",
         )
         self.state.register_snapshot(snapshot)
         return snapshot

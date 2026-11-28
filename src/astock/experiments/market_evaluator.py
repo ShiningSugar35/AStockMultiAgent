@@ -9,9 +9,9 @@ cannot be accounted for exactly are rejected rather than silently adjusted.
 from __future__ import annotations
 
 import json
-from datetime import date
+from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal, localcontext
-from typing import Literal
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 from pydantic import Field
@@ -230,22 +230,12 @@ class CanonicalMarketEvaluator:
         if query.phase in {"OOS", "FINAL_HOLDOUT"} and not query.selection_hash:
             raise ValueError("selection must be sealed before OOS")
         if query.phase in {"OOS", "FINAL_HOLDOUT"}:
-            claim_id = "StrategySelectionStudyRun:" + digest(
-                {"study_id": plan.request.study_id, "run_id": plan.request.run_id}
-            )
-            record = self.state.artifact_record(claim_id)
-            if record is None or record["type"] != "StrategySelectionStudyRun":
-                raise ValueError("registered selection seal unavailable")
-            raw = self.objects.get_bytes(record["object_hash"])
-            if (
-                len(raw) > plan.policy.max_artifact_bytes
-                or sha256_bytes(raw) != record["object_hash"]
-            ):
-                raise ValueError("selection object hash mismatch")
-            from astock.experiments.validation import Commitment
+            from astock.experiments.selection_seal import RegisteredSelectionSeal
 
-            commitment = Commitment.model_validate(json.loads(raw)["commitment"])
-            if commitment.plan_hash != digest(plan) or not any(
+            commitment = RegisteredSelectionSeal(self.state, self.objects, plan).read_commitment()
+            if commitment is None:
+                raise ValueError("registered selection seal unavailable")
+            if not any(
                 digest(s) == query.selection_hash
                 and s.phase == query.phase
                 and s.fold_number == query.fold_number
@@ -383,3 +373,80 @@ class CanonicalMarketEvaluator:
             accounting_basis="PERIOD_START_NAV_GROSS_MINUS_FEES_MINUS_SLIPPAGE",
             boundary_policy="INDEPENDENT_WINDOW_NO_UNACCOUNTED_CARRY",
         )
+
+
+def registered_training_diagnostics(
+    state, objects, plan: Plan, report: dict[str, Any], *, created_at: datetime,
+) -> dict[str, Any]:
+    """Use only this run's verified final training returns, never OOS or a stress rerun."""
+    from astock.shadow.governance import diagnose_selection_bias
+
+    window = plan.final_train
+    expected_dates = plan.request.timestamps[window.start:window.stop]
+    training = [trial for trial in report["trials"] if trial["query"]["phase"] == "FINAL_TRAIN"]
+    selected = report["commitment"]["selections"][-1]["candidate"]["candidate_id"]
+    result: dict[str, Any] = {
+        "phase": "FINAL_TRAIN", "window": window.model_dump(),
+        "economic_family": "CN_EQUITIES_DAILY",
+        "observed_candidates": len(training), "historical_family_trial_count": None,
+        "coverage": "THIS_REGISTERED_RUN_ONLY", "effective_independent_trials": None,
+        "observations_per_candidate": window.size, "return_frequency": "DAILY",
+        "return_basis": "GROSS_MINUS_FEES_SLIPPAGE_AND_BENCHMARK",
+        "cscv_selection_metric": "MEAN", "selected_candidate": selected,
+        "cscv_blocks": 8, "deployment_oos_claim": False, "pass_badge_allowed": False,
+        "source_query_hashes": [trial["query_hash"] for trial in training],
+    }
+    # Eight equal blocks imply 70 splits. An optional diagnostic must respect
+    # the existing statistical work limit without invalidating a completed run.
+    if len(training) * window.size * 70 > 20_000_000:
+        return {
+            **result, "status": "INSUFFICIENT_INPUT",
+            "dsr": {"status": "INSUFFICIENT_INPUT", "value": None},
+            "cscv_pbo": {"status": "INSUFFICIENT_INPUT", "value": None},
+            "finding_codes": ["CSCV_WORK_BUDGET_EXCEEDED", "HISTORICAL_FAMILY_TRIAL_COUNT_UNKNOWN"],
+        }
+    panel: dict[str, list[float]] = {}
+    for trial in training:
+        query_hash = trial["query_hash"]
+        execution_id, = trial["execution_artifact_ids"]
+        record = state.artifact_record(execution_id)
+        if record is None or (
+            record["type"] != "StrategyDailyExecution"
+            or record["schema_version"] != "strategy-daily-execution-v1"
+            or record["input_hashes"] != [plan.request.input_release_hash, query_hash]
+            or execution_id != "StrategyDailyExecution:" + record["object_hash"]
+            or (objects.path_for(record["object_hash"]).stat().st_size
+                > plan.policy.max_artifact_bytes)
+        ):
+            raise ValueError("final training execution lineage mismatch")
+        execution = json.loads(objects.get_bytes(record["object_hash"]))
+        rows = [Row.model_validate(item) for item in execution["rows"]]
+        if execution["query_hash"] != query_hash or (
+            execution["input_release_hash"] != plan.request.input_release_hash
+            or tuple(row.period_end for row in rows) != expected_dates
+        ):
+            raise ValueError("final training execution times or identity mismatch")
+        with localcontext() as context:
+            context.prec = 34
+            panel[trial["query"]["candidate"]["candidate_id"]] = [
+                float(row.gross_return - row.fee_return
+                      - row.slippage_return - row.benchmark_return)
+                for row in rows
+            ]
+    diagnostic = diagnose_selection_bias(
+        panel, return_frequency="DAILY", selected_candidate=selected, selection_metric="MEAN",
+        created_at=created_at,
+    )
+
+    def method(value: float | None) -> dict[str, Any]:
+        return {"status": "COMPUTED" if value is not None else diagnostic.status.value,
+                "value": value}
+
+    return {
+        **result, "status": diagnostic.status.value, "diagnostic_id": diagnostic.diagnostic_id,
+        "dsr": method(diagnostic.deflated_sharpe_ratio),
+        "cscv_pbo": method(diagnostic.probability_of_backtest_overfitting),
+        "finding_codes": sorted([
+            *diagnostic.finding_codes, "HISTORICAL_FAMILY_TRIAL_COUNT_UNKNOWN",
+        ]),
+    }

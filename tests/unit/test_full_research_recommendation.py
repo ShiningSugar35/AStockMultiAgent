@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,7 +17,7 @@ from astock.investor_orchestration.models import (
     SideEffectClass,
 )
 from astock.investor_orchestration.store import InvestorOrchestrationStore
-from astock.investor_orchestration.utils import content_hash
+from astock.investor_orchestration.utils import canonical_json, content_hash
 from astock.schemas.full_research import (
     CandidateDecisionNarrative,
     CandidateRankingEntry,
@@ -46,6 +46,13 @@ from astock.schemas.full_research import (
 )
 
 NOW = datetime(2026, 9, 11, 1, 0, tzinfo=UTC)
+
+
+def test_receipt_canonical_json_preserves_date_datetime_and_decimal_bytes() -> None:
+    body = {"effective_from": date(2026, 7, 6), "as_of": NOW, "factor": Decimal("1E+2")}
+    assert canonical_json(body).encode("utf-8") == (
+        b'{"as_of":"2026-09-11T01:00:00+00:00","effective_from":"2026-07-06","factor":"1E+2"}'
+    )
 
 
 def _request(
@@ -733,6 +740,21 @@ def test_shareholder_ownership_fact_does_not_route_to_full_research() -> None:
 def test_non_decision_research_does_not_force_full_research() -> None:
     request = _request("解释一下市盈率是什么意思")
     assert request.normalized_intent is RequestIntent.RESEARCH
+
+
+def test_full_research_star_entry_uses_effective_minimum_and_single_share_step():
+    service = FullResearchRecommendationService()
+    contract = service.request_contract(_request("推荐现在可以买的股票"))
+    code = "688001.XSHG"
+    snapshot = service.build_portfolio(
+        contract, [_candidate(code, _factor(code))], [_valuation(code)],
+    )
+    position, = snapshot.positions
+    assert position.declaration_rule is not None
+    assert position.declaration_rule.minimum_buy_quantity == 200 and position.lot_size == 1
+    assert position.target_shares >= 200
+    assert position.initial_buy_quantity() >= 200
+    assert position.model_copy(update={"target_shares": 399}).initial_buy_quantity() == 399
 
 
 def test_default_model_portfolio_is_explicit_and_does_not_ask_for_missing_constraints() -> None:

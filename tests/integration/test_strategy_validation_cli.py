@@ -128,6 +128,13 @@ def test_canonical_cli_runs_real_accounting_and_consumes_holdout(tmp_path, capsy
         assert main(arguments) == 0
         assert json.loads(capsys.readouterr().out) == report
     assert report["market_validation_claim"] is False
+    stats = report["selection_statistics"]
+    assert stats["dsr"] == stats["cscv_pbo"] == {"status": "NOT_APPLICABLE", "value": None}
+    assert stats["historical_family_trial_count"] is None
+    assert stats["source_query_hashes"] == [
+        trial["query_hash"] for trial in report["trials"]
+        if trial["query"]["phase"] == "FINAL_TRAIN"
+    ]
     assert report["paper_ledger_write_allowed"] is False
     assert report["trials"][-1]["query"]["phase"] == "FINAL_HOLDOUT"
     assert report["trials"][0]["metrics"][0]["net_compounded_return"] != "0"
@@ -244,3 +251,121 @@ def test_actual_cli_recovers_complete_recorded_results_without_evaluator(tmp_pat
     assert report["market_validation_claim"] is False
     app.commands["strategy-validation-run"](str(path), artifact)
     assert output.pop() == report
+
+
+@pytest.mark.parametrize("stop", ["ABORTED", "ABANDONED"])
+def test_operator_stop_is_durable_without_reopening_the_holdout(tmp_path, monkeypatch, stop):
+    from astock.core.object_store import ObjectStore
+    from astock.core.state import StateStore
+    from astock.experiments.cli import run_document
+    from astock.experiments.market_evaluator import CanonicalMarketEvaluator
+    from astock.experiments.selection_seal import ExperimentRunUnavailable
+    from tests.unit.test_strategy_validation import canonical_fixture, register_canonical
+
+    state, objects = StateStore(tmp_path / "state.sqlite"), ObjectStore(tmp_path / "objects")
+    state.migrate()
+    release, plan = canonical_fixture()
+    artifact = register_canonical(state, objects, release)
+    original = CanonicalMarketEvaluator.evaluate
+
+    def interrupt_holdout(self, query, budget):
+        if query.phase == "FINAL_HOLDOUT":
+            raise KeyboardInterrupt()
+        return original(self, query, budget)
+
+    monkeypatch.setattr(CanonicalMarketEvaluator, "evaluate", interrupt_holdout)
+    observed = None
+    if stop == "ABORTED":
+        with pytest.raises(KeyboardInterrupt):
+            run_document(plan, state, objects, artifact)
+    else:
+        observed = run_document(plan, state, objects, artifact, abandon_before_evaluation=True)
+        assert observed["experiment_status"] == stop
+    with pytest.raises(ExperimentRunUnavailable) as replay:
+        run_document(plan, state, objects, artifact, recover_recorded=True)
+    report = replay.value.report
+    assert report["experiment_status"] == stop
+    assert state.artifact_record(report["experiment_result_artifact_id"]) is not None
+    attempts = report["details"]["attempts"]
+    if stop == "ABORTED":
+        assert attempts[-1]["phase"] == "FINAL_HOLDOUT"
+        assert attempts[-1]["status"] == "ABORTED"
+        assert report["details"]["selection_sealed"]
+    else:
+        assert report == observed
+        assert all(item["status"] == "NOT_ATTEMPTED" for item in attempts)
+        assert not report["details"]["selection_sealed"]
+
+
+def test_large_abandoned_inventory_replays_identical_summary(tmp_path):
+    from astock.core.object_store import ObjectStore
+    from astock.core.state import StateStore
+    from astock.experiments.cli import run_document
+    from astock.experiments.selection_seal import ExperimentRunUnavailable
+    from astock.experiments.validation import make_plan
+    from tests.unit.test_strategy_validation import canonical_fixture, register_canonical
+
+    state, objects = StateStore(tmp_path / "state.sqlite"), ObjectStore(tmp_path / "objects")
+    state.migrate()
+    release, seed_plan = canonical_fixture()
+    artifact = register_canonical(state, objects, release)
+    candidates = tuple(seed_plan.request.candidates[0].model_copy(update={
+        "candidate_id": f"size-{i}", "parameters": {"lookback": 1, "shares": 100 * (i + 1)},
+    }) for i in range(16))
+    plan = make_plan(seed_plan.request.model_copy(update={"candidates": candidates}),
+                     seed_plan.policy.model_copy(update={"max_artifact_bytes": 8192}))
+    first = run_document(plan, state, objects, artifact, abandon_before_evaluation=True)
+    assert first["details"]["details_truncated"]
+    assert first["details"]["attempt_status_counts"]["NOT_ATTEMPTED"] == 32
+    with pytest.raises(ExperimentRunUnavailable) as replay:
+        run_document(plan, state, objects, artifact)
+    assert first == replay.value.report
+
+
+def test_final_training_panel_preserves_partial_statistics_and_validates_family_claim(tmp_path):
+    from astock.core.object_store import ObjectStore
+    from astock.core.state import StateStore
+    from astock.experiments.cli import run_document
+    from astock.experiments.market_evaluator import CanonicalMarketEvaluator
+    from astock.experiments.validation import Budget, Query, digest, make_plan
+    from tests.unit.test_strategy_validation import canonical_fixture, register_canonical
+
+    state, objects = StateStore(tmp_path / "state.sqlite"), ObjectStore(tmp_path / "objects")
+    state.migrate()
+    release, initial = canonical_fixture()
+    later = []
+    for session in release.sessions:
+        stamp = session.bar.timestamp + timedelta(days=len(release.sessions))
+        later.append(session.model_copy(update={
+            "bar": session.bar.model_copy(update={"timestamp": stamp}),
+            "benchmark": session.benchmark.model_copy(update={"timestamp": stamp}),
+        }))
+    release = release.model_copy(update={"sessions": (*release.sessions, *later)})
+    candidate = initial.request.candidates[0].model_copy(update={
+        "candidate_id": "longer", "parameters": {"lookback": 2, "shares": 100},
+    })
+    plan = make_plan(initial.request.model_copy(update={
+        "candidates": (*initial.request.candidates, candidate), "holdout_start": 16,
+        "timestamps": tuple(item.bar.timestamp for item in release.sessions),
+        "input_release_hash": digest(release),
+    }))
+    artifact = register_canonical(state, objects, release)
+    report = run_document(plan, state, objects, artifact)
+    stats = report["selection_statistics"]
+    assert stats["observations_per_candidate"] == 16
+    assert stats["observed_candidates"] == 2
+    assert stats["status"] == "INSUFFICIENT_INPUT"
+    assert stats["dsr"] == {"status": "INSUFFICIENT_INPUT", "value": None}
+    assert stats["cscv_pbo"]["status"] == "COMPUTED"
+    assert 0 <= stats["cscv_pbo"]["value"] <= 1
+    assert stats["deployment_oos_claim"] is False
+
+    # An authentic study claim alone cannot authorize a read if the family seal is incomplete.
+    with state.transaction() as connection:
+        connection.execute(
+            "DELETE FROM artifact_registry WHERE artifact_id=(SELECT artifact_id FROM "
+            "artifact_registry WHERE type='StrategySelectionFamilySession' LIMIT 1)"
+        )
+    query = Query.model_validate(report["trials"][-1]["query"])
+    with pytest.raises(ValueError, match="missing or inconsistent"):
+        CanonicalMarketEvaluator(state, objects, artifact, plan).evaluate(query, Budget(5))

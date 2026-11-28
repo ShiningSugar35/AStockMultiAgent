@@ -6,6 +6,8 @@ max_text_chars: 12000
 max_sources: 1024
 max_issues: 32
 max_questions: 8
+context_page_size: 8
+context_excerpt_chars: 800
 cross_response_rounds: 1
 cross_response_limit: 1600
 importance_order: [CRITICAL, HIGH, NORMAL]

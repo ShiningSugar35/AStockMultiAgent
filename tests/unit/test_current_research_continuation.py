@@ -11,6 +11,8 @@ from astock.cli import app
 from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore
 from astock.documents import OfficialWebDocumentCaptureService
+from astock.documents.repository import DocumentRepository
+from astock.evidence.repository import EvidenceRepository
 from astock.research.acquisition import CurrentResearchAcquisitionService
 from astock.research.continuation import CurrentResearchContinuationService
 from astock.research.team import ResearchTeamService
@@ -344,13 +346,16 @@ def _complete_company_team(
             member_artifact_ids = [member_artifact_id]
         else:
             member_artifact_ids = typed_member_ids
+        evidence_ids = (
+            [f"evidence:{plan_id}:{task.task_id}"] if task.task_id == "policy-regime" else []
+        )
         role_output = service.team.register_role_output(
             ResearchRoleOutput(
                 plan_id=plan_id,
                 task_id=task.task_id,
                 output_contract=task.output_contract,
                 member_artifact_ids=member_artifact_ids,
-                evidence_ids=[],
+                evidence_ids=evidence_ids,
                 readiness_check_results={check: True for check in task.readiness_checks},
                 summary=f"completed {task.task_id}",
                 created_at=NOW,
@@ -368,7 +373,7 @@ def _complete_company_team(
                 state=ResearchTeamTaskState.COMPLETE,
                 independent_context_id=context,
                 output_artifact_ids=[str(role_output["artifact_id"])],
-                evidence_ids=[],
+                evidence_ids=evidence_ids,
                 created_at=NOW,
             )
         )
@@ -421,6 +426,12 @@ def test_same_request_automatically_continues_from_evidence_to_team_and_gate(
     )
 
     _complete_company_team(service, state, objects, continued.team_plan_id)
+    evidence_id = f"evidence:{continued.team_plan_id}:policy-regime"
+    policy_evidence = EvidenceRepository(state).get_evidence(evidence_id)
+    assert policy_evidence is not None and policy_evidence.entity_ids == ["company:600519"]
+    document = DocumentRepository(state).get_model(policy_evidence.document_id)
+    assert document is not None and document.company_ids == [continued.company_id] == ["600519"]
+    assert "600519" in objects.get_bytes(policy_evidence.excerpt_object_sha256).decode("utf-8")
     ready = service.advance_team(continued.continuation_id)
 
     assert ready.status is CurrentResearchContinuationStatus.READY_FOR_INVESTOR_VIEW

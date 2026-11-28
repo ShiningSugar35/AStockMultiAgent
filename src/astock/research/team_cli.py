@@ -8,9 +8,11 @@ from pathlib import Path
 from typing import Annotated, Any
 
 import typer
+from pydantic import BaseModel, ValidationError
 
 from astock.research.industry_archetypes import IndustryResearchRegistry
 from astock.research.industry_methodologies import IndustryMethodologyRegistry
+from astock.research.role_context import RoleFieldError, parse_role_submission
 from astock.research.team import ResearchTeamService
 from astock.schemas.research_team import (
     FullResearchInputReadinessRequest,
@@ -20,6 +22,29 @@ from astock.schemas.research_team import (
     ResearchRoleResult,
     ResearchTeamDepth,
 )
+
+
+def _submit[ModelT: BaseModel](
+    path: Path, model: type[ModelT], register: Callable[[ModelT], dict[str, object]],
+    emit: Callable[[Any], None],
+) -> None:
+    try:
+        request, repairs = parse_role_submission(path.read_text(encoding="utf-8"), model)
+        receipt = register(request)
+    except ValidationError as exc:
+        issues = [
+            {"location": list(issue["loc"]), "reason": issue["msg"]}
+            for issue in exc.errors(include_input=False, include_url=False)
+        ]
+    except RoleFieldError as exc:
+        issues = [{"location": [exc.location], "reason": str(exc)}]
+    except ValueError as exc:
+        issues = [{"location": [model.__name__], "reason": str(exc)}]
+    else:
+        emit({**receipt, "format_repairs": repairs} if repairs else receipt)
+        return
+    emit({"status": "REVIEW_REQUIRED", "issues": issues})
+    raise typer.Exit(code=3)
 
 
 def register_research_team_commands(
@@ -127,6 +152,24 @@ def register_research_team_commands(
     def research_team_status(plan_id: Annotated[str, typer.Argument()]) -> None:
         emit(team().status(plan_id))
 
+    @app.command("research-team-task-context")
+    def research_team_task_context(
+        plan_id: Annotated[str, typer.Argument()], task_id: Annotated[str, typer.Argument()],
+        page: Annotated[int, typer.Option(min=0)] = 0,
+        evidence_id: Annotated[str | None, typer.Option()] = None,
+        offset: Annotated[int | None, typer.Option(min=0)] = None,
+        include_method: Annotated[bool, typer.Option("--include-method")] = False,
+        member_artifact_id: Annotated[str | None, typer.Option()] = None,
+        output_artifact_id: Annotated[str | None, typer.Option()] = None,
+        output_page: Annotated[int, typer.Option(min=0)] = 0,
+        member_page: Annotated[int, typer.Option(min=0)] = 0,
+    ) -> None:
+        emit(team().task_context(
+            plan_id, task_id, page=page, evidence_id=evidence_id, offset=offset,
+            include_method=include_method, member_artifact_id=member_artifact_id,
+            output_artifact_id=output_artifact_id, output_page=output_page, member_page=member_page,
+        ))
+
     _register_reviewer_commands(app, team, emit)
 
     @app.command("research-team-role-output")
@@ -136,8 +179,7 @@ def register_research_team_commands(
             typer.Argument(exists=True, file_okay=True, dir_okay=False, readable=True),
         ],
     ) -> None:
-        request = ResearchRoleOutput.model_validate_json(request_file.read_text(encoding="utf-8"))
-        emit(team().register_role_output(request))
+        _submit(request_file, ResearchRoleOutput, team().register_role_output, emit)
 
     @app.command("research-team-task-result")
     def research_team_task_result(
@@ -146,8 +188,7 @@ def register_research_team_commands(
             typer.Argument(exists=True, file_okay=True, dir_okay=False, readable=True),
         ],
     ) -> None:
-        request = ResearchRoleResult.model_validate_json(request_file.read_text(encoding="utf-8"))
-        emit(team().register_role_result(request))
+        _submit(request_file, ResearchRoleResult, team().register_role_result, emit)
 
     @app.command("research-full-research-readiness")
     def research_full_research_readiness(
@@ -195,3 +236,4 @@ def _register_reviewer_commands(
 
 
 __all__ = ["register_research_team_commands"]
+

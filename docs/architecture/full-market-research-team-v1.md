@@ -225,6 +225,24 @@ Bull Analyst              Bear Analyst   Stage 6 (independent)
 - Python 检查 dependency、独立上下文和 gate；
 - 不依赖后台 LLM daemon。
 
+在 `research-team-status` 返回的 `role_contexts` 中选择就绪节点，执行
+`research-team-task-context PLAN_ID TASK_ID`。稳定部分默认返回该角色的方法路径、策略版本和 Schema 名称；首次需要全文时加 `--include-method`。
+任务部分列出本节点及其直接依赖。依赖必须沿 checkpoint → 已登记结果 → 已登记输出验证到同一计划和任务。
+角色可以引用共同证据，多空各自持有独立上下文。证据窗口返回原始摘录、字符范围、来源定位、对象哈希、
+事实状态与总覆盖。长摘录默认展示首尾；按 `--evidence-id ID --offset N` 顺序展开，按 `--page N`
+继续当前输出窗口的证据页。所有页码从零开始。初始窗口限制输出摘要和成员 ID 的数量，对应的 `output_count`、`member_count` 及下一页指针提示覆盖范围。用 `--output-page N` 查看其他前置输出。带 `--output-artifact-id ID` 可以直达一个已绑定输出，`--member-page N` 继续列出其成员。用 `--member-artifact-id ID --offset N` 查看已绑定成员原文。展开仅返回所选窗口，不重发方法或任务说明。全文仍由原 ObjectStore 持有。任务状态及展开命令均不授予发布权限。
+
+`research-team-role-output` 和 `research-team-task-result` 对单一 Markdown JSON 外框作无损剥离，
+随后调用原输入 Schema 与领域验证器。失败返回 `REVIEW_REQUIRED`、字段和原因。数值、身份、会计关系、
+单位和期间需回到原件核查。既有验证证明继续绑定工件 ID、对象哈希、验证器、策略、身份范围和事实状态哈希。
+Reviewer 可在现有回调提交 `role-review-v1`，给出事实、计算、推断、预测或观点及理由；
+YES/NO 需冻结来源，CONFLICTED 需不同来源，UNKNOWN 和 NOT_APPLICABLE 列明原因。回调沿用已保留的
+operation/input 身份。损坏的结构化输入保留原操作供纠正提交；旧文本回调继续可读。状态查询预览争议，显式领取或分派时才登记 Reviewer 原件。未解决分歧保留给现有 Review 和 Publication Gate。
+
+`research-current-continuation-status` 的 handoff 从原请求 checkpoint、传输预算和 scheduler 代次读取。
+没有实际绑定的 lease、generation 或预算为 null。只读交接不续期或重置尝试数。请求跟踪仅在宿主或供应商实报时
+保存缓存读取 token；缺失按 UNKNOWN 计。原生 Stop 观测仍归 WP-69。
+
 **AGENT_RUNTIME（可选扩展）**
 
 - 只有未来用户显式配置 API/本地模型执行器后才启用；
@@ -373,3 +391,4 @@ FCFF 仍由 Python 复算：`EBIT × (1 − tax) + D&A − capex − Δworking_c
 `research-forecast-outcome` 从冻结 Forecast/DriverTree 和正式财报认证 reader 取得实际值，只评价同公司、年度、合并口径、单位可转换且实际已公开的期间。尚未成熟、先有实际值后作预测或指标口径不匹配时不计算成功率。输出点误差、相对误差、情景范围覆盖和事前来源；Bull/Base/Bear 范围不冒充校准概率区间。建议价格参考、策略费用后回放、账户账本表现仍是三种独立口径。可选 QuantStats 本轮不加入：现有投影/manifest 已有归属，尚无新增只读展示收益证据，不能用另一报表依赖掩盖净收益来源缺口。
 
 接口和负例：`research/institutional.py`、`research/fundamental_analytics.py`、`research/outcome_feedback.py`、`schemas/institutional_research.py`、`tests/unit/test_institutional_driver_contracts.py`。验收结果只在本轮稳定输入验证后记录。
+

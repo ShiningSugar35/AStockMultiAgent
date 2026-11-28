@@ -85,6 +85,11 @@ class RequestExecutionBudget:
             time.monotonic() + max(0.0, (self.deadline_at - self.clock()).total_seconds()),
         )
 
+    @staticmethod
+    def checkpoint(state: StateStore, request_id: str) -> dict | None:
+        """Read the original attempt ledger without opening or extending a budget."""
+        return state.get_checkpoint(_SCOPE, sha256_bytes(request_id.encode("utf-8")))
+
     def remaining_seconds(self) -> float:
         return max(
             0.0,

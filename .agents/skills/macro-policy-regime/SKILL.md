@@ -20,6 +20,13 @@ Use the [shared team execution contract](../../../docs/architecture/research-spe
 3. Produce a base regime plus upside/downside alternatives, leading indicators, lag assumptions, invalidation conditions and the next authoritative release that can change the state.
 4. Reconcile material conflicts with another authoritative series or document. Do not jump from a headline to a stock direction.
 
+For material policy measures populate `PolicyRegimeProfile.measures`. Separate instruments in
+mixed policies. Cite the exact Evidence excerpt for each proposed, signed, published, effective
+or observed action. Record executor, affected business, funding source when known, stage and
+falsifier. For a cash receipt, bind the existing validated FACT claim `policy.cash_received`
+for the same issuer, measure and receipt date to its reviewed supporting Evidence. A grant
+announcement, approval or forecast supports its own stage. Leave unknown dates empty.
+
 ## Required output contract
 
 - Produce `MacroResearchOutcome` for `macro-regime` and `PolicyRegimeProfile` for `policy-regime`; preserve the admitted task's scope and point-in-time evidence.
@@ -49,3 +56,4 @@ First recover material public gaps through the shared contract while independent
 - Do not let community commentary satisfy `MACRO_REGIME` or `POLICY_REGIME`.
 - Do not infer a company BUY/SELL result directly from macro direction.
 - Do not create a real order or change portfolio weights.
+

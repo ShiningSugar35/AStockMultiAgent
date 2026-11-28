@@ -12,6 +12,7 @@ from typing import Any
 from astock.candidates.config import CandidateScanConfig
 from astock.candidates.financial_policy import financial_pack_is_candidate_eligible
 from astock.candidates.repository import CandidateRepository
+from astock.candidates.seed_liquidity import liquidity_statistics
 from astock.candidates.storage import CandidateParquetStore
 from astock.candidates.verification import (
     CandidateInputVerifier,
@@ -1187,10 +1188,7 @@ class CandidateScanService:
         if len(points) < self.config.minimum_trading_days:
             return False, ["INSUFFICIENT_VALID_TRADING_DAYS"]
         window = points[-self.config.minimum_trading_days :]
-        median_turnover = median(item.turnover_cny for item in window)
-        nonzero_ratio = Decimal(sum(item.turnover_cny > 0 for item in window)) / Decimal(
-            len(window)
-        )
+        median_turnover, nonzero_ratio = liquidity_statistics(window)
         reasons = [
             f"MEDIAN_TURNOVER:{median_turnover}",
             f"NONZERO_RATIO:{nonzero_ratio}",

@@ -86,6 +86,7 @@ class BaoStockReferenceProvider:
             byte_size=object_ref.byte_size,
             headers_hash=content_hash({"sdk_version": self.sdk_version, "capability": capability}),
             fetch_status=status,
+            capture_representation="SDK_NORMALIZED_OUTPUT",
             rights_status="PUBLIC_REFERENCE_DATA",
         )
         self.state.register_snapshot(snapshot)

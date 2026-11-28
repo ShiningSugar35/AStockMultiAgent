@@ -54,6 +54,7 @@ class FinancialIndustryProfile(StrEnum):
 
 
 class FinancialUnit(StrEnum):
+    DAYS = "DAYS"
     CNY = "CNY"
     THOUSAND_CNY = "THOUSAND_CNY"
     TEN_THOUSAND_CNY = "TEN_THOUSAND_CNY"

@@ -313,7 +313,7 @@ class TrialRecorder(Protocol):
 
     def succeeded(self, query: Query, trial: dict[str, Any]) -> None: ...
 
-    def failed(self, query: Query, stage: str, error: Exception) -> None: ...
+    def failed(self, query: Query, stage: str, error: Exception | KeyboardInterrupt) -> None: ...
 
 
 class Selection(Frozen):
@@ -661,7 +661,7 @@ class Coordinator:
                 stage = "CALCULATE_METRICS"
                 values = [metrics(evidence, stress) for stress in request.stresses]
                 budget.check()
-            except Exception as exc:
+            except (Exception, KeyboardInterrupt) as exc:
                 if self.recorder is not None:
                     self.recorder.failed(query, stage, exc)
                 raise

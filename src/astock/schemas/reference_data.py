@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 
 from pydantic import AwareDatetime, Field, field_validator, model_validator
 
+from astock.core.dataset_contracts import DatasetAssessment
 from astock.schemas.base import AStockModel
 from astock.schemas.market import AdjustmentMode, AmountUnit, InstrumentType, Market, VolumeUnit
 from astock.schemas.universe_coverage import MarketCoverageReconciliation
@@ -86,6 +87,9 @@ class ReferenceCoverage(AStockModel):
     record_count: int = Field(ge=0)
     status: ReferenceCoverageStatus
     reason_codes: list[str] = Field(default_factory=list)
+    dataset_assessment: DatasetAssessment | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
 
     @model_validator(mode="after")
     def _valid_range(self) -> ReferenceCoverage:

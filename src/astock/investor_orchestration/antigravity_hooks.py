@@ -110,15 +110,16 @@ class AntigravityCampaignEvents:
             session = self.get(identity)
             if session is None:
                 return "SESSION_NOT_OBSERVED"
-            if session.binding is not None:
-                return "BOUND" if session.binding == binding else "ROUND_NOT_BOUND"
+            if session.binding is not None and session.binding != binding:
+                return "ROUND_NOT_BOUND"
             from astock.investor_orchestration.watch_campaign import WatchCampaignService
 
             service = WatchCampaignService(self.state.path, binding.campaign_id)
             current = service.load().rounds.get(binding.slot)
             if not self._lease_matches(current, binding):
                 return "STALE_LEASE"
-            self._save(session.model_copy(update={"binding": binding}))
+            if session.binding is None:
+                self._save(session.model_copy(update={"binding": binding}))
             return "BOUND"
 
     @staticmethod

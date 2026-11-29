@@ -277,3 +277,10 @@ These remaining NOT_OBSERVED items are **infrastructure limitations of the curre
 独立重新执行 `tests/unit/test_antigravity_hooks.py`、`test_company_research_continuation_docs.py`、`test_workflow_docs.py`，**22 passed / 0 failed**，run `20261122T094254Z-4e29f53b`，输入指纹稳定，进程与临时目录回收。它验证软件合同和录制 Stop 反例，**不证明**在有效绑定的真实 Antigravity 轮次发生过 Stop → 重连 → 同 generation 恢复；本会话的宿主独立 Fetch 与 token/context 用量也无可核实的单独观测。
 
 **独立裁决：接收该分支的文档与原生 SessionStart 成果，但不批准“WP-69 原文字面全部验收通过”。** 根 `开发计划.md` 和机器索引保留 WP-69 `BLOCKED`，仅针对实际绑定下的原生中断/重连观测；未观测的专用 Fetch/token 面板不被虚构，不阻断 Tushare、财报与常规研究。模型节点折叠继续 `DO_NOT_ENABLE`。本报告不代表已经启动任何额外付费模型调用。
+
+## 2026-11-29 宿主复查与绑定重试
+
+- 对上述原生会话执行现役 `status`，得到 `binding=null`，最后一条 Stop 为 `execution_num=1 / reason=UNKNOWN / fully_idle=true / ROUND_NOT_BOUND`，只证明登记值。运行回执 `20261129T060646Z-f047fa6f`。
+- 本次 Windows 控制桥的状态与工具清单均返回 `unavailable / fetch failed`。项目进程环境中，`agy`、`antigravity` 都不在 PATH，当时 Windows 镜像名以 Antigravity 开头的进程计数为 0。运行回执 `20261129T060807Z-2b2f1b75`。本次未取得真实中断或重连事件。
+- 旧版 `bind` 重试已登记的同一凭据会直接返回 `BOUND`。现先核实现役 round 的 owner、代次、到期时间及状态；已释放、已接管或已过期的旧凭据返回 `STALE_LEASE`。这是观察器状态误报，Stop 写 checkpoint 原本已核验租约。未发现由此导致的实际研究停顿。
+- 剩余验收需在可操作的 Antigravity 宿主内，用 SessionStart 注入的真实身份和业务轮次实际取得的租约绑定，记录原请求、轮次、租约代次、进度及已用预算。等待宿主自己产生 fully-idle 中断并重连，检查保留的 checkpoint、原预算和后继接管代次，确认迟到旧事件不覆盖进度。绑定命令与事件条件见[持续研究工作流](../workflows/workflow-continuous-investment-monitoring.md)。

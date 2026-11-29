@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
 from astock.core.hashing import sha256_bytes
 from astock.documents import DocumentPageRepository
+from astock.financial_sources.certification import values_equivalent
 from astock.financial_sources.presentation import FinancialPresentationService
-from astock.schemas import FinancialPeriodType, FinancialStatementScope, Market
+from astock.schemas import FinancialPeriodType, FinancialStatementScope, FinancialUnit, Market
 from astock.schemas.financial_presentation import (
     FinancialPageAnchor,
     FinancialPresentationProposal,
@@ -17,6 +20,7 @@ from astock.schemas.financial_presentation import (
 from tests.integration.test_financial_sources import (
     PERIOD_END,
     _capture_existing_annual,
+    _cash_statement_page,
     _service,
 )
 
@@ -25,7 +29,7 @@ def test_recorded_issuer_semantics_preserve_authority_and_negative_anchors(
     tmp_path, monkeypatch,
 ) -> None:
     sources = _service(tmp_path)
-    _capture_existing_annual(sources)
+    _capture_existing_annual(sources, extra_cash_rows="同业经营活动产生的现金流量净额 200")
     for provider in sources.providers.values():
         monkeypatch.setattr(
             provider, "fetch",
@@ -121,6 +125,79 @@ def test_recorded_issuer_semantics_preserve_authority_and_negative_anchors(
     assert line_ok.status is PresentationReviewStatus.EVIDENCE_BOUND
     assert line_ok.line_reviews[0].exact_official_match
 
+    # The statement header gives monetary units; the share-count row has its own unit.
+    share_label = "期末普通股股份总数"
+    share_row = f"{share_label}（股） 19405918198"
+    share_start = text.index(share_row)
+    share_line = {
+        **proposed_line, "field_code": "SHARES_OUTSTANDING", "original_label": share_label,
+        "numeric_text": "19405918198", "unit": "SHARES",
+        "evidence": row_anchor.model_copy(update={
+            "start": share_start, "end": share_start + len(share_row), "quote": share_row,
+        }),
+    }
+    unit_quote = "单位：万元"
+    unit_start = text.index(unit_quote)
+    mixed = FinancialPresentationProposal.model_validate({
+        **base, "declared_unit": "TEN_THOUSAND_CNY", "unit_evidence": [
+            anchor.model_copy(update={
+                "start": unit_start, "end": unit_start + len(unit_quote), "quote": unit_quote,
+            }),
+        ], "lines": [proposed_line, share_line],
+    })
+    mixed_review = engine.review(mixed)
+    assert mixed_review.status is PresentationReviewStatus.EVIDENCE_BOUND
+    assert all(item.exact_official_match for item in mixed_review.line_reviews)
+
+    assert bound.verified is not None
+    covered = tuple(fact for fact in bound.verified.facts if fact.field_code != assets.field_code)
+    with monkeypatch.context() as scoped:
+        sparse = replace(bound, verified=replace(bound.verified, facts=covered))
+        scoped.setattr(engine, "_bound", lambda *args: sparse)
+        unresolved = mixed.lines[1].model_copy(update={"field_code": None})
+        partial = mixed.model_copy(update={"lines": [*mixed.lines, unresolved]})
+        sparse_review = engine.review(partial)
+    absent, present, unclassified = sparse_review.line_reviews
+    assert absent.status is PresentationReviewStatus.INCONCLUSIVE
+    assert absent.reason_codes == ["FINANCIAL_FACT_NOT_YET_CERTIFIED"]
+    assert present.status is PresentationReviewStatus.EVIDENCE_BOUND
+    assert unclassified.status is PresentationReviewStatus.INCONCLUSIVE
+    assert unclassified.reason_codes == ["CANONICAL_CONCEPT_UNRESOLVED"]
+    assert sparse_review.status is PresentationReviewStatus.INCONCLUSIVE
+    assert sparse_review.formal_financial_authority is False
+
+    # Two same-page labels in the controlled PDF contain the same amount.
+    cash_page, cash_text = _cash_statement_page(sources, bound.report)
+    label = "经营活动产生的现金流量净额"
+    current = cash_text.index(label)
+    amount_end = cash_text.index("200", current) + len("200")
+    peer = cash_text.index("同业" + label)
+    peer_end = cash_text.index("200", peer) + len("200")
+    cash_lines = []
+    for start, end in (
+        (current, amount_end), (cash_text.index("合并现金流量表"), amount_end),
+        (peer, peer_end), (amount_end - 1, peer_end),
+    ):
+        cash_anchor = FinancialPageAnchor(
+            page_id=cash_page.page_id, page_number=cash_page.page_number,
+            text_sha256=cash_page.text_sha256, start=start, end=end, quote=cash_text[start:end],
+        )
+        cash_line = {
+            **proposed_line, "statement_type": "CASH_FLOW_STATEMENT",
+            "field_code": "NET_CASH_OPERATING", "original_label": label,
+            "numeric_text": "200", "evidence": cash_anchor,
+        }
+        cash_lines.append(cash_line)
+    candidate = FinancialPresentationProposal.model_validate({**base, "lines": cash_lines})
+    checked = engine.review(candidate)
+    assert checked.status is PresentationReviewStatus.REJECTED
+    assert [line.status for line in checked.line_reviews] == (
+        [PresentationReviewStatus.EVIDENCE_BOUND] * 2 + [PresentationReviewStatus.REJECTED] * 2
+    )
+    assert all(
+        line.reason_codes == ["OFFICIAL_ROW_ANCHOR_MISMATCH"] for line in checked.line_reviews[2:]
+    )
+
     # A plausible numerical substring in the same real row is not the actual cell.
     line_false = engine.review(FinancialPresentationProposal.model_validate({
         **base, "lines": [{**proposed_line, "numeric_text": "0"}],
@@ -180,6 +257,20 @@ def test_recorded_issuer_semantics_preserve_authority_and_negative_anchors(
     DocumentPageRepository(sources.state).register_page(duplicate)
     with raises(ValueError, match="conflicting parser versions"):
         engine.context("000001", PERIOD_END, FinancialPeriodType.ANNUAL, as_of=as_of)
+
+
+def test_financial_values_compare_only_within_their_dimension() -> None:
+    units = FinancialUnit
+    for sign in (Decimal(1), Decimal(-1)):
+        assert values_equivalent(sign, units.SHARES, sign, units.SHARES)
+        assert not values_equivalent(sign, units.SHARES, sign, units.CNY)
+        assert not values_equivalent(sign, units.CNY, sign, units.SHARES)
+        assert not values_equivalent(sign, units.PERCENT, sign, units.RATIO)
+        assert values_equivalent(sign, units.PERCENT, sign, units.PERCENT)
+        assert values_equivalent(sign * 10000, units.CNY, sign, units.TEN_THOUSAND_CNY)
+        assert values_equivalent(
+            sign * 10000, units.TEN_THOUSAND_CNY, sign, units.HUNDRED_MILLION_CNY,
+        )
 
 
 def test_semantic_context_explicit_source_pages_stay_bounded(tmp_path, monkeypatch) -> None:

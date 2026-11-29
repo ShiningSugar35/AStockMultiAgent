@@ -392,3 +392,12 @@ FCFF 仍由 Python 复算：`EBIT × (1 − tax) + D&A − capex − Δworking_c
 
 接口和负例：`research/institutional.py`、`research/fundamental_analytics.py`、`research/outcome_feedback.py`、`schemas/institutional_research.py`、`tests/unit/test_institutional_driver_contracts.py`。验收结果只在本轮稳定输入验证后记录。
 
+
+
+## 13. 政策范围与复核回调续接
+
+全市场政策研究发生在候选公司确定之前。PolicyRegimeProfile 可省略 company_id，以真实表示没有单一发行人的政策范围；序列化时不添加空公司字段。公司研究计划仍由现役任务解析器核验 profile.company_id 与 plan.company_id 相等，市场档案不能替代公司档案。任何 CASH_RECEIPT_OBSERVED 事件仍要求明确公司，原有同措施、同日期、validated FACT、原件及已复核引用校验继续适用。政策公告、监管实施或尚未到账的研究可保留条件性传导，不将已到账证明强加于所有政策研究。
+
+可选争议复核回调同时支持旧版自然语言与显式结构化报告。普通方括号标题、编号引文、Markdown 链接、一般代码围栏及正文讨论 schema_version 均可作为文本；明确 JSON 对象、独立 JSON 数组或显式 json 围栏进入严格结构验证。无效结构、未冻结来源及与已完成回复冲突的重放继续拒绝。校验失败不改写已领取的 reservation；同 operation/input_hash 修正后可完成，相同已完成回调重放返回原回执。该恢复不重新领取一次模型生成，不扩大冻结输入和发布权限。
+
+上述修复的反例和依赖范围见[门控审计](../scouting/2026-11-29-research-gate-audit.md)，不代表已测得线上提前退出率。宏观政策的实体收益与资产定价双通道整合仍是待实施的方法改进，现有中周期估值须先区分企业价值与股权价值口径；具体取舍见[逐篇审计与架构评审](../scouting/2026-11-29-agent-architecture-review.md)。

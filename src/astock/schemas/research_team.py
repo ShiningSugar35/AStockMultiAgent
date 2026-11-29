@@ -89,7 +89,10 @@ class PolicyRegimeProfile(AStockModel):
         default=(), max_length=16, exclude_if=lambda v: not v,
     )
     as_of: AwareDatetime
-    company_id: str = Field(pattern=r"^\d{6}$")
+    # A market-wide policy task precedes candidate selection and has no issuer yet.
+    company_id: str | None = Field(
+        default=None, pattern=r"^\d{6}$", exclude_if=lambda v: v is None,
+    )
     evidence_ids: list[str] = Field(min_length=1)
     summary: str = Field(min_length=1)
 
@@ -106,6 +109,11 @@ class PolicyRegimeProfile(AStockModel):
 
     @model_validator(mode="after")
     def bound_observations(self) -> PolicyRegimeProfile:
+        if self.company_id is None and any(
+            event.event == "CASH_RECEIPT_OBSERVED"
+            for measure in self.measures for event in measure.events
+        ):
+            raise ValueError("company cash receipt requires an explicit issuer")
         if not {cite.evidence_id for cite in self.citations()}.issubset(self.evidence_ids):
             raise ValueError("policy observations require profile-bound Evidence")
         if any(

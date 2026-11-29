@@ -258,6 +258,32 @@ def test_rubric_conflict_unknown_na_and_late_callback(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.parametrize("response", [
+    '[复核意见] "schema_version" 是格式字段，现有证据仍不足。',
+    "[1](https://example.org) 该来源与冻结的反证冲突。",
+    "[1] The frozen sources disagree.",
+    "[1, 2] 两处来源相互矛盾。",
+    "```text\nCash flow deteriorated.\n```",
+    '```python\n{"metric": cash_flow}\n```',
+])
+def test_reviewer_accepts_prose_on_same_reservation_after_invalid_typed_callback(
+    tmp_path: Path, response: str,
+) -> None:
+    team = _registered_case_team(tmp_path)
+    job = team.run_dispute_reviewer("plan")
+    artifact_id = job["input"]["artifact_id"]
+    args = {"operation_id": job["operation_id"], "input_hash": job["input_hash"]}
+    for invalid in (
+        '[{"findings": []}]', '[{"findings": []}] trailing text', '[{"findings":', '[1, 2]',
+        '```json\nnot JSON\n```', '```json {"findings": []}```',
+    ):
+        with pytest.raises(ValidationError):
+            team.complete_dispute_reviewer(artifact_id, **args, response=invalid)
+    receipt = team.complete_dispute_reviewer(artifact_id, **args, response=response)
+    assert receipt["status"] == "COMPLETE" and not receipt["publication_authority"]
+    assert team.complete_dispute_reviewer(artifact_id, **args, response=response) == receipt
+
+
 def test_read_only_handoff_projects_existing_generation_lease_and_attempt_budget(tmp_path):
     service, _, state, objects = continuation_service(tmp_path, gap_rounds=[True])
     record = service.start(_request())

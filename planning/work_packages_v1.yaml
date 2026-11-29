@@ -31,3 +31,17 @@ work_packages:
     priority: P1
     owner_lane: wp78-financial-presentation
     depends_on: []
+  - id: WP-89
+    order: 60
+    title: 宏观政策双通道与本地方法适配
+    status: PLANNED
+    priority: P1
+    owner_lane: macro-method-adaptation
+    depends_on: []
+  - id: WP-90
+    order: 70
+    title: 研究终态、续跑和成本对照
+    status: PLANNED
+    priority: P1
+    owner_lane: research-outcome-evaluation
+    depends_on: []

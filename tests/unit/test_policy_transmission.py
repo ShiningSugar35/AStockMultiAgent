@@ -33,16 +33,91 @@ from astock.schemas.policy_transmission import (
     TransmissionLink,
     contains_complete_statement,
 )
-from astock.schemas.research_team import PolicyRegimeProfile, ResearchRoleOutput
+from astock.schemas.research_team import (
+    PolicyRegimeProfile,
+    ResearchRoleOutput,
+    ResearchRoleResult,
+    ResearchTeamTaskState,
+)
 from tests.unit.test_discovery_features import fact, packet
 from tests.unit.test_research_team import (
     NOW,
+    _complete_task,
     _register_acquisition_report,
     _register_output,
     _register_typed_component,
     _service,
     _typed_role_evidence,
 )
+
+
+def test_market_wide_policy_completes_without_a_fabricated_company(tmp_path):
+    team, state, objects = _service(tmp_path)
+    plan = team.create_full_market_plan(as_of=NOW)
+    _complete_task(team, state, objects, plan_id=plan.plan_id, task_id="cio-intent")
+    for task_id in ("macro-regime", "liquidity-risk", "universe-acquisition",
+                    "blind-candidate-scan"):
+        _complete_task(team, state, objects, plan_id=plan.plan_id, task_id=task_id)
+    before = team.status(plan.plan_id)["ready_tasks"]
+    assert isinstance(before, list)
+    assert "policy-regime" in before
+    assert "sector-comparison" not in before
+    policy_task = next(task for task in plan.tasks if task.task_id == "policy-regime")
+    evidence_id = _typed_role_evidence(state, objects, suffix="market-wide policy published")
+    quote = EvidenceQuote(evidence_id=evidence_id, excerpt="market-wide policy published")
+    measure = PolicyMeasure(
+        measure="sector credit facility", issuer="central bank", executor="eligible lenders",
+        applies_to="qualifying industry projects", instrument="CREDIT", tool="credit facility",
+        stage="ANNOUNCED",
+        events=(PolicyEvent(event="PUBLISHED", occurred_on=NOW.date(), source=quote),),
+        invalidation_condition="eligible projects or funded lending fail to materialize",
+    )
+    profile = PolicyRegimeProfile(
+        as_of=NOW, summary="Published facility; company receipt remains unobserved.",
+        measures=(measure,), evidence_ids=[evidence_id],
+    )
+    assert profile.company_id is None
+    assert "company_id" not in profile.model_dump(mode="json")
+    _register_typed_component(state, objects, artifact_id="market-policy", component=profile)
+    output = ResearchRoleOutput(
+        plan_id=plan.plan_id, task_id="policy-regime", output_contract="PolicyRegimeProfile",
+        member_artifact_ids=["market-policy"], evidence_ids=[evidence_id],
+        readiness_check_results={check: True for check in policy_task.readiness_checks},
+        summary=profile.summary,
+    )
+    registered = team.register_role_output(output)
+    team.register_role_result(ResearchRoleResult(
+        plan_id=plan.plan_id, task_id="policy-regime", state=ResearchTeamTaskState.COMPLETE,
+        independent_context_id="market-policy-context",
+        output_artifact_ids=[str(registered["artifact_id"])], evidence_ids=[evidence_id],
+    ))
+    status = team.status(plan.plan_id)
+    completed, ready = status["completed_tasks"], status["ready_tasks"]
+    assert isinstance(completed, list) and isinstance(ready, list)
+    assert {"policy-regime", "macro-regime"} <= set(completed)
+    assert "sector-comparison" in ready
+    assert status["full_research_input_ready"] is False
+
+    report, _ = _register_acquisition_report(state, objects, ready=True)
+    company = team.create_company_plan(company_id="600000", acquisition_report_artifact_id=report)
+    company_task = next(task for task in company.tasks if task.task_id == "policy-regime")
+    with pytest.raises(ValueError, match="company mismatch"):
+        team.register_role_output(output.model_copy(update={
+            "plan_id": company.plan_id,
+            "readiness_check_results": {check: True for check in company_task.readiness_checks},
+        }))
+
+    cash = PolicyEvent(
+        event="CASH_RECEIPT_OBSERVED", occurred_on=NOW.date(), source=quote,
+        validated_claim_id="unbound-receipt",
+    )
+    with pytest.raises(ValidationError, match="explicit issuer"):
+        PolicyRegimeProfile.model_validate({
+            **profile.model_dump(),
+            "measures": [measure.model_copy(update={
+                "stage": "CASH_RECEIVED", "events": (cash,),
+            }).model_dump()],
+        })
 
 
 def test_mixed_policy_retains_stage_dated_originals_and_issuer_identity(tmp_path):

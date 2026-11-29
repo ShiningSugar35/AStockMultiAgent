@@ -18,7 +18,8 @@ from astock.core.state import StateStore
 from astock.documents import DocumentPageRepository, DocumentRepository
 from astock.financial_integrity.config import load_financial_rule_registry
 from astock.financial_integrity.standard_policies import load_financial_standard_policies
-from astock.financial_sources.certification import FinancialPdfCertifier, financial_amount_cny
+from astock.financial_sources.certification import FinancialPdfCertifier, values_equivalent
+from astock.financial_sources.config import FinancialFieldMapping
 from astock.financial_sources.official import OfficialFinancialReport
 from astock.financial_sources.service import FinancialSourceService, VerifiedFinancialRelease
 from astock.schemas import (
@@ -28,11 +29,13 @@ from astock.schemas import (
     FinancialRuleOutputType,
     FinancialSeverity,
     FinancialStatementScope,
+    FinancialUnit,
     Market,
 )
 from astock.schemas.financial_presentation import (
     AdoptionClaim,
     FinancialLineReview,
+    FinancialLineSuggestion,
     FinancialPageAnchor,
     FinancialPresentationProposal,
     FinancialPresentationReview,
@@ -325,6 +328,50 @@ class FinancialPresentationService:
             return None
         return value if value.is_finite() else None
 
+    def _official_line_errors(
+        self,
+        bound: _BoundOfficial,
+        proposal: FinancialPresentationProposal,
+        suggestion: FinancialLineSuggestion,
+        mapping: FinancialFieldMapping,
+        number: Decimal,
+    ) -> list[str]:
+        candidate = replace(
+            mapping, official_label=suggestion.original_label, official_label_aliases=(),
+        )
+        matches = self.certifier._exact_matches(
+            bound.report, candidate, proposal.period_end, proposal.period_type, row_only=True,
+        )
+        if len(matches) != 1:
+            return ["OFFICIAL_ROW_NOT_UNIQUE_OR_NOT_FOUND"]
+        page_id, start, end, official_value, official_unit = matches[0]
+        anchor = suggestion.evidence
+        codes: list[str] = []
+        if page_id != anchor.page_id:
+            codes.append("OFFICIAL_MATCH_PAGE_MISMATCH")
+        else:
+            # A broader quote is valid when its overlap contains both row tokens.
+            left = max(0, start - anchor.start)
+            right = max(0, end - anchor.start)
+            overlap = anchor.quote[left:right]
+            if suggestion.original_label not in overlap or suggestion.numeric_text not in overlap:
+                codes.append("OFFICIAL_ROW_ANCHOR_MISMATCH")
+        if official_unit is not suggestion.unit or official_value != number:
+            codes.append("OFFICIAL_VALUE_OR_UNIT_MISMATCH")
+        if codes:
+            return codes
+        certified = [
+            fact for fact in bound.verified.facts if fact.field_code == mapping.field_code
+        ] if bound.verified is not None else []
+        if not certified:
+            return ["FINANCIAL_FACT_NOT_YET_CERTIFIED"]
+        if any(
+            not values_equivalent(fact.reported_value, fact.unit, official_value, official_unit)
+            for fact in certified
+        ):
+            return ["CONFLICTS_WITH_CERTIFIED_FINANCIAL_FACT"]
+        return []
+
     def review(self, proposal: FinancialPresentationProposal, *, persist: bool = False) -> (
         FinancialPresentationReview
     ):
@@ -388,13 +435,13 @@ class FinancialPresentationService:
                 or suggestion.numeric_text not in suggestion.evidence.quote
             ):
                 codes.append("ROW_LABEL_OR_NUMBER_NOT_IN_EVIDENCE")
-            if suggestion.field_code is None:
-                codes.append("CANONICAL_CONCEPT_UNRESOLVED")
             mapping = (
                 self.mappings.get(suggestion.field_code)
                 if suggestion.field_code is not None else None
             )
-            if mapping is None or mapping.statement_type != suggestion.statement_type:
+            if mapping is None:
+                codes.append("CANONICAL_CONCEPT_UNRESOLVED")
+            elif mapping.statement_type != suggestion.statement_type:
                 codes.append("FINANCIAL_CONCEPT_STATEMENT_MISMATCH")
             if (
                 suggestion.statement_scope is not FinancialStatementScope.CONSOLIDATED
@@ -407,8 +454,14 @@ class FinancialPresentationService:
                 and suggestion.original_label != mapping.official_label
             ):
                 codes.append("RESTRICTED_DIVIDEND_LABEL")
-            if proposal.declared_unit is not None and proposal.declared_unit is not suggestion.unit:
-                codes.append("CLAIMED_REPORT_UNIT_CONFLICT")
+            # Share counts have their own denomination inside monetary statements.
+            if mapping is not None:
+                expected_unit = (
+                    FinancialUnit.SHARES if mapping.unit is FinancialUnit.SHARES
+                    else proposal.declared_unit
+                )
+                if expected_unit is not None and expected_unit is not suggestion.unit:
+                    codes.append("CLAIMED_REPORT_UNIT_CONFLICT")
             if proposal.declared_currency not in (None, "CNY"):
                 codes.append("UNSUPPORTED_OFFICIAL_CURRENCY")
             number = self._amount(suggestion.numeric_text)
@@ -416,34 +469,10 @@ class FinancialPresentationService:
                 codes.append("INVALID_NUMERIC_TEXT")
             matched = False
             if not codes and mapping is not None and number is not None and binding_ok:
-                candidate = replace(
-                    mapping, official_label=suggestion.original_label, official_label_aliases=()
-                )
-                exact = self.certifier._exact_matches(
-                    bound.report, candidate, proposal.period_end, proposal.period_type,
-                )
-                if len(exact) != 1:
-                    codes.append("OFFICIAL_ROW_NOT_UNIQUE_OR_NOT_FOUND")
-                else:
-                    page_id, _start, _end, official_value, official_unit = exact[0]
-                    if page_id != suggestion.evidence.page_id:
-                        codes.append("OFFICIAL_MATCH_PAGE_MISMATCH")
-                    if official_unit is not suggestion.unit or official_value != number:
-                        codes.append("OFFICIAL_VALUE_OR_UNIT_MISMATCH")
-                    if not codes and suggestion.field_code is not None:
-                        if bound.verified is None:
-                            codes.append("FINANCIAL_FACT_NOT_YET_CERTIFIED")
-                        certified = [
-                            fact for fact in bound.verified.facts
-                            if fact.field_code == suggestion.field_code
-                        ] if bound.verified is not None else []
-                        if any(
-                            financial_amount_cny(fact.reported_value, fact.unit)
-                            != financial_amount_cny(official_value, official_unit)
-                            for fact in certified
-                        ):
-                            codes.append("CONFLICTS_WITH_CERTIFIED_FINANCIAL_FACT")
-                    matched = not codes
+                codes.extend(self._official_line_errors(
+                    bound, proposal, suggestion, mapping, number,
+                ))
+                matched = not codes
             lines.append(FinancialLineReview(
                 field_code=suggestion.field_code,
                 status=(
@@ -455,6 +484,8 @@ class FinancialPresentationService:
                             "ANCHOR_SOURCE_FINGERPRINT_MISMATCH",
                             "ANCHOR_QUOTE_OR_OFFSET_MISMATCH",
                             "ROW_LABEL_OR_NUMBER_NOT_IN_EVIDENCE",
+                            "OFFICIAL_MATCH_PAGE_MISMATCH",
+                            "OFFICIAL_ROW_ANCHOR_MISMATCH",
                             "CONFLICTS_WITH_CERTIFIED_FINANCIAL_FACT",
                             "OFFICIAL_VALUE_OR_UNIT_MISMATCH",
                             "CLAIMED_REPORT_UNIT_CONFLICT",

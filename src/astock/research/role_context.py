@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any, Literal
 
@@ -52,10 +53,32 @@ class StructuredReview(BaseModel):
     findings: list[ReviewFinding] = Field(min_length=1)
 
 
+# A bracketed citation such as [1] may open a sentence. A scalar followed by a
+# comma or the end of the array marks an actual JSON submission.
+_JSON_ARRAY_START = re.compile(
+    r'\[\s*(?:[\[{"\]]|(?:true|false|null|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*'
+    r'(?:,|\]\s*(?:```\s*)?$|$))'
+)
+
+
+def _structured_review(response: str) -> bool:
+    text = response.lstrip()
+    if text.startswith("```"):
+        fence, _, body = text.partition("\n")
+        if re.match(r"```json\b", fence, re.IGNORECASE):
+            return True
+        if fence.strip() != "```":
+            return False
+        text = body.lstrip()
+    # A list of numbered sources can introduce prose or a Markdown link.
+    if re.match(r"\[\s*[0-9]+(?:\s*,\s*[0-9]+)*\s*\]\s*(?=[^\W\d_]|[\[(])", text):
+        return False
+    return text.startswith("{") or _JSON_ARRAY_START.match(text) is not None
+
+
 def validate_review(response: str, source_hashes: set[str]) -> None:
     """Allow old free-text responses; validate explicitly typed responses in-place."""
-    stripped = response.lstrip()
-    if not stripped.startswith(("{", "[", "```")) and '"schema_version"' not in stripped:
+    if not _structured_review(response):
         return
     review, _repairs = parse_role_submission(response, StructuredReview)
     for finding in review.findings:

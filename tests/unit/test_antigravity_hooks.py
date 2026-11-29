@@ -83,12 +83,15 @@ def test_background_stop_can_become_idle_without_new_execution_identity(native) 
 
 def test_old_session_binding_cannot_release_new_round_and_does_not_block_business(native) -> None:
     service, campaign, binding, payload = native
+    assert service.bind(CONVERSATION, binding) == "BOUND"
     assert service.stop(_stop(payload, "max_steps_exceeded")) == "APPLIED"
+    assert service.bind(CONVERSATION, binding) == "STALE_LEASE"
     successor = campaign.begin("am", "2026-11-21", "successor")
     assert successor.lease_acquired
     new_binding = binding.model_copy(update={
         "owner": successor.owner, "lease_generation": successor.lease_generation,
     })
+    assert service.bind(CONVERSATION, binding) == "STALE_LEASE"
     assert service.bind(CONVERSATION, new_binding) == "ROUND_NOT_BOUND"
     assert service.stop(_stop(payload, "error", execution=2)) == "STALE_LEASE"
     assert campaign.load().rounds["am"].owner == "successor"
@@ -102,6 +105,7 @@ def test_expired_lease_and_unobserved_session_are_nonmutating(native) -> None:
         "deadline_at": datetime.now(UTC) - timedelta(seconds=1),
     })
     campaign._save(old.model_copy(update={"rounds": {"am": expired}}))
+    assert service.bind(CONVERSATION, binding) == "STALE_LEASE"
     assert service.stop(_stop(payload, "error")) == "STALE_LEASE"
     assert campaign.load().rounds["am"] == expired
     assert service.bind("c4c854d5-4a62-419b-bdee-b2401e6ed598", binding) == "SESSION_NOT_OBSERVED"

@@ -46,7 +46,6 @@ _UNIT_MULTIPLIERS = {
     FinancialUnit.TEN_THOUSAND_CNY: Decimal("10000"),
     FinancialUnit.MILLION_CNY: Decimal("1000000"),
     FinancialUnit.HUNDRED_MILLION_CNY: Decimal("100000000"),
-    FinancialUnit.SHARES: Decimal("1"),
 }
 _TABLE_HEADING_RE = re.compile(
     r"(?m)^[ \t]*(?:\d+\s*[、.．]\s*)?(?P<title>(?:合并|母公司|公司)?"
@@ -91,7 +90,7 @@ def _is_rmb_currency_declaration(value: str) -> bool:
 def financial_amount_cny(value: Decimal, unit: FinancialUnit) -> Decimal:
     """Normalize an explicitly monetary unit; share/ratio units are never money."""
     multiplier = _UNIT_MULTIPLIERS.get(unit)
-    if unit is FinancialUnit.SHARES or multiplier is None or not value.is_finite():
+    if multiplier is None or not value.is_finite():
         raise ValueError("financial amount requires a finite CNY-denominated value")
     return value * multiplier
 
@@ -247,7 +246,10 @@ class FinancialPdfCertifier:
         mapping: FinancialFieldMapping,
         period_end: date,
         period_type: FinancialPeriodType,
+        *,
+        row_only: bool = False,
     ) -> list[tuple[str, int, int, Decimal, FinancialUnit]]:
+        """Match canonical rows; certification keeps the statement header in its evidence."""
         statement = _statement_segments(
             report,
             self.objects,
@@ -294,11 +296,9 @@ class FinancialPdfCertifier:
             for row_start, row_end, value in rows:
                 absolute_start = segment_start + row_start
                 absolute_end = segment_start + row_end
-                evidence_start = (
-                    heading_start
-                    if page_id == heading_page_id and heading_start <= absolute_start
-                    else absolute_start
-                )
+                evidence_start = absolute_start
+                if not row_only and page_id == heading_page_id:
+                    evidence_start = min(heading_start, absolute_start)
                 matches.append(
                     (
                         page_id,
@@ -315,6 +315,7 @@ class FinancialPdfCertifier:
                 mapping,
                 period_end,
                 period_type,
+                row_only=row_only,
             )
         return matches
 
@@ -325,6 +326,8 @@ def _cash_flow_supplement_matches(
     mapping: FinancialFieldMapping,
     period_end: date,
     period_type: FinancialPeriodType,
+    *,
+    row_only: bool,
 ) -> list[tuple[str, int, int, Decimal, FinancialUnit]]:
     del period_end, period_type
     deduplicated: dict[
@@ -365,7 +368,9 @@ def _cash_flow_supplement_matches(
                 absolute_end = heading.start() + row_end
                 key = (page.page_id, absolute_start, absolute_end, value, unit)
                 existing = deduplicated.get(key)
-                candidate = (page.page_id, heading.start(), absolute_end, value, unit)
+                candidate = key if row_only else (
+                    page.page_id, heading.start(), absolute_end, value, unit,
+                )
                 if existing is None or candidate[1] < existing[1]:
                     deduplicated[key] = candidate
     return list(deduplicated.values())

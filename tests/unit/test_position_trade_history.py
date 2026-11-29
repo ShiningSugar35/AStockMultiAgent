@@ -315,3 +315,19 @@ def test_external_reversal_is_resolved_by_canonical_semantics(tmp_path: Path) ->
     assert result["complete"] and result["quantity"] == 100
     assert result["closed"] == []
     assert result["active"]["event_ids"] == ids
+
+
+def test_opening_lot_is_immutable_and_only_last_sixteen_actual_operations_are_shown():
+    trades = [_trade(0, "BUY", 200, "9")]
+    trades += [_trade(i, "BUY", 100, "11") for i in range(1, 23)]
+    trades.append(DocumentTrade(
+        "paid-dividend", KEY, NOW + timedelta(days=23), 23, 25, "DISTRIBUTION",
+        None, Decimal("22.50"), Decimal(0),
+    ))
+    open_episode = trade_episodes(trades)[KEY]["active"]
+    assert open_episode["entry_quantity"] == 200 and open_episode["entry_price"] == "9"
+    assert open_episode["quantity"] == 2425
+    assert len(open_episode["operations"]) == 16
+    last = open_episode["operations"][-1]
+    assert last["action"] == "DISTRIBUTION" and last["cash"] == "22.50"
+    assert last["quantity"] == 25

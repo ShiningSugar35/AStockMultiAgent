@@ -84,6 +84,7 @@ class DailyTrackingSchedule:
         grace_minutes: int = 20,
         catch_up_minutes: int = 180,
         max_catch_up_buckets: int = 2,
+        include_closed: bool = False,
     ) -> ScheduleTickPlan:
         if now.tzinfo is None or now.utcoffset() is None:
             raise ValueError("schedule time must be timezone-aware")
@@ -92,7 +93,8 @@ class DailyTrackingSchedule:
         if max_catch_up_buckets < 0:
             raise ValueError("max_catch_up_buckets must be non-negative")
         local_now = now.astimezone(self.timezone)
-        if not self.is_trading_day(local_now.date()):
+        trading_day = self.is_trading_day(local_now.date())
+        if not trading_day and not include_closed:
             return ScheduleTickPlan(due=(), expired=(), trading_day=False)
         completed = last_completed_buckets or set()
         on_time: list[tuple[datetime, ScheduledWindow, str]] = []
@@ -126,7 +128,7 @@ class DailyTrackingSchedule:
             expired=tuple(
                 (window, bucket) for _, window, bucket in sorted(expired, key=lambda item: item[0])
             ),
-            trading_day=True,
+            trading_day=trading_day,
         )
 
     def due(

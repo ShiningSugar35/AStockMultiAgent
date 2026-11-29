@@ -16,7 +16,7 @@
     },
     {
       "path": "src/astock/cli.py",
-      "sha256": "27ee6df76fe779dab78a07aba61bf11fdb7f9a3db145c8a96c99e1c0a5a6ce51",
+      "sha256": "531862821d78c678a6ded31e75de823917b859afe613a84b38d8a00e1fa01af6",
       "purpose": "shared Serenity local adaptation"
     },
     {
@@ -110,6 +110,6 @@
       "purpose": "shared Serenity local adaptation"
     }
   ],
-  "local_adaptation_sha256": "1e44238cc1f372d5441893dfdeb99b6284f1251f87927c4abbef188fb62159d8",
+  "local_adaptation_sha256": "5292e142a95c26e95d418a6c19cb849f08c76a600a618a348ffab8fa8925df4f",
   "upgrade_policy": "The active local adaptation audit is updated in place when current implementation changes; upstream third-party source audit manifests remain independently frozen."
 }

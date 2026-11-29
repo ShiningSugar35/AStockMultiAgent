@@ -4,7 +4,7 @@ status: ENABLED
 
 model_portfolio_defaults:
   capital_rmb: 100000
-  target_annual_return: 1.00
+  target_annual_return: null
   risk_profile: MEDIUM
   horizon_min_months: 3
   horizon_max_months: 12
@@ -12,8 +12,6 @@ model_portfolio_defaults:
   margin_allowed: false
   short_allowed: false
   cash_allowed: true
-  target_position_min: 5
-  target_position_max: 8
 
 investment_expectation:
   history_limit: 16
@@ -104,9 +102,7 @@ portfolio:
   max_industry_weight: 0.40
   max_factor_abs_exposure: 0.65
   max_pairwise_correlation: 0.90
-  target_position_min: 5
-  target_position_max: 8
-  allow_fewer_positions: true
+  kelly_fraction: 0.25
   allow_cash: true
   # Declaration quantities use the effective stock board rule in paper_trading_rules.yaml.
   min_position_weight: 0.02

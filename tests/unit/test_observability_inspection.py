@@ -17,6 +17,7 @@ from astock.core.hashing import content_hash
 from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore
 from astock.diagnostics import DiagnosticError, inspect_report
+from astock.knowledge.completion_cli import register_knowledge_completion_commands
 from astock.research.observability import (
     AgentObservabilityService,
     summarize_evaluation_traces,
@@ -81,6 +82,7 @@ def _app(paths: ProjectPaths, *, allow_materialize: bool = False) -> tuple[typer
         print(json.dumps(payload, ensure_ascii=False))
 
     register_research_production_commands(app, services, emit, read_only_services=readers)
+    register_knowledge_completion_commands(app, services, emit, read_only_services=readers)
     return app, writes
 
 
@@ -104,6 +106,38 @@ def test_inspection_does_not_initialize_or_materialize(
     payload = json.loads(result.stdout)
     assert payload["status"] in {"NOT_INITIALIZED", "NOT_FOUND", "UNAVAILABLE"}
     assert payload["materialized"] is False
+    assert writes == []
+    assert _snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("initial", ["missing", "empty_runtime", "empty_database", "migrated"])
+@pytest.mark.parametrize("arguments", [
+    ["knowledge-provider-status", "unknown-run"], ["knowledge-skill-audit-status"],
+])
+def test_knowledge_status_is_read_only_even_without_initialized_runtime(
+    tmp_path: Path, initial: str, arguments: list[str], monkeypatch,
+) -> None:
+    paths = _paths(tmp_path)
+    if initial != "missing":
+        paths.runtime.mkdir()
+    if initial == "empty_database":
+        sqlite3.connect(paths.state_db).close()
+    if initial == "migrated":
+        StateStore(paths.state_db, ROOT / "migrations").migrate()
+    from astock.knowledge.skill_audit import KnowledgeSkillAuditService
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("status must not load audit configuration or write objects")
+
+    monkeypatch.setattr(KnowledgeSkillAuditService, "_load_config", forbidden)
+    monkeypatch.setattr(ObjectStore, "put_json", forbidden)
+    before = _snapshot(tmp_path)
+    app, writes = _app(paths)
+    result = CliRunner().invoke(app, arguments)
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["status"] in {
+        "NOT_INITIALIZED", "NOT_FOUND", "NOT_RUN", "UNAVAILABLE",
+    }
     assert writes == []
     assert _snapshot(tmp_path) == before
 
@@ -352,3 +386,32 @@ def test_budget_variants_are_not_independent_inputs_or_mixed_code_groups() -> No
     groups = summarize_evaluation_traces([*traces, changed])["groups"]
     assert len(groups) == 3
     assert all(len(group["code_revisions"]) == 1 for group in groups)
+
+
+@pytest.mark.parametrize("command", ["knowledge-provider-status", "knowledge-skill-audit-status"])
+def test_knowledge_status_does_not_mask_malformed_contract_as_missing(
+    tmp_path, monkeypatch, command
+):
+    from astock.knowledge.provider import RepositoryKnowledgeSkillProvider
+    from astock.knowledge.skill_audit import KnowledgeSkillAuditRepository
+
+    paths = _paths(tmp_path)
+    paths.runtime.mkdir()
+    StateStore(paths.state_db, ROOT / "migrations").migrate()
+
+    def malformed(*args, **kwargs):
+        raise KeyError("unexpected_contract_field")
+
+    target = (
+        RepositoryKnowledgeSkillProvider if command == "knowledge-provider-status"
+        else KnowledgeSkillAuditRepository
+    )
+    monkeypatch.setattr(target, "status", malformed)
+    before = _snapshot(tmp_path)
+    app, writes = _app(paths)
+    arguments = [command, "unknown-run"] if command == "knowledge-provider-status" else [command]
+    result = CliRunner().invoke(app, arguments)
+    assert result.exit_code != 0
+    assert isinstance(result.exception, KeyError)
+    assert "NOT_FOUND" not in result.stdout
+    assert writes == [] and _snapshot(tmp_path) == before

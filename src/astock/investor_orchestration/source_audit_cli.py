@@ -18,10 +18,12 @@ from astock.core.errors import AStockError
 from astock.investor_orchestration.models import ScheduledRunRequest, ScheduledWindow
 from astock.investor_orchestration.paper_replay import CanonicalConfirmedPaperReplayAdapter
 from astock.investor_orchestration.preflight import InvestorSessionPreflightService
+from astock.investor_orchestration.run_ownership import ScheduledRunInProgress
 from astock.investor_orchestration.scheduled import ScheduledResearchService
 from astock.investor_orchestration.scheduled_input_coverage import (
     ScheduledInputAuditRequest,
     ScheduledInputCoverageService,
+    ScheduledInputFamily,
     load_input_audit_policy,
 )
 from astock.investor_orchestration.scheduled_market_views import ScheduledIntradayViews
@@ -196,17 +198,21 @@ def register_source_audit_commands(app: typer.Typer) -> None:
         binding_id: Annotated[str, typer.Argument()],
         schedule_bucket: Annotated[str, typer.Argument()],
         live: Annotated[bool, typer.Option("--live")] = False,
+        family: Annotated[list[ScheduledInputFamily] | None, typer.Option("--family")] = None,
+        industry_term: Annotated[list[str] | None, typer.Option("--industry-term")] = None,
         database: Annotated[Path | None, typer.Option()] = None,
     ) -> None:
-        """Capture and freeze all five source families for one pending local bucket."""
+        """Capture the host-selected families and freeze their checked interval."""
         store = _existing_store(database)
         try:
             result = ScheduledSourcePreparationService(store).prepare_pending(
                 binding_id,
                 schedule_bucket,
                 live=live,
+                families=tuple(family) if family else None,
+                industry_terms=tuple(industry_term or ()),
             )
-        except (ValueError, AStockError, OSError) as exc:
+        except (ValueError, AStockError, OSError, ScheduledRunInProgress) as exc:
             raise typer.BadParameter(str(exc)) from exc
         typer.echo(
             json.dumps(
@@ -234,6 +240,8 @@ def register_source_audit_commands(app: typer.Typer) -> None:
     def prepare_all_sources(
         binding_id: Annotated[str, typer.Argument()],
         live: Annotated[bool, typer.Option("--live")] = False,
+        family: Annotated[list[ScheduledInputFamily] | None, typer.Option("--family")] = None,
+        industry_term: Annotated[list[str] | None, typer.Option("--industry-term")] = None,
         database: Annotated[Path | None, typer.Option()] = None,
     ) -> None:
         """Prepare every currently pending bucket for one consented local binding."""
@@ -248,8 +256,10 @@ def register_source_audit_commands(app: typer.Typer) -> None:
                     binding_id,
                     request.schedule_bucket,
                     live=live,
+                    families=tuple(family) if family else None,
+                    industry_terms=tuple(industry_term or ()),
                 )
-            except (ValueError, AStockError, OSError) as exc:
+            except (ValueError, AStockError, OSError, ScheduledRunInProgress) as exc:
                 failures.append(
                     {
                         "schedule_bucket": request.schedule_bucket,

@@ -76,7 +76,7 @@ class ProactiveMonitorPlanner:
                 )
         prompt = (
             "从正式账户和研究记录刷新实盘、模拟盘及待入场观察清单，分批核实新增的重要变化。"
-            "优先核实价格、公告、行业与政策变化，仅复核受影响的研究环节。"
+            "按开闭市状态及上次核验时间选择本轮来源。闭市可只查公告、治理、产业链、竞品与政策，跳过行情。"
             "只有资料覆盖充分且确无实质变化时才保持安静；获取失败不能视为没有持仓或没有风险。"
             "未完成的批次应保留并继续核对，不得因执行预算遗漏持仓。"
             "只报告会改变投资判断、风险或进入时机的事项；不得下真实交易指令。"
@@ -85,6 +85,6 @@ class ProactiveMonitorPlanner:
             subjects=subjects,
             windows=tuple(windows),
             prompt=prompt,
-            local_fallback="investor schedule-tick（现有本地交易日时钟）",
+            local_fallback="investor schedule-tick（外部可覆写的参考窗口）",
             subject_batches=batches,
         )

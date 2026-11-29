@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
@@ -16,7 +17,7 @@ from astock.knowledge.completion_service import (
 )
 from astock.knowledge.provider import RepositoryKnowledgeSkillProvider
 from astock.knowledge.semantic_admission_service import SemanticAdmissionService
-from astock.knowledge.skill_audit import KnowledgeSkillAuditService
+from astock.knowledge.skill_audit import KnowledgeSkillAuditRepository, KnowledgeSkillAuditService
 from astock.knowledge.visual_pipeline import ZhihuVisualPipelineService
 from astock.knowledge.visual_skill_service import VisualSkillService
 from astock.schemas.knowledge_completion import (
@@ -26,11 +27,59 @@ from astock.schemas.knowledge_completion import (
 from astock.schemas.knowledge_skill_audit import KnowledgeSkillAuditVerdict
 
 
+def _register_read_only_status_commands(
+    app: typer.Typer,
+    read_only_services: Callable[[], tuple[Any, Any, Any]],
+    emit: Callable[[Any], None],
+) -> None:
+    """Keep inspection commands independent of the mutating service lifecycle."""
+    def inspect_status(action: Callable[[], Any]) -> Any:
+        try:
+            return action()
+        except FileNotFoundError:
+            return {"status": "NOT_INITIALIZED", "materialized": False}
+        except sqlite3.Error as exc:
+            return {
+                "status": "UNAVAILABLE", "reason": type(exc).__name__, "materialized": False,
+            }
+
+    @app.command("knowledge-provider-status")
+    def provider_status(run_id: Annotated[str, typer.Argument()]) -> None:
+        def inspect() -> Any:
+            _, state, objects = read_only_services()
+            provider = RepositoryKnowledgeSkillProvider(
+                KnowledgeCompletionRepository(state), objects,
+            )
+            try:
+                return provider.status(run_id)
+            except KeyError as exc:
+                if exc.args != (f"unknown direct run: {run_id}",):
+                    raise
+                return {"status": "NOT_FOUND", "materialized": False}
+
+        emit(inspect_status(inspect))
+
+    @app.command("knowledge-skill-audit-status")
+    def knowledge_skill_audit_status(
+        audit_run_id: Annotated[str | None, typer.Option("--audit-run-id")] = None,
+    ) -> None:
+        def inspect() -> dict[str, object]:
+            _, state, _ = read_only_services()
+            return KnowledgeSkillAuditRepository(state).status(audit_run_id)
+
+        emit(inspect_status(inspect))
+
+
+
 def register_knowledge_completion_commands(
     app: typer.Typer,
     services: Callable[[], tuple[Any, Any, Any]],
     emit: Callable[[Any], None],
+    *,
+    read_only_services: Callable[[], tuple[Any, Any, Any]],
 ) -> None:
+    _register_read_only_status_commands(app, read_only_services, emit)
+
     def skill_audit_service() -> KnowledgeSkillAuditService:
         paths, state, objects = services()
         return KnowledgeSkillAuditService(state, objects, paths.root)
@@ -146,15 +195,6 @@ def register_knowledge_completion_commands(
         _, state, objects = services()
         emit(KnowledgeCompletionService(state, objects).report(run_id))
 
-    @app.command("knowledge-provider-status")
-    def provider_status(run_id: Annotated[str, typer.Argument()]) -> None:
-        _, state, objects = services()
-        provider = RepositoryKnowledgeSkillProvider(
-            KnowledgeCompletionRepository(state),
-            objects,
-        )
-        emit(provider.status(run_id))
-
     @app.command("knowledge-provider-select")
     def provider_select(
         run_id: Annotated[str, typer.Argument()],
@@ -181,12 +221,6 @@ def register_knowledge_completion_commands(
     @app.command("knowledge-skill-audit-run")
     def knowledge_skill_audit_run(audit_run_id: Annotated[str, typer.Argument()]) -> None:
         emit(skill_audit_service().run(audit_run_id))
-
-    @app.command("knowledge-skill-audit-status")
-    def knowledge_skill_audit_status(
-        audit_run_id: Annotated[str | None, typer.Option("--audit-run-id")] = None,
-    ) -> None:
-        emit(skill_audit_service().status(audit_run_id))
 
     @app.command("knowledge-skill-audit-decisions")
     def knowledge_skill_audit_decisions(

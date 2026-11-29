@@ -18,6 +18,12 @@ description: Persist complete user-declared external trades, restore holding pos
 11. 正式持仓链继续使用 `holding-review-run` / `holding-review-audit`、需要时的 Committee/Codex registered output，并将 event severity、portfolio effect 与 target band 写入 `HoldingReviewPack / PositionActionProposal`。普通未变化 HOLD 不需要重跑全套公司研究。
 12. 完成复核后使用 `local-portfolio-review` 保存 action/thesis/note 作为下一次增量边界。若随后产生模拟订单，`portfolio.md` 只能在 replay 形成 fill 后通过 sync 更新；proposal/order 都不是 position。
 
+### 活跃持仓与首次跟踪
+
+成交入账后恢复账户并刷新 preflight。用户申报既成买入并要求跟踪时，若该持仓周期缺少推荐建仓基准，同一请求沿现役完整持仓研究链完成首次研判并复核发布资格。回执登记后再次刷新持仓。买入日期与研判首次可知时间分别记录；缺少已核实证据时保留待核实栏。后续只比较冻结基准与最新行情、登记证据和实质变化摘要。
+
+`user_state/position_tracking/当前持仓.md` 仅展示仍持有的标的。每个持仓周期展示冻结建仓锚点、覆盖式当前快照和有界的操作/结论变更记录。无变化时保持静默，清仓移出活跃页，重新买入建立新周期；观察对象继续在主动跟踪计划中维护。只从账户、正式研究回执和已完成的监控回执生成文档。
+
 ## Workflows
 
 - [`docs/workflows/workflow-holding-rebalance-decision.md`](../../../docs/workflows/workflow-holding-rebalance-decision.md)

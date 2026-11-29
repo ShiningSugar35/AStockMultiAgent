@@ -7,6 +7,7 @@ histories retain unknown performance rather than inventing a sale or cost basis.
 
 from __future__ import annotations
 
+import json
 from collections import defaultdict
 from collections.abc import Callable
 from copy import deepcopy
@@ -33,19 +34,38 @@ class DocumentTrade:
     price: Decimal | None
     gross: Decimal | None
     fees: Decimal | None
+    reason: str = ""
+
+
+def _validate_trade(item: DocumentTrade) -> None:
+    if item.occurred_at.tzinfo is None or item.occurred_at.utcoffset() is None:
+        raise ValueError("trade history requires an aware event time")
+    if item.action == "DISTRIBUTION":
+        if item.quantity < 0:
+            raise ValueError("negative distribution quantity")
+    elif item.quantity <= 0 or item.action not in {"BUY", "SELL", "TRANSFER_IN", "TRANSFER_OUT"}:
+        raise ValueError("trade history event has invalid quantity/action")
+    for value in (item.price, item.gross, item.fees):
+        if value is not None and (not value.is_finite() or value < 0):
+            raise ValueError("trade history money must be finite and nonnegative")
+
+
+def _record_operation(current: dict[str, Any], item: DocumentTrade) -> None:
+    if current["event_ids"] and item.action in {"BUY", "SELL", "DISTRIBUTION"}:
+        current["operations"].append({
+            "at": item.occurred_at.isoformat(), "action": item.action,
+            "quantity": item.quantity, "price": str(item.price) if item.price else None,
+            "reason": item.reason[:120],
+            "cash": str(item.gross) if item.action == "DISTRIBUTION" else None,
+        })
+        del current["operations"][:-16]
 
 
 def trade_episodes(trades: list[DocumentTrade]) -> dict[str, dict[str, Any]]:
     """O(n log n) bounded projection with stable identities across closed/reopened trades."""
     grouped: dict[str, list[DocumentTrade]] = defaultdict(list)
     for item in trades:
-        if item.occurred_at.tzinfo is None or item.occurred_at.utcoffset() is None:
-            raise ValueError("trade history requires an aware event time")
-        if item.quantity <= 0 or item.action not in {"BUY", "SELL", "TRANSFER_IN", "TRANSFER_OUT"}:
-            raise ValueError("trade history event has invalid quantity/action")
-        for value in (item.price, item.gross, item.fees):
-            if value is not None and (not value.is_finite() or value < 0):
-                raise ValueError("trade history money must be finite and nonnegative")
+        _validate_trade(item)
         grouped[item.key].append(item)
     result: dict[str, dict[str, Any]] = {}
     for key, rows in grouped.items():
@@ -60,7 +80,10 @@ def trade_episodes(trades: list[DocumentTrade]) -> dict[str, dict[str, Any]]:
         trade_only = True
         complete = True
         for item in ordered:
-            incoming = item.action in {"BUY", "TRANSFER_IN"}
+            if item.action == "DISTRIBUTION" and quantity == 0:
+                # A cash entitlement may settle after the position has closed.
+                continue
+            incoming = item.action in {"BUY", "TRANSFER_IN", "DISTRIBUTION"}
             if quantity == 0:
                 if not incoming:
                     complete = False
@@ -69,6 +92,8 @@ def trade_episodes(trades: list[DocumentTrade]) -> dict[str, dict[str, Any]]:
                     "episode_id": content_hash({"key": key, "entry_event_id": item.event_id}),
                     "key": key,
                     "opened_at": item.occurred_at.isoformat(),
+                    "entry_quantity": item.quantity,
+                    "operations": [],
                     "closed_at": None,
                     "entry_price": str(item.price) if item.price is not None else None,
                     "entry_time_kind": "TRADE" if item.action == "BUY" else "TRANSFER",
@@ -83,8 +108,12 @@ def trade_episodes(trades: list[DocumentTrade]) -> dict[str, dict[str, Any]]:
                 # to look like an ordinary complete buy/sell cycle.
                 complete = False
                 break
+            _record_operation(current, item)
             quantity += item.quantity if incoming else -item.quantity
             current["event_ids"].append(item.event_id)
+            if item.action == "DISTRIBUTION" and not item.quantity:
+                current["last_event_at"] = item.occurred_at.isoformat()
+                continue
             if item.action not in {"BUY", "SELL"} or item.gross is None:
                 trade_only = False
             elif item.action == "BUY":
@@ -197,6 +226,15 @@ def position_trade_history(
             "LEFT JOIN journal j ON j.idempotency_key=('fill:' || f.fill_id) LIMIT ?",
             (max_events + 1,),
         ).fetchall()
+        applications = connection.execute(
+            "SELECT a.source_event_id,a.account_id,a.result_json,a.applied_at,e.symbol,i.market,"
+            "j.seq FROM paper_corporate_action_application a "
+            "JOIN corporate_action_event e ON e.event_id=a.action_observation_id "
+            "JOIN journal j ON j.event_id=a.source_event_id "
+            "JOIN paper_position_identity i ON i.account_id=a.account_id AND i.symbol=e.symbol "
+            "WHERE julianday(a.applied_at)<=julianday(?) LIMIT ?",
+            (cutoff.isoformat(), max_events + 1),
+        ).fetchall()
         paper_quantities = {
             (row["account_id"], row["symbol"]): int(row["qty_total"])
             for row in connection.execute("SELECT account_id,symbol,qty_total FROM position")
@@ -238,9 +276,18 @@ def position_trade_history(
                         event.price_cny,
                         event.price_cny * event.quantity if event.price_cny is not None else None,
                         None,
+                        event.note,
                     )
                 )
-    if len(paper_rows) <= max_events:
+    if len(paper_rows) + len(applications) <= max_events:
+        for row in applications:
+            result = json.loads(row["result_json"])
+            trades.append(DocumentTrade(
+                row["source_event_id"],
+                f"PAPER:{row['account_id']}:{row['market']}:{row['symbol']}",
+                datetime.fromisoformat(row["applied_at"]), row["seq"], result["stock_qty"],
+                "DISTRIBUTION", None, Decimal(result["cash_fen"]) / 100, Decimal("0"),
+            ))
         for row in paper_rows:
             at = datetime.fromisoformat(row["occurred_at"])
             if at > cutoff or row["market"] is None or row["event_sequence"] is None:
@@ -291,6 +338,8 @@ def apply_trade_history(
             "entry_trade_time",
             "entry_trade_price",
             "entry_time_kind",
+            "entry_quantity",
+            "operations",
         ):
             if field in prior_active.get(key, {}):
                 item.setdefault(field, prior_active[key][field])
@@ -326,6 +375,8 @@ def apply_trade_history(
             current["entry_trade_time"] = episode["opened_at"]
             current["entry_trade_price"] = episode["entry_price"]
             current["entry_time_kind"] = episode["entry_time_kind"]
+            current["entry_quantity"] = episode["entry_quantity"]
+            current["operations"] = episode["operations"]
         confirmed_ids = {item["episode_id"] for item in history["closed"]}
         for old in closed.values():
             if (

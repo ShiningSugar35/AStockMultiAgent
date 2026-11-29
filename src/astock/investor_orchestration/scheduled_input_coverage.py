@@ -75,9 +75,9 @@ class ScheduledSourceScope(StrictModel):
     """Explicit query/feed scope, never an assertion of global market coverage."""
 
     instrument_id: str
-    company_query: str = Field(min_length=1, max_length=2000)
-    industry_query: str = Field(min_length=1, max_length=2000)
-    policy_families: tuple[tuple[str, str], ...] = Field(min_length=1, max_length=32)
+    company_query: str = Field(max_length=2000)
+    industry_query: str = Field(max_length=2000)
+    policy_families: tuple[tuple[str, str], ...] = Field(max_length=32)
 
     @model_validator(mode="after")
     def explicit_scope(self):
@@ -91,7 +91,7 @@ class ScheduledSourceScope(StrictModel):
             or not parts[1].isdigit()
         ):
             raise ValueError("scheduled source scope needs an explicit canonical security identity")
-        if self.company_query.strip() == self.industry_query.strip():
+        if self.company_query and self.company_query.strip() == self.industry_query.strip():
             raise ValueError("company and industry discovery must have distinct explicit scopes")
         if len(set(self.policy_families)) != len(self.policy_families):
             raise ValueError("duplicate policy families do not increase coverage")
@@ -107,6 +107,16 @@ class ScheduledInputAuditRequest(StrictModel):
     interval_start: AwareDatetime
     interval_end: AwareDatetime
     as_of: AwareDatetime
+    selected_families: tuple[ScheduledInputFamily, ...] | None = Field(
+        default=None, min_length=1, max_length=5, exclude_if=lambda value: value is None,
+    )
+    family_since: dict[ScheduledInputFamily, AwareDatetime] = Field(
+        default_factory=dict, exclude_if=lambda value: not value,
+    )
+    family_until: dict[ScheduledInputFamily, AwareDatetime] = Field(
+        default_factory=dict, exclude_if=lambda value: not value,
+    )
+    technical_review: bool = Field(default=False, exclude_if=lambda value: not value)
     market_references: tuple[str, ...] = ()
     company_news_snapshot_ids: tuple[str, ...] = ()
     industry_news_snapshot_ids: tuple[str, ...] = ()
@@ -117,8 +127,26 @@ class ScheduledInputAuditRequest(StrictModel):
     def bounded_request(self):
         if not self.interval_start < self.interval_end <= self.as_of <= utc_now():
             raise ValueError("scheduled input audit has an invalid or future time interval")
-        if (self.interval_end - self.interval_start).total_seconds() > 31 * 86400:
-            raise ValueError("scheduled source audit exceeds its bounded lookback")
+        selected = set(self.selected_families or ScheduledInputFamily)
+        if self.selected_families and len(selected) != len(self.selected_families):
+            raise ValueError("scheduled source selection repeats a family")
+        if set(self.family_since) - selected or any(
+            not self.interval_start <= since <= self.interval_end
+            for since in self.family_since.values()
+        ):
+            raise ValueError("source watermark outside the scheduled interval")
+        if set(self.family_until) - selected:
+            raise ValueError("source end outside the selected families")
+        for family in selected:
+            start = self.family_since.get(family, self.interval_start)
+            end = self.family_until.get(family, self.interval_end)
+            if not start < end <= self.interval_end or (end - start).total_seconds() > 31 * 86400:
+                raise ValueError("scheduled source audit exceeds its bounded lookback")
+        if not self.selected_families and not (
+            self.scope.company_query.strip() and self.scope.industry_query.strip()
+            and self.scope.policy_families
+        ):
+            raise ValueError("full scheduled scope requires explicit queries and policy families")
         for values in (
             self.market_references,
             self.company_news_snapshot_ids,
@@ -162,6 +190,12 @@ class ScheduledFamilyCheck(StrictModel):
     )
     checked_through: AwareDatetime | None = None
     reason: str | None = None
+    incremental_items: tuple[tuple[str, str, str], ...] = Field(
+        default=(), max_length=8, exclude_if=lambda value: not value,
+    )
+    technicals: dict[str, dict[str, object]] = Field(
+        default_factory=dict, exclude_if=lambda value: not value,
+    )
 
 
 class ScheduledInputCoverageReport(StrictModel):
@@ -176,8 +210,33 @@ class ScheduledInputCoverageReport(StrictModel):
     adverse_news_absence_proven: Literal[False] = False
     report_hash: str
 
+    @property
+    def artifact_id(self) -> str:
+        return f"ScheduledInputCoverageReport:{self.report_hash}"
+
+    @property
+    def checked_families(self) -> tuple[str, ...]:
+        return tuple(
+            c.family.value for c in self.checks if c.status in {"CHECKED", "BOUNDED_LEADS"}
+        )
+
+    @property
+    def selected_scope_checked(self) -> bool:
+        return bool(self.checks) and all(
+            check.status in {"CHECKED", "BOUNDED_LEADS"} for check in self.checks
+        )
+
+    @property
+    def reviewable(self) -> bool:
+        return self.selected_scope_checked or (self.request.selected_families is not None and any(
+            check.status in {"CHECKED", "BOUNDED_LEADS"} for check in self.checks
+        ))
+
 
 class ScheduledRunSourceCoverage(StrictModel):
+    price_review: bool = True
+    reviewable_bindings: tuple[tuple[ScheduledDomain, str], ...] = ()
+
     report_ids: tuple[str, ...] = ()
     expected_subject_count: int = Field(ge=0)
     verified_subject_count: int = Field(ge=0)
@@ -278,9 +337,13 @@ class ScheduledInputCoverageService:
             ScheduledInputFamily.POLICIES: self._policies,
         }
         checks = []
-        for family in ScheduledInputFamily:
+        for family in request.selected_families or tuple(ScheduledInputFamily):
             try:
-                check = handlers[family](request)
+                scoped = request.model_copy(update={
+                    "interval_start": request.family_since.get(family, request.interval_start),
+                    "interval_end": request.family_until.get(family, request.interval_end),
+                })
+                check = handlers[family](scoped)
             except (ValueError, AStockError, OSError) as exc:
                 check = ScheduledFamilyCheck(
                     family=family, status="INVALID", reason=type(exc).__name__
@@ -290,7 +353,9 @@ class ScheduledInputCoverageService:
             "request": request,
             "policy": self.policy,
             "checks": tuple(checks),
-            "all_families_checked": all(c.status in {"CHECKED", "BOUNDED_LEADS"} for c in checks),
+            "all_families_checked": len(checks) == len(ScheduledInputFamily) and all(
+                c.status in {"CHECKED", "BOUNDED_LEADS"} for c in checks
+            ),
         }
         return ScheduledInputCoverageReport(**body, report_hash=content_hash(body))
 
@@ -382,6 +447,8 @@ class ScheduledInputCoverageService:
         passed = set()
         reasons = []
         verified = []
+        full_scope = selected_complete = True
+        price_review = False
         for artifact_id in sorted(report_ids):
             report = self.verify_registered(artifact_id)
             audit = report.request
@@ -400,13 +467,23 @@ class ScheduledInputCoverageService:
                 )
             seen.add(key)
             verified.append(artifact_id)
-            if report.all_families_checked:
+            current = not audit.family_until
+            if not current:
+                reasons.append(f"SOURCE_BACKFILL_PENDING:{key[0].value}:{key[1]}")
+            full_scope = full_scope and report.all_families_checked and current
+            selected_complete = selected_complete and report.selected_scope_checked and current
+            price_review = price_review or any(
+                c.family is ScheduledInputFamily.MARKET and c.status == "CHECKED"
+                for c in report.checks
+            )
+            if report.reviewable:
                 passed.add(key)
             else:
                 for check in report.checks:
                     if check.status not in {"CHECKED", "BOUNDED_LEADS"}:
                         reasons.append(
-                            f"SOURCE_CHECK_{check.status}:{key[0].value}:{key[1]}:{check.family.value}"
+                            f"SOURCE_CHECK_{check.status}:{key[0].value}:{key[1]}:"
+                            f"{check.family.value}"
                         )
         for domain, instrument in sorted(
             expected - seen, key=lambda item: (item[0].value, item[1])
@@ -416,12 +493,14 @@ class ScheduledInputCoverageService:
             reasons.append("SOURCE_CHECK_NO_SUBJECTS")
         complete = bool(expected) and passed == expected
         return ScheduledRunSourceCoverage(
+            price_review=price_review if verified else True,
+            reviewable_bindings=tuple(sorted(passed, key=lambda item: (item[0].value, item[1]))),
             report_ids=tuple(verified),
             expected_subject_count=len(expected),
             verified_subject_count=len(passed),
-            all_families_checked=complete,
+            all_families_checked=complete and full_scope,
             degradation_reasons=tuple(reasons),
-            checked_through=interval_end if complete else None,
+            checked_through=interval_end if complete and selected_complete else None,
         )
 
     def _semantic_coverage_hash(
@@ -431,6 +510,7 @@ class ScheduledInputCoverageService:
         *,
         requested_at: datetime,
         subject_bindings: tuple[tuple[ScheduledDomain, str], ...],
+        price_review: bool = True,
     ) -> str | None:
         if receipt_id is None:
             return None
@@ -475,7 +555,12 @@ class ScheduledInputCoverageService:
             for node in plan.nodes
             if node.requirement is CapabilityRequirement.PROHIBITED
         }
-        if required != _SCHEDULED_MONITOR_REQUIRED:
+        expected = _SCHEDULED_MONITOR_REQUIRED
+        if (semantic_request.metadata.get("monitor_price_review") is not False) != price_review:
+            return None
+        if not price_review:
+            expected = expected - {"CURRENT_MARKET", "MARKET_REGIME"}
+        if required != expected:
             return None
         if not _SCHEDULED_MONITOR_PROHIBITED.issubset(prohibited):
             return None
@@ -516,7 +601,8 @@ class ScheduledInputCoverageService:
             run_id,
             semantic_capability_receipt_id,
             requested_at=requested_at,
-            subject_bindings=bindings,
+            subject_bindings=result.reviewable_bindings if result.report_ids else bindings,
+            price_review=result.price_review,
         )
         if semantic_capability_receipt_id is not None and semantic_hash is None:
             raise ValueError(
@@ -608,7 +694,9 @@ class ScheduledInputCoverageService:
             receipt.run_id,
             receipt.semantic_capability_receipt_id,
             requested_at=receipt.requested_at,
-            subject_bindings=receipt.subject_bindings,
+            subject_bindings=(result.reviewable_bindings if result.report_ids
+                              else receipt.subject_bindings),
+            price_review=result.price_review,
         )
         if receipt.semantic_coverage_complete != (semantic_hash is not None):
             raise ValueError("scheduled semantic capability coverage is no longer authentic")
@@ -712,6 +800,8 @@ class ScheduledInputCoverageService:
 
     def _market(self, request: ScheduledInputAuditRequest) -> ScheduledFamilyCheck:
         family = ScheduledInputFamily.MARKET
+        if request.technical_review:
+            return self._technical_market(request)
         if not request.market_references:
             return self._missing(family, "CURRENT_MARKET_REFERENCE_UNAVAILABLE")
         sources: dict[str, str] = {}
@@ -825,6 +915,82 @@ class ScheduledInputCoverageService:
             dataset_assessment=assessment,
         )
 
+    def _technical_market(self, request: ScheduledInputAuditRequest) -> ScheduledFamilyCheck:
+        # Verify each timeframe separately. An unavailable hour cannot poison the daily view.
+        views = ScheduledIntradayViews(self.state, self.objects)
+        technicals: dict[str, dict[str, object]] = {
+            period: {"status": "UNAVAILABLE"} for period in ("1d", "60m")
+        }
+        sources: dict[str, str] = {}
+        observed: list[datetime] = []
+        for ref in request.market_references:
+            period = "1d" if self.views.recognizes(ref) else "60m"
+            try:
+                if period == "1d":
+                    summary, revisions, at = self._daily_technical(request, ref)
+                elif views.recognizes(ref):
+                    summary, revisions, at = self._hourly_technical(request, ref, views)
+                else:
+                    continue
+                technicals[period] = summary
+                sources.update(revisions)
+            except (AStockError, ValueError, OSError, IndexError, KeyError) as exc:
+                if period not in technicals or technicals[period]["status"] == "UNAVAILABLE":
+                    technicals[period] = {"status": "INVALID", "reason": type(exc).__name__}
+                continue
+            if at is not None:
+                observed.append(at)
+        return ScheduledFamilyCheck(
+            family=ScheduledInputFamily.MARKET,
+            status="CHECKED" if observed else "MISSING",
+            checked_through=max(observed) if observed else None,
+            source_revisions=sources, technicals=technicals,
+            reason=None if observed else "MARKET_TIMEFRAMES_UNAVAILABLE",
+        )
+
+    def _daily_technical(
+        self, request: ScheduledInputAuditRequest, ref: str,
+    ) -> tuple[dict[str, object], dict[str, str], datetime | None]:
+        from astock.investor_orchestration.scheduled_technicals import summarize_bars
+        from astock.technical.registered import load_daily_release
+
+        release_id = ref.split(":")[1]
+        manifest, bars, _, _ = load_daily_release(
+            self.state, self.objects, release_id, limit=21, max_release_rows=2048,
+        )
+        latest = bars[-1]
+        if (
+            manifest.scope_key != normalized_instrument(request.scope.instrument_id)
+            or ref != f"reference-observation:{release_id}:{latest.observation_id}"
+            or manifest.available_to_system_at > request.as_of
+        ):
+            raise ValueError("daily technical review has a different source or cutoff")
+        at = latest.session_close_at
+        expected = latest_expected_daily_close(self.calendar, latest.market, request.as_of)
+        if expected and at < expected:
+            return {"status": "STALE", "observed_at": at.isoformat()}, {}, None
+        revision = str(self.views._release_row(release_id)["manifest_object_hash"])
+        return summarize_bars(bars, at, manifest.provider_id), {ref: revision}, at
+
+    def _hourly_technical(
+        self, request: ScheduledInputAuditRequest, ref: str, views: ScheduledIntradayViews,
+    ) -> tuple[dict[str, object], dict[str, str], datetime | None]:
+        from astock.investor_orchestration.scheduled_technicals import summarize_bars
+
+        parts = ref.split(":")
+        if len(parts) != 6 or ":".join(parts[1:3]) != normalized_instrument(
+            request.scope.instrument_id
+        ):
+            raise ValueError("hourly technical review has a different instrument")
+        price, hourly, provider = views.hourly_tail(ref, as_of=request.as_of)
+        at = price.observed_at
+        age = (request.as_of - at).total_seconds()
+        if age > self.policy.maximum_price_age_seconds[request.window]:
+            return {"status": "STALE", "observed_at": at.isoformat()}, {}, None
+        summary = summarize_bars(hourly, at, provider)
+        summary["basis"] = "UNADJUSTED_PROVIDER_HOURLY"
+        return summary, price.source_revisions, at
+
     def _news(
         self, request: ScheduledInputAuditRequest, family: ScheduledInputFamily
     ) -> ScheduledFamilyCheck:
@@ -843,6 +1009,7 @@ class ScheduledInputCoverageService:
         intervals = []
         sources = {}
         found = set()
+        items: dict[str, tuple[str, str, str]] = {}
         for reference in references:
             receipt = replay_news_search(self.state, self.objects, reference)
             if receipt.query != expected or receipt.checked_at > request.as_of:
@@ -868,6 +1035,10 @@ class ScheduledInputCoverageService:
                 )
             intervals.append((receipt.start, receipt.end))
             found.update(item.lead_id for item in receipt.leads)
+            if request.selected_families:
+                for lead in receipt.leads:
+                    if request.interval_start < lead.seen_at <= request.interval_end:
+                        items[lead.lead_id] = (lead.seen_at.isoformat(), lead.title[:240], lead.url)
         cursor = request.interval_start.replace(microsecond=0)
         for start, end in sorted(intervals):
             if start > cursor:
@@ -885,6 +1056,7 @@ class ScheduledInputCoverageService:
             status="BOUNDED_LEADS",
             source_revisions=sources,
             finding_count=len(found),
+            incremental_items=tuple(sorted(items.values(), reverse=True)[:8]),
             checked_through=request.interval_end,
         )
 
@@ -1033,6 +1205,12 @@ class ScheduledInputCoverageService:
             status="CHECKED",
             source_revisions=sources,
             finding_count=len(ids),
+            incremental_items=tuple(sorted((
+                (item.published_at.isoformat(), item.title[:240], item.announcement_id)
+                for batch in batches for item in batch.announcements
+                if request.selected_families
+                and request.interval_start < item.published_at <= request.interval_end
+            ), reverse=True)[:8]),
             checked_through=request.interval_end,
             dataset_assessment=assess_enumeration(
                 checked_at=request.as_of, interval_end=request.interval_end,
@@ -1043,7 +1221,7 @@ class ScheduledInputCoverageService:
 
     def _policies(self, request: ScheduledInputAuditRequest) -> ScheduledFamilyCheck:
         family = ScheduledInputFamily.POLICIES
-        if not request.policy_capture_artifact_ids:
+        if not request.scope.policy_families or not request.policy_capture_artifact_ids:
             return self._missing(family, "OFFICIAL_POLICY_FEEDS_UNAVAILABLE")
         sources = {}
         seen = set()

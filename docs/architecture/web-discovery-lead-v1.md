@@ -9,9 +9,9 @@
 
 ## 1. 解决的问题
 
-`AGENTS.md` §数据与证据与 §自动补证要求证据缺口自动走权威 Web 多源核验、且「不得因第一家成功就停止」；§门禁最小化要求普通数据缺失不得直接降级 `UNKNOWN/PARTIAL`。但在此之前，代码层只有三件东西：`core/source_router.py` 只排序不采集、`core/source_policy_gate.py` 只做提案准入、`AccessTransport.SEARCH` 只是评分枚举。「authoritative Web search」「搜索结果去重」「没搜到不等于不存在」全部写在 `evidence-investigation` / `catalyst-event-research` 的 SKILL.md 里，而 `tests/unit/test_repo_skills.py` 对它们只做字符串包含断言。
+证据缺口先复用本地原件与已有正文，再按能力与来源策略作有界权威检索和备用取件。Agent 负责决定需要哪些事实，现有 SourcePolicyGate 负责来源资格，线索层保存规范化 URL、独立来源命中和去重结果；搜索本身不取得正式财报权限。
 
-即：权威检索的**执行、去重与留痕**完全依赖模型自觉，没有可复现、可审计的确定性工件。本能力补的正是这一层，而非再引入一个数据源。
+预算或公共来源耗尽时记录明确缺口，只阻塞依赖该事实的结论。已满足事实需求的来源可复用，不强迫无收益的多引擎重复搜索。
 
 ## 2. 设计决策
 
@@ -26,7 +26,7 @@
 | 独立命中按 `independence_group` 计，不按引擎数计 | 同一厂商的多个入口（如 bing-cn / bing-int 同属 `BING_CN`）不得冒充多源交叉验证 |
 | 中转链接解包仅允许版本化清单中具名精确主机 | 通用 `?url=` 不得把第三方页面「洗」成官方域标签，也不得丢弃合法官方页的普通查询参数；解包深度上限亦来自 config |
 | 引擎元数据只保留真正被消费的字段 | 无 consumer 的 `display_name` / `group` / `access` / `antibot` 不进入配置，避免「看似可配、实际硬编码」 |
-| 命令只经 `research/continuation_cli.py` 扩展点注册 | `third_party/audits/serenity/local-adaptation-release-v2.json` 冻结了 `src/astock/cli.py`、`research/runtime_cli.py` 等文件的 sha256，直接改会触发 `open-source local adaptation drift` 并让 CLI 集成测试失败；扩展点文件不在冻结清单且已被 `runtime_cli.py` 调用 |
+| 命令经现有 `research/continuation_cli.py` 扩展点注册 | 复用现役注册链；共享本地适配清单中的实现文件变化需独立审查并同步当前哈希。扩展点不构成免审路径，上游冻结审计保持不变 |
 
 ## 3. 契约与不变量
 

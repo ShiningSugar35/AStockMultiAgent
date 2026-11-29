@@ -180,10 +180,14 @@ def _full_research_base_reasons(receipt: RecommendationResearchReceipt) -> list[
             f"按可核实的共同研究期限{_decimal(portfolio.target_horizon_months)}个月折算，"
             f"目标回报约{_decimal(portfolio.target_horizon_return * 100)}%。"
         )
-    else:
+    elif assumptions.target_annual_return is not None:
         base.append(
             f"计划持有期限为{assumptions.horizon_min_months}-{assumptions.horizon_max_months}个月；"
             "估值回报期限尚未统一，因此只展示情景收益率，不直接判断目标年化能否达到。"
+        )
+    else:
+        base.append(
+            f"计划持有{assumptions.horizon_min_months}-{assumptions.horizon_max_months}个月，本轮未设年化目标。"
         )
     base.extend(assumptions.expectation_notes)
     return base
@@ -275,7 +279,7 @@ def _full_research_no_buy(
     conclusion = (
         "完整研究后当前没有新增买入标的；现有持仓处置已按持仓复核结果纳入本次决策。"
         if receipt.holding_reviews
-        else "完整研究与组合约束审计后，当前没有足够有吸引力的股票需要强行买入。"
+        else f"本次不建仓，组合保留现金{_decimal(receipt.portfolio.cash)}元。"
     )
     return {
         "conclusion": conclusion,
@@ -303,6 +307,16 @@ def _position_reasons(index: _FullResearchPublicIndex, position: Any) -> list[st
         f"安全边际{_decimal(valuation.margin_of_safety * 100)}%，"
         f"证据置信度{_decimal(ranking.evidence_confidence * 100)}%。",
     ]
+    if position.sizing is not None:
+        sizing = position.sizing
+        values.append(
+            f"{_code(instrument)}按悲观、基础、乐观三种估值假设测算，情景凯利仓位为"
+            f"{_decimal(sizing.scenario_kelly_weight * 100)}%，取其"
+            f"{_decimal(sizing.kelly_fraction * 100)}%，再受分散度、行业余量和入场风险约束。"
+            f"取整前预算{_decimal(sizing.budget_before_rounding)}元，估算费用和滑点"
+            f"{_decimal(position.estimated_cost + position.estimated_slippage)}元。"
+            "情景权重为研究假设。"
+        )
     if valuation.entry_quality_state is not None:
         entry_text = _ENTRY_QUALITY_PUBLIC_TEXT[valuation.entry_quality_state]
         score = (
@@ -349,7 +363,8 @@ def _position_actions(
         raise ValueError("portfolio candidate lacks execution planning")
     conditions = [
         f"{_code(instrument)}逻辑失效：{_text(value)}"
-        for value in narrative.thesis_invalidation_conditions
+        for value in dict.fromkeys((*narrative.thesis_invalidation_conditions,
+                                    *execution.thesis_invalidation_conditions))
     ]
     actions: list[str] = []
     if execution.buy_range_low is not None and execution.buy_range_high is not None:

@@ -5,7 +5,7 @@ import re
 from datetime import date, datetime
 from decimal import Decimal
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -151,7 +151,7 @@ def recommendation_quantity_targets(raw_text: str) -> tuple[int, int] | None:
     explicit = requested_recommendation_count(text)
     if explicit is not None:
         return explicit, explicit
-    return 3, 5
+    return 0, 0  # An unrestricted market search has no minimum purchase quota.
 
 
 def _intent_value(intent: RequestIntent | str) -> str:
@@ -306,6 +306,9 @@ class InvestorRequestEnvelope(StrictModel):
     account_id: str | None = None
     resolved_dates: tuple[ResolvedDate, ...] = ()
     requested_horizon: str | None = None
+    recommendation_count: Annotated[int, Field(strict=True, gt=0)] | Literal[
+        "NEEDS_CLARIFICATION"
+    ] | None = Field(default=None, exclude_if=lambda v: v is None)
     risk_intent: str | None = None
     idempotency_key: str
     conversation_id: str | None = None
@@ -321,7 +324,13 @@ class InvestorRequestEnvelope(StrictModel):
         intent = raw.get("normalized_intent", RequestIntent.RESEARCH)
         side_effect = raw.get("side_effect", SideEffectClass.READ)
         text = str(raw.get("raw_text", ""))
-        if not requires_full_research_recommendation(text, intent, side_effect):
+        semantic_pick = (
+            raw.get("recommendation_count") is not None and intent == RequestIntent.RESEARCH
+            and side_effect in {SideEffectClass.READ, SideEffectClass.NONE}
+        )
+        if not semantic_pick and not requires_full_research_recommendation(
+            text, intent, side_effect
+        ):
             return raw
         intent_value = _intent_value(intent)
         routed = dict(raw)
@@ -334,7 +343,7 @@ class InvestorRequestEnvelope(StrictModel):
         if holding_context:
             metadata["full_research_holding_context"] = True
         quantity_targets = None if holding_context else recommendation_quantity_targets(text)
-        if quantity_targets is not None:
+        if quantity_targets is not None and quantity_targets[1] > 0:
             minimum, target = quantity_targets
             metadata.setdefault("recommendation_minimum_actionable", minimum)
             metadata.setdefault("recommendation_target_actionable", target)
@@ -343,6 +352,21 @@ class InvestorRequestEnvelope(StrictModel):
             )
         routed["metadata"] = metadata
         return routed
+
+    def requested_stock_count(self) -> int | None:
+        """The host resolves free-form phrasing. Old explicit quantities remain readable."""
+        if self.recommendation_count == "NEEDS_CLARIFICATION":
+            raise ValueError("请确认本轮具体想配置几只股票。")
+        if isinstance(self.recommendation_count, int):
+            return self.recommendation_count
+        explicit = requested_recommendation_count(self.raw_text)
+        if explicit is not None:
+            return explicit
+        target = self.metadata.get("recommendation_target_actionable")
+        if (type(target) is int and target > 0
+                and self.metadata.get("recommendation_minimum_actionable", target) == target):
+            return target
+        return None
 
     @field_validator("question_time")
     @classmethod
@@ -852,6 +876,24 @@ class MaterialChangeDigest(StrictModel):
     action_conditions: tuple[str, ...] = ()
     actual_execution_allowed: Literal[False] = False
     source_artifact_ids: tuple[str, ...] = ()
+    dimension_updates: dict[
+        Literal["macro", "policy", "fundamentals", "governance", "industry",
+                "competitors", "valuation", "technical", "catalysts"],
+        Annotated[str, Field(min_length=1, max_length=400)],
+    ] = Field(default_factory=dict, exclude_if=lambda v: not v)
+    baseline_direction: Literal["BULLISH", "UNCHANGED", "BEARISH"] | None = Field(
+        default=None, exclude_if=lambda v: v is None,
+    )
+
+    @model_validator(mode="after")
+    def validate_research_updates(self) -> MaterialChangeDigest:
+        if (self.dimension_updates or self.baseline_direction) and not any(
+            source.strip() for source in self.source_artifact_ids
+        ):
+            raise ValueError("holding assessments require a source artifact")
+        if any(not value.strip() for value in self.dimension_updates.values()):
+            raise ValueError("holding dimension updates cannot be blank")
+        return self
 
 
 class ScheduledSemanticSubjectResult(StrictModel):

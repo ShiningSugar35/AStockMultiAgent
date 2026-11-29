@@ -53,11 +53,12 @@ rules:
       - tests/unit/test_full_research_recommendation.py
       - tests/unit/test_full_research_source_binding.py
       - tests/unit/test_discovery_features.py
-  # Existing uncommitted collector retirement is integrated with its surviving local consumers.
+  # Local imports share the surviving knowledge pipeline and collector-retirement boundary.
   - name: local-knowledge-and-retired-collectors
     changed:
       - src/astock/knowledge/*
       - configs/knowledge_sources.yaml
+      - configs/knowledge_local_exports.yaml
       - configs/knowledge_semantic_prompt.md
       - configs/manual_investigation_tasks.yaml
       - configs/zhihu_endpoint_templates.yaml
@@ -68,6 +69,7 @@ rules:
       - tasks/*
     tests:
       - tests/integration/test_community_collector_retirement.py
+      - tests/integration/test_local_markdown_ingest.py
       - tests/integration/test_knowledge*.py
       - tests/integration/test_direct_source_distillation.py
       - tests/integration/test_private_*_ingest.py
@@ -595,3 +597,64 @@ rules:
       - tests/unit/test_source_router.py
       - tests/unit/test_provider_registry.py
       - tests/unit/test_repo_skills.py
+
+  - name: dynamic-research-request-and-portfolio
+    changed:
+      - configs/full_research_recommendation.yaml
+      - src/astock/portfolio/research_sizing.py
+      - src/astock/schemas/full_research.py
+      - src/astock/investor_orchestration/models.py
+      - src/astock/investor_orchestration/investment_expectations.py
+      - src/astock/investor_orchestration/full_research_assembly.py
+      - src/astock/investor_orchestration/recommendation_fulfillment.py
+      - src/astock/investor_orchestration/capabilities.py
+    tests:
+      - tests/unit/test_investor*.py
+      - tests/unit/test_full_research*.py
+      - tests/unit/test_investment*.py
+      - tests/unit/test_recommendation_fulfillment.py
+      - tests/unit/test_wp25*.py
+      - tests/unit/test_portfolio*.py
+      - tests/unit/test_allocation_context.py
+      - tests/unit/test_entry_quality*.py
+      - tests/unit/test_candidate_promotion.py
+      - tests/unit/test_public_capital*.py
+      - tests/integration/test_business_scenarios_real_e2e.py
+      - tests/integration/test_portfolio*.py
+      - tests/integration/test_paper_operation_cli.py
+  - name: active-holding-projection
+    changed:
+      - src/astock/investor_orchestration/position_documents.py
+      - src/astock/investor_orchestration/position_document_view.py
+      - src/astock/investor_orchestration/position_trade_history.py
+    tests:
+      - tests/unit/test_position*.py
+      - tests/unit/test_investor_subject_projection.py
+      - tests/unit/test_investor_orchestration.py
+      - tests/unit/test_wp24_tracking_edges.py
+      - tests/unit/test_full_research_holding_assembly.py
+      - tests/integration/test_active_position_projection.py
+      - tests/integration/test_position_lifecycle*.py
+  - name: incremental-scheduled-research
+    changed:
+      - configs/scheduled_investor_tracking_v1.yaml
+      - configs/scheduled_research.yaml
+      - src/astock/investor_orchestration/schedule_clock.py
+      - src/astock/investor_orchestration/scheduled_preparation.py
+      - src/astock/investor_orchestration/scheduled_input_coverage.py
+      - src/astock/investor_orchestration/scheduled_semantic_worker.py
+      - src/astock/investor_orchestration/scheduled_market_views.py
+      - src/astock/investor_orchestration/scheduled_technicals.py
+      - src/astock/investor_orchestration/source_audit_cli.py
+      - src/astock/investor_orchestration/proactive_monitoring.py
+      - src/astock/investor_orchestration/cli.py
+    tests:
+      - tests/unit/test_scheduled*.py
+      - tests/integration/test_scheduled*.py
+      - tests/unit/test_continuous_monitoring.py
+      - tests/unit/test_investor_orchestration.py
+      - tests/unit/test_position_document_safety.py
+      - tests/unit/test_position_trade_history.py
+      - tests/unit/test_portfolio_implementation.py
+      - tests/unit/test_watch_campaign.py
+      - tests/integration/test_active_position_projection.py

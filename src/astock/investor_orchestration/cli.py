@@ -40,6 +40,7 @@ from astock.investor_orchestration.schedule_clock import (
 from astock.investor_orchestration.scheduled import (
     ScheduledResearchService,
     SQLiteNotificationOutbox,
+    config_in_registered_order,
     policy_from_config,
 )
 from astock.investor_orchestration.source_audit_cli import register_source_audit_commands
@@ -546,6 +547,7 @@ def schedule_tick(
     grace_minutes: int = typer.Option(20, min=0, max=120),
     catch_up_minutes: int = typer.Option(180, min=0, max=1440),
     max_catch_up_buckets: int = typer.Option(2, min=0, max=16),
+    include_closed: bool = typer.Option(False, "--include-closed"),
     database: Path | None = typer.Option(None),
 ) -> None:
     """Run due trading-session checks and persist expired missed-run receipts."""
@@ -556,7 +558,9 @@ def schedule_tick(
     policy = store.get_scheduled_policy(binding.policy_id)
     if policy is None or policy.policy_hash != binding.policy_hash:
         raise typer.BadParameter("binding does not match the active scheduled policy")
-    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    config = config_in_registered_order(
+        yaml.safe_load(config_path.read_text(encoding="utf-8")), policy
+    )
     configured_policy = policy_from_config(config)
     if configured_policy.policy_hash != binding.policy_hash:
         raise typer.BadParameter("config policy hash does not match the binding")
@@ -575,6 +579,7 @@ def schedule_tick(
             grace_minutes=grace_minutes,
             catch_up_minutes=catch_up_minutes,
             max_catch_up_buckets=max_catch_up_buckets,
+            include_closed=include_closed or not config.get("trading_days_only", True),
         )
     except RuntimeError as exc:
         _dump(
@@ -619,7 +624,7 @@ def schedule_tick(
     degraded = any(receipt.outcome.value == "DEGRADED" for receipt in receipts)
     status = (
         "NON_TRADING_DAY"
-        if not plan.trading_day
+        if not plan.trading_day and not receipts and not expired_receipts
         else "BLOCKED"
         if blocked
         else "DEGRADED"
@@ -633,6 +638,7 @@ def schedule_tick(
             "binding_id": binding_id,
             "at": now.isoformat(),
             "status": status,
+            "trading_day": plan.trading_day,
             "due_buckets": [bucket for _, bucket in plan.due],
             "expired_buckets": [bucket for _, bucket in plan.expired],
             "receipts": [receipt.model_dump(mode="json") for receipt in receipts],

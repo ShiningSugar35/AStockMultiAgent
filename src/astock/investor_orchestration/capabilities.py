@@ -288,6 +288,15 @@ _INTENT_REQUIREMENTS: dict[RequestIntent, set[str]] = {
 }
 
 
+def _intent_requirements(request: InvestorRequestEnvelope) -> set[str]:
+    required = _INTENT_REQUIREMENTS[request.normalized_intent]
+    if request.normalized_intent is RequestIntent.MONITOR and (
+        request.metadata.get("monitor_price_review") is False
+    ):
+        return required - {"CURRENT_MARKET", "MARKET_REGIME"}
+    return required
+
+
 def validate_request_permissions(request: InvestorRequestEnvelope) -> None:
     """Intent cannot silently upgrade the explicitly declared side-effect lane."""
     allowed = {
@@ -332,7 +341,7 @@ class CapabilityPlanner:
         if request.request_id != preflight.request_id:
             raise ValueError("request and preflight identities differ")
         validate_request_permissions(request)
-        required = set(_INTENT_REQUIREMENTS[request.normalized_intent])
+        required = _intent_requirements(request)
         overrides = dict(scenario_requirements or {})
         unknown = set(overrides) - set(_BASE_NODES)
         if unknown:
@@ -601,7 +610,7 @@ class CapabilityExecutor:
         nodes_by_id = {node.capability_id: node for node in plan.nodes}
         if len(nodes_by_id) != len(plan.nodes):
             raise ValueError("duplicate capability nodes")
-        mandatory = _INTENT_REQUIREMENTS[request.normalized_intent] | {
+        mandatory = _intent_requirements(request) | {
             key
             for key, node in _BASE_NODES.items()
             if node.requirement is CapabilityRequirement.REQUIRED

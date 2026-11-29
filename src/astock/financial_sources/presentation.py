@@ -10,7 +10,10 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
+from importlib.metadata import version
 from typing import Any
+
+import pymupdf
 
 from astock.core.hashing import content_hash, sha256_bytes
 from astock.core.object_store import ObjectStore
@@ -41,6 +44,7 @@ from astock.schemas.financial_presentation import (
     FinancialPresentationReview,
     FinancialPresentationRulePreview,
     FinancialStandardAdmission,
+    FinancialVisualCandidate,
     PresentationReviewStatus,
     PresentationSourceMode,
 )
@@ -219,6 +223,7 @@ class FinancialPresentationService:
         *,
         as_of: datetime,
         page_numbers: list[int] | None = None,
+        image_pages: list[int] | None = None,
         market: Market | None = None,
         allow_uncertified_capture: bool = False,
         max_pages: int = 8,
@@ -231,6 +236,8 @@ class FinancialPresentationService:
         """
         if not 1 <= max_pages <= 12 or not 500 <= max_chars <= 12000:
             raise ValueError("semantic context budget out of supported range")
+        if image_pages is not None:
+            self._validate_image_pages(image_pages)
         verified = self.sources.read_certified_release(
             company_id, period_end, period_type, as_of=as_of,
         )
@@ -242,7 +249,9 @@ class FinancialPresentationService:
             bound = self._bound(company_id, period_end, period_type, as_of)
         pages = sorted(bound.pages.values(), key=lambda page: page.page_number)
         available_pages = [page.page_number for page in pages]
-        if page_numbers is not None:
+        if image_pages and page_numbers is None:
+            selected = [page for page in pages if page.page_number in image_pages][:max_pages]
+        elif page_numbers is not None:
             if len(set(page_numbers)) != len(page_numbers) or len(page_numbers) > max_pages:
                 raise ValueError("selected pages must be unique and fit budget")
             if not set(page_numbers).issubset(available_pages):
@@ -279,7 +288,7 @@ class FinancialPresentationService:
             issuer = f"{market.value}:{company_id}"
         else:
             issuer = manifest.instrument_id
-        return {
+        result: dict[str, Any] = {
             "schema_version": "financial-presentation-context-v1",
             "source_mode": source_mode.value,
             "authority": "HOST_LLM_SHADOW_PROPOSAL_ONLY",
@@ -300,6 +309,43 @@ class FinancialPresentationService:
             "formal_financial_authority": False,
             "financial_facts_certified": manifest is not None,
         }
+        if image_pages:
+            result["page_images"] = list(self._page_images(bound, image_pages).values())
+            result["visual_instruction"] = (
+                "Use visual_candidates for image readings. Cite page_number, image_sha256 and "
+                "box_px in [left,top,right,bottom] pixels. Values await independent verification."
+            )
+        return result
+
+    @staticmethod
+    def _validate_image_pages(page_numbers: list[int]) -> None:
+        if (not 1 <= len(page_numbers) <= 2 or len(set(page_numbers)) != len(page_numbers)
+                or any(type(number) is not int or number < 1 for number in page_numbers)):
+            raise ValueError("select one or two distinct positive physical pages for image review")
+
+    def _page_images(
+        self, bound: _BoundOfficial, page_numbers: list[int],
+    ) -> dict[int, dict[str, Any]]:
+        self._validate_image_pages(page_numbers)
+        raw = self.objects.get_bytes(bound.report.snapshot.object_sha256)
+        images = {}
+        scale = pymupdf.Matrix(2, 2)
+        with pymupdf.open(stream=raw, filetype="pdf") as pdf:
+            for number in page_numbers:
+                if not 1 <= number <= len(pdf):
+                    raise ValueError("image page outside official PDF")
+                page = pdf.load_page(number - 1)
+                rect = (page.rect * scale).irect
+                if rect.width <= 0 or rect.height <= 0 or rect.width * rect.height > 4_000_000:
+                    raise ValueError("official page exceeds the visual pixel budget")
+                pixmap = page.get_pixmap(matrix=scale, colorspace=pymupdf.csRGB, alpha=False)
+                ref = self.objects.put_bytes(pixmap.tobytes("png"))
+                images[number] = {
+                    "page_number": number, "image_sha256": ref.sha256, "image_path": str(ref.path),
+                    "width": pixmap.width, "height": pixmap.height, "render_scale": 2,
+                    "renderer": f"PyMuPDF {version('pymupdf')}",
+                }
+        return images
 
     def _anchor_error(self, anchor: FinancialPageAnchor, bound: _BoundOfficial) -> str | None:
         page = bound.pages.get(anchor.page_id)
@@ -371,6 +417,31 @@ class FinancialPresentationService:
         ):
             return ["CONFLICTS_WITH_CERTIFIED_FINANCIAL_FACT"]
         return []
+
+    def _visual_evidence(
+        self, bound: _BoundOfficial, candidates: list[FinancialVisualCandidate],
+        *, binding_ok: bool,
+    ) -> tuple[set[str], set[str]]:
+        """Resolve only the page image and region. Reading a financial value remains advisory."""
+        if not candidates or not binding_ok:
+            return set(), set()
+        numbers = list(dict.fromkeys(candidate.page_number for candidate in candidates))
+        try:
+            images = self._page_images(bound, numbers)
+        except (RuntimeError, ValueError):
+            return set(), {"ANCHOR_VISUAL_PAGE_INVALID_OR_OVER_BUDGET"}
+        inputs: set[str] = set()
+        reasons: set[str] = set()
+        for candidate in candidates:
+            image = images[candidate.page_number]
+            if candidate.image_sha256 != image["image_sha256"]:
+                reasons.add("ANCHOR_VISUAL_IMAGE_HASH_MISMATCH")
+            elif candidate.box_px[2] > image["width"] or candidate.box_px[3] > image["height"]:
+                reasons.add("ANCHOR_VISUAL_REGION_OUTSIDE_PAGE")
+            else:
+                inputs.add(candidate.image_sha256)
+                reasons.add("VISUAL_ROW_REQUIRES_INDEPENDENT_VERIFICATION")
+        return inputs, reasons
 
     def review(self, proposal: FinancialPresentationProposal, *, persist: bool = False) -> (
         FinancialPresentationReview
@@ -506,7 +577,11 @@ class FinancialPresentationService:
             # Citation alignment proves that source text exists, not whether
             # that sentence truly means a standard was *adopted*.
             reasons.append("ADOPTION_SEMANTICS_REQUIRE_INDEPENDENT_REVIEW")
-        if not anchors and not lines:
+        visual_inputs, visual_reasons = self._visual_evidence(
+            bound, proposal.visual_candidates, binding_ok=binding_ok,
+        )
+        reasons.extend(visual_reasons)
+        if not anchors and not lines and not proposal.visual_candidates:
             reasons.append("NO_SEMANTIC_EVIDENCE_PROVIDED")
         if any(item.status is PresentationReviewStatus.REJECTED for item in lines) or (
             "RELEASE_OR_ISSUER_BINDING_MISMATCH" in reasons
@@ -533,7 +608,7 @@ class FinancialPresentationService:
             ),
         )
         if persist:
-            self._register_advisory(proposal, review)
+            self._register_advisory(proposal, review, visual_inputs)
         return review
 
 
@@ -708,7 +783,8 @@ class FinancialPresentationService:
         return admission_id, admission
 
     def _register_advisory(
-        self, proposal: FinancialPresentationProposal, review: FinancialPresentationReview
+        self, proposal: FinancialPresentationProposal, review: FinancialPresentationReview,
+        visual_inputs: set[str] | None = None,
     ) -> None:
         original = self.objects.put_json(proposal.model_dump(mode="json"))
         verified = self.objects.put_json(review.model_dump(mode="json"))
@@ -718,7 +794,7 @@ class FinancialPresentationService:
                 "FinancialPresentationProposal",
                 proposal.schema_version,
                 original.sha256,
-                [proposal.official_source_hash],
+                [proposal.official_source_hash, *sorted(visual_inputs or ())],
             ),
             (
                 f"financial-presentation-review:{content_hash(review.model_dump(mode='json'))}",

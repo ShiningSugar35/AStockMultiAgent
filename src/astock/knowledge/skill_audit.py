@@ -155,6 +155,32 @@ class KnowledgeSkillAuditRepository:
         return int(row[0]) if row is not None else 0
 
 
+    def status(self, audit_run_id: str | None = None) -> dict[str, object]:
+        row = self.run(audit_run_id) if audit_run_id else self.latest_run()
+        if row is None:
+            return {"status": "NOT_RUN"}
+        with closing(self.state.connect()) as connection:
+            counts = {
+                str(item["verdict"]): int(item["total"])
+                for item in connection.execute(
+                    "SELECT verdict,COUNT(*) AS total FROM knowledge_skill_audit_decision "
+                    "WHERE audit_run_id=? GROUP BY verdict", (str(row["audit_run_id"]),),
+                )
+            }
+        release = self.latest_release(str(row["source_run_id"]))
+        return {
+            "audit_run_id": str(row["audit_run_id"]),
+            "status": str(row["status"]),
+            "source_run_id": str(row["source_run_id"]),
+            "source_registry_release_id": str(row["source_registry_release_id"]),
+            "source_registry_object_hash": str(row["source_registry_object_hash"]),
+            "expected_skill_count": int(row["expected_skill_count"]),
+            "decision_count": sum(counts.values()),
+            "verdict_counts": dict(sorted(counts.items())),
+            "audited_release_id": str(release["release_id"]) if release else None,
+            "active_skill_count": int(release["active_skill_count"]) if release else None,
+        }
+
 class KnowledgeSkillAuditService:
     def __init__(self, state: StateStore, objects: ObjectStore, project_root: Path) -> None:
         self.state = state
@@ -1139,24 +1165,7 @@ class KnowledgeSkillAuditService:
         }
 
     def status(self, audit_run_id: str | None = None) -> dict[str, object]:
-        row = self.repository.run(audit_run_id) if audit_run_id else self.repository.latest_run()
-        if row is None:
-            return {"status": "NOT_RUN"}
-        decisions = self.repository.decisions(str(row["audit_run_id"]))
-        counts = Counter(str(item["verdict"]) for item in decisions)
-        release = self.repository.latest_release(str(row["source_run_id"]))
-        return {
-            "audit_run_id": str(row["audit_run_id"]),
-            "status": str(row["status"]),
-            "source_run_id": str(row["source_run_id"]),
-            "source_registry_release_id": str(row["source_registry_release_id"]),
-            "source_registry_object_hash": str(row["source_registry_object_hash"]),
-            "expected_skill_count": int(row["expected_skill_count"]),
-            "decision_count": len(decisions),
-            "verdict_counts": dict(sorted(counts.items())),
-            "audited_release_id": str(release["release_id"]) if release else None,
-            "active_skill_count": int(release["active_skill_count"]) if release else None,
-        }
+        return self.repository.status(audit_run_id)
 
     def decision_list(
         self,

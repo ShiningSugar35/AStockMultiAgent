@@ -139,7 +139,7 @@ def test_first_observed_price_is_frozen_while_current_valuation_moves(tmp_path):
 def test_latest_research_can_advance_without_rewriting_entry_snapshot(tmp_path, monkeypatch):
     projector = PositionDocumentProjector(tmp_path, subjects())
 
-    def research_snapshot(_instrument: str, as_of: datetime) -> dict[str, object]:
+    def research_snapshot(_instrument: str, as_of: datetime, **_scope) -> dict[str, object]:
         version = "首次研究" if as_of == T0 else "后续复核"
         return {"as_of": as_of.isoformat(), "investment_thesis": version}
 
@@ -444,3 +444,119 @@ def test_position_document_root_never_follows_state_database_outside_repository(
         InvestorSessionPreflightService._position_document_project_root(isolated_state)
         == isolated_state.parent
     )
+
+
+def test_research_clock_only_updates_keep_projection_bytes_stable(tmp_path, monkeypatch):
+    projector = PositionDocumentProjector(tmp_path, subjects())
+    monkeypatch.setattr(
+        projector, "_formal_research_snapshot",
+        lambda _, at, **_scope: {"as_of": at.isoformat(), "knowledge_as_of": at.isoformat(),
+                       "receipt_id": str(at), "investment_thesis": "现金流支持利润"},
+    )
+    projector.update(receipt())
+    before = snapshot_bytes(projector.root)
+    for step in range(1, 13):
+        result = projector.update(receipt(at=T0 + timedelta(minutes=step), revision=f"r{step}"))
+        assert not result["changed"]
+    assert snapshot_bytes(projector.root) == before
+
+
+def test_calendar_expires_without_new_trades_and_old_quotes_cannot_create_pnl(tmp_path):
+    from astock.investor_orchestration.store import InvestorOrchestrationStore
+    from astock.schemas.research_production import CatalystRecordRequest, ResearchModule
+    from tests.unit.test_phase12_research_production import _service
+
+    production, state, _ = _service(tmp_path)
+    production.register_catalyst(CatalystRecordRequest(
+        company_id="XSHG:600000", thesis_id="fixture", catalyst_type="股东大会",
+        expected_from=T0, expected_to=T0 + timedelta(days=1),
+        affected_modules=[ResearchModule.FORECAST], created_at=T0,
+    ))
+    store = InvestorOrchestrationStore(state.path)
+    projector = PositionDocumentProjector(tmp_path, ResearchSubjectRegistryService(store))
+    projector.update(receipt())
+    text = (projector.root / "当前持仓.md").read_text(encoding="utf-8")
+    assert all(section in text for section in ("静态建仓锚点", "当前状态快照", "有界追加区"))
+    assert "股东大会" in text and "200.00 元" in text
+    projector.update(receipt(at=T0 + timedelta(days=2)))
+    assert "股东大会" not in (projector.root / "当前持仓.md").read_text(encoding="utf-8")
+    current = {"market_value": None, "quantity": "100"}
+    projector._technical_view(
+        current, {"1d": {"status": "STALE", "observed_at": T0.isoformat(), "close": "50"}}, T0, T0
+    )
+    assert current["market_value"] is None
+    projector._technical_view(current, {"1d": {
+        "status": "AVAILABLE", "observed_at": T0.isoformat(), "close": "50", "adjustment": "NONE",
+    }}, T0, T0 + timedelta(days=7))
+    assert current["market_value"] is None
+    assert current["previous_close"] == {"price": "50", "at": T0.isoformat()}
+
+
+def test_only_changed_published_digest_for_this_cycle_adds_a_conclusion(tmp_path: Path):
+    from astock.investor_orchestration.models import (
+        MaterialChangeDigest,
+        ScheduledDomain,
+        ScheduledRunOutcome,
+        ScheduledRunReceipt,
+        ScheduledTaskBinding,
+    )
+    from astock.investor_orchestration.store import InvestorOrchestrationStore
+    from tests.unit.test_investor_orchestration import _scheduled_policy
+
+    store = InvestorOrchestrationStore(tmp_path / "state.sqlite")
+    store.initialize()
+    policy = _scheduled_policy()
+    store.save_scheduled_policy(policy)
+    binding = ScheduledTaskBinding(
+        binding_id="projection", creation_mode="LOCAL_ONLY", execution_surface="LOCAL_DAEMON",
+        schedule_expression="fixture", timezone="Asia/Shanghai", policy_id=policy.policy_id,
+        policy_hash=policy.policy_hash, active=True, confirmed_at=T0, consent_hash="consent",
+    )
+    store.save_binding(binding)
+    projector = PositionDocumentProjector(tmp_path, ResearchSubjectRegistryService(store))
+    projector.update(receipt())
+    marker = "实控人质押比例上升，需复核融资风险"
+    for n in range(3):
+        at = T0 + timedelta(minutes=n + 1)
+        digest = MaterialChangeDigest(
+            digest_id=f"d{n}", run_id=f"r{n}", domain=ScheduledDomain.ACTUAL_HOLDING,
+            instrument_id="XSHG:600000", as_of=at, severity="HIGH", change_summary=marker,
+            impact_summary="治理风险上升", action="TRIM_REVIEW", source_artifact_ids=("proof",),
+            dimension_updates={"governance": marker}, baseline_direction="BEARISH",
+        )
+        store.save_material_digest(digest)
+        if n:
+            run = ScheduledRunReceipt(
+                receipt_id=f"receipt{n}", run_id=digest.run_id, binding_id=binding.binding_id,
+                schedule_bucket=f"bucket{n}", outcome=ScheduledRunOutcome.MATERIAL_CHANGE,
+                digest_ids=(digest.digest_id,), completed_at=at, receipt_hash=f"hash{n}",
+            )
+            store.save_scheduled_receipt(run, idempotency_key=f"finished-{n}")
+        projector.update(receipt(at=at))
+        view = json.loads((projector.root / ".projection.json").read_text(encoding="utf-8"))
+        item = next(iter(view["active"].values()))
+        assert len(item["conclusion_changes"]) == (1 if n else 0)
+        if n:
+            assert item["conclusion_changes"][0]["direction"] == "看空"
+            assert item["dimension_updates"]["governance"] == marker
+            assert item["dimension_sources"]["governance"] == ["proof"]
+
+    # A legacy scheduled receipt identifies a security and lane only. With two owners it
+    # cannot assign a personalized conclusion to either account.
+    shared = PositionDocumentProjector(tmp_path / "shared", ResearchSubjectRegistryService(store))
+    for at in (T0, T0 + timedelta(minutes=4)):
+        frame = receipt(at=at)
+        position = frame.context.actual.positions[0]
+        second = position.model_copy(update={"account_id": "second"})
+        actual = frame.context.actual.model_copy(update={
+            "positions": (position, second),
+            "account_ids": (position.account_id, second.account_id),
+        })
+        shared.update(frame.model_copy(update={
+            "context": frame.context.model_copy(update={"actual": actual})
+        }))
+    snapshots = json.loads((shared.root / ".projection.json").read_text(encoding="utf-8"))["active"]
+    assert len(snapshots) == 2
+    for item in snapshots.values():
+        assert item["dimension_updates"] == {}
+        assert not item["conclusion_changes"]

@@ -125,6 +125,42 @@ def test_recorded_issuer_semantics_preserve_authority_and_negative_anchors(
     assert line_ok.status is PresentationReviewStatus.EVIDENCE_BOUND
     assert line_ok.line_reviews[0].exact_official_match
 
+    assert "page_images" not in text_context
+    image, = engine.context(
+        "000001", PERIOD_END, FinancialPeriodType.ANNUAL,
+        as_of=as_of, image_pages=[page.page_number],
+    )["page_images"]
+    assert sources.objects.get_bytes(image["image_sha256"]).startswith(b"\x89PNG")
+    visual = {
+        "page_number": page.page_number, "image_sha256": image["image_sha256"],
+        "box_px": [0, 0, image["width"], image["height"]],
+        "original_label": "资产总计", "numeric_text": "999999",
+        "statement_type": "BALANCE_SHEET", "column_date": PERIOD_END,
+    }
+
+    def visual_proposal(**patch):
+        return FinancialPresentationProposal.model_validate({
+            **base, "lines": [proposed_line], "visual_candidates": [{**visual, **patch}],
+        })
+
+    mixed_visual = engine.review(visual_proposal(), persist=True)
+    assert mixed_visual.status is PresentationReviewStatus.INCONCLUSIVE
+    assert mixed_visual.reason_codes == ["VISUAL_ROW_REQUIRES_INDEPENDENT_VERIFICATION"]
+    assert mixed_visual.checked_line_count == 1
+    assert mixed_visual.line_reviews[0].exact_official_match
+    stored = sources.state.artifact_record(
+        f"financial-presentation-proposal:{mixed_visual.proposal_hash}"
+    )
+    assert stored and image["image_sha256"] in stored["input_hashes"]
+    for patch, code in (
+        ({"page_number": 99999}, "ANCHOR_VISUAL_PAGE_INVALID_OR_OVER_BUDGET"),
+        ({"image_sha256": "0" * 64}, "ANCHOR_VISUAL_IMAGE_HASH_MISMATCH"),
+        ({"box_px": [0, 0, image["width"] + 1, 10]}, "ANCHOR_VISUAL_REGION_OUTSIDE_PAGE"),
+    ):
+        rejected = engine.review(visual_proposal(**patch))
+        assert rejected.status is PresentationReviewStatus.REJECTED
+        assert code in rejected.reason_codes
+
     # The statement header gives monetary units; the share-count row has its own unit.
     share_label = "期末普通股股份总数"
     share_row = f"{share_label}（股） 19405918198"
@@ -239,6 +275,31 @@ def test_recorded_issuer_semantics_preserve_authority_and_negative_anchors(
     old_asof = bound.verified.manifest.available_to_system_at - timedelta(microseconds=1)
     from pytest import raises
 
+    pending_adoption = FinancialPresentationProposal.model_validate({
+        **claimed.model_dump(mode="json"), "standard_version_candidate": "CAS30-2014",
+        "adoption_effective_date": "2014-07-01", "industry_profile_candidate": "BANK",
+        "industry_evidence": [anchor], "declared_currency": "CNY", "currency_evidence": [anchor],
+        "visual_candidates": [visual],
+    })
+    with raises(ValueError, match="unresolved source, mapping or adoption"):
+        engine.admit_standard(
+            pending_adoption, independently_reviewed_by="independent-accountant", approve=True,
+            independent_review_note="Recorded independent review fixture for visual conflicts.",
+        )
+    with monkeypatch.context() as blocked_source:
+        def fail_if_read(*args, **kwargs):
+            raise AssertionError("over-budget visual selection reached the official source")
+
+        blocked_source.setattr(engine.sources, "read_certified_release", fail_if_read)
+        for invalid_pages in ([1, 2, 3], [1, 1], [0]):
+            with raises(ValueError, match="one or two distinct"):
+                engine.context("000001", PERIOD_END, FinancialPeriodType.ANNUAL, as_of=as_of,
+                               image_pages=invalid_pages)
+    pictures = engine.context(
+        "000001", PERIOD_END, FinancialPeriodType.ANNUAL, as_of=as_of,
+        image_pages=[1, 2], max_pages=1,
+    )
+    assert len(pictures["page_excerpts"]) == 1 and len(pictures["page_images"]) == 2
     with raises(ValueError, match="no verifiable official"):
         engine.context("000001", PERIOD_END, FinancialPeriodType.ANNUAL, as_of=old_asof)
 
@@ -333,6 +394,28 @@ def test_admitted_official_pdf_before_certification_is_safe_semantic_recovery(
     assert not context["financial_facts_certified"]
     assert context["available_page_numbers"]
     assert context["formal_financial_authority"] is False
+    images = engine.context(
+        "000001", PERIOD_END, FinancialPeriodType.ANNUAL, as_of=as_of,
+        market=Market.XSHE, allow_uncertified_capture=True, image_pages=[1],
+    )["page_images"]
+    assert len(images) == 1
+    visual_only = FinancialPresentationProposal.model_validate({
+        "company_id": "000001", "instrument_id": "XSHE:000001",
+        "source_mode": "OFFICIAL_CAPTURE_ONLY",
+        "official_document_id": context["official_document_id"],
+        "official_source_hash": context["official_source_hash"],
+        "official_snapshot_id": context["official_snapshot_id"], "period_end": PERIOD_END,
+        "period_type": "ANNUAL", "as_of": as_of, "model_id": "host-llm", "prompt_version": "v1",
+        "visual_candidates": [{
+            "page_number": 1, "image_sha256": images[0]["image_sha256"],
+            "box_px": [1, 1, 10, 10], "original_label": "资产总计", "numeric_text": "999999",
+            "statement_type": "BALANCE_SHEET",
+        }],
+    })
+    visual_review = engine.review(visual_only)
+    assert visual_review.status is PresentationReviewStatus.INCONCLUSIVE
+    assert visual_review.anchored_claim_count == visual_review.checked_line_count == 0
+    assert "VISUAL_ROW_REQUIRES_INDEPENDENT_VERIFICATION" in visual_review.reason_codes
 
     report = engine._captured_bound("000001", Market.XSHE, PERIOD_END,
                                      FinancialPeriodType.ANNUAL, as_of)

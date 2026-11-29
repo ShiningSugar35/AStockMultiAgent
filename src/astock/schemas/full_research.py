@@ -14,6 +14,7 @@ from typing import Literal
 from pydantic import AwareDatetime, Field, model_validator
 
 from astock.schemas.base import AStockModel
+from astock.schemas.continuous_monitoring import MonitorRuleRequest
 from astock.schemas.entry_quality import EntryQualityState
 from astock.schemas.policy_transmission import (
     AttributedExpectation,
@@ -128,15 +129,17 @@ class ModelPortfolioAssumptions(AStockModel):
     margin_allowed: bool = False
     short_allowed: bool = False
     cash_allowed: bool = True
-    target_position_min: int = Field(ge=0)
-    target_position_max: int = Field(ge=0)
+    # Retained only when present in previously frozen request contracts.
+    target_position_min: int | None = Field(default=None, ge=0, exclude_if=lambda v: v is None)
+    target_position_max: int | None = Field(default=None, ge=0, exclude_if=lambda v: v is None)
     user_constraints: dict[str, str | int | float | bool] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def validate_assumptions(self) -> ModelPortfolioAssumptions:
         if self.horizon_max_months < self.horizon_min_months:
             raise ValueError("portfolio horizon range is reversed")
-        if self.target_position_max < self.target_position_min:
+        if (self.target_position_max is not None and self.target_position_min is not None
+                and self.target_position_max < self.target_position_min):
             raise ValueError("portfolio target position range is reversed")
         if not self.long_only or self.margin_allowed or self.short_allowed:
             raise ValueError(
@@ -534,6 +537,7 @@ class RecommendationValuationSnapshot(AStockModel):
     entry_quality_state: EntryQualityState | None = None
     entry_quality_score: Decimal | None = Field(default=None, ge=0, le=1)
     entry_quality_reason_codes: tuple[str, ...] = ()
+    moving_average_20: Decimal | None = Field(default=None, gt=0, exclude_if=lambda v: v is None)
     source_artifact_ids: tuple[str, ...] = Field(min_length=1)
     source_object_hashes: tuple[str, ...] = Field(min_length=1)
 
@@ -801,6 +805,29 @@ class CandidateRankingEntry(AStockModel):
         return self
 
 
+class ScenarioSizingAudit(AStockModel):
+    scenario_kelly_weight: Decimal = Field(ge=0, le=1)
+    kelly_fraction: Decimal = Field(gt=0, le=1)
+    modeled_entry_cost_rate: Decimal = Field(ge=0)
+    risk_budget_weight: Decimal = Field(gt=0, le=1)
+    risk_multiplier: Decimal = Field(gt=0, le=1)
+    annualized_volatility: Decimal | None = Field(
+        default=None, ge=0, exclude_if=lambda v: v is None
+    )
+    max_abs_pair_correlation: Decimal | None = Field(
+        default=None, ge=0, le=1, exclude_if=lambda v: v is None
+    )
+    entry_multiplier: Decimal = Field(gt=0, le=1)
+    budget_before_rounding: Decimal = Field(gt=0)
+    research_lot: int = Field(gt=0, multiple_of=100)
+
+
+def initial_buy_shares(target: int, minimum: int, step: int) -> int:
+    if target < 2 * minimum:
+        return target
+    return max(minimum, target // 2 // step * step)
+
+
 class PortfolioPositionPlan(AStockModel):
     schema_version: str = "recommendation-portfolio-position-v1"
     instrument_id: str = Field(min_length=1)
@@ -815,13 +842,13 @@ class PortfolioPositionPlan(AStockModel):
     )
     estimated_cost: Decimal = Field(ge=0)
     estimated_slippage: Decimal = Field(ge=0)
+    sizing: ScenarioSizingAudit | None = Field(default=None, exclude_if=lambda v: v is None)
 
     def initial_buy_quantity(self) -> int:
         minimum = (self.declaration_rule.minimum_buy_quantity
                    if self.declaration_rule else None) or self.lot_size
-        if self.target_shares < 2*minimum:
-            return self.target_shares
-        return max(minimum, self.target_shares // 2 // self.lot_size * self.lot_size)
+        step = self.sizing.research_lot if self.sizing is not None else self.lot_size
+        return initial_buy_shares(self.target_shares, minimum, step)
 
     @model_validator(mode="after")
     def validate_lot(self) -> PortfolioPositionPlan:
@@ -833,6 +860,15 @@ class PortfolioPositionPlan(AStockModel):
             )
         ):
             raise ValueError("portfolio position violates frozen buy declaration")
+        if self.sizing is not None and (
+            self.target_shares % self.sizing.research_lot
+            or self.target_amount > self.sizing.budget_before_rounding
+            or self.target_amount != (
+                self.reference_price * self.target_shares
+                + self.estimated_cost + self.estimated_slippage
+            )
+        ):
+            raise ValueError("position exceeds rounded research budget or its all-in cost differs")
         if self.target_shares % self.lot_size != 0:
             raise ValueError("portfolio position shares must obey the configured lot size")
         return self
@@ -878,6 +914,7 @@ class PortfolioConstructionSnapshot(AStockModel):
         | None
     ) = Field(default=None, exclude_if=lambda value: value is None)
     positions: tuple[PortfolioPositionPlan, ...]
+    allocation_exclusions: dict[str, str] = Field(default_factory=dict, exclude_if=lambda v: not v)
     cash: Decimal = Field(ge=0)
     cash_weight: Decimal = Field(ge=0, le=1)
     industry_weights: dict[str, Decimal]
@@ -1032,6 +1069,7 @@ class ExecutionInstruction(AStockModel):
     time_stop_condition: str = Field(min_length=1)
     valuation_exit_condition: str = Field(min_length=1)
     event_exit_conditions: tuple[str, ...]
+    monitor_rules: tuple[MonitorRuleRequest, ...] = Field(default=(), exclude_if=lambda v: not v)
     instant_quantity_allowed: bool
 
     @model_validator(mode="after")
@@ -1125,6 +1163,9 @@ class HoldingDecisionSnapshot(AStockModel):
     schema_version: str = "holding-decision-snapshot-v1"
     instrument_id: str = Field(min_length=1)
     position_id: str = Field(min_length=1)
+    account_instrument_id: str | None = Field(
+        default=None, pattern=r"^(XSHG|XSHE|BJSE):\d{6}$", exclude_if=lambda v: v is None,
+    )
     portfolio_context_revision: str = Field(min_length=1)
     recommended_action: Literal["HOLD", "ADD", "TRIM", "EXIT", "REVIEW"]
     action_confidence: Decimal = Field(ge=0, le=1)

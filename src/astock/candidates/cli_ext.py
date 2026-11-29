@@ -287,9 +287,11 @@ def register_candidate_input_commands(
         seed_report_artifact_id: Annotated[str, typer.Argument()],
         live: Annotated[bool, typer.Option("--live")] = False,
         max_seeds: Annotated[int, typer.Option(min=1, max=60)] = 60,
+        research_request_id: Annotated[str | None, typer.Option("--research-request-id")] = None,
     ) -> None:
         request = SeedPromotionRequest(
             seed_report_artifact_id=seed_report_artifact_id,
+            research_request_id=research_request_id,
             max_seeds=max_seeds,
             live=live,
             created_at=datetime.now(UTC),

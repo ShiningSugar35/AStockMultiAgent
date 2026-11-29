@@ -10,7 +10,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 from zoneinfo import ZoneInfo
 
 import typer
@@ -386,7 +386,9 @@ def _jsonable(value: Any) -> Any:
     return value
 
 
-register_knowledge_completion_commands(app, _services, _emit)
+register_knowledge_completion_commands(
+    app, _services, _emit, read_only_services=_read_only_services
+)
 register_knowledge_storage_commands(app, _services, _emit)
 register_local_portfolio_commands(app, _services)
 register_external_capability_commands(app, _services, _emit)
@@ -4040,6 +4042,41 @@ def knowledge_structure_audit(
     paths, state, objects = _services()
     source = get_knowledge_source(_knowledge_sources(paths), source_id)
     _emit(KnowledgeStructureProfileService(state, objects).audit(source))
+
+
+@app.command("knowledge-import-local-markdown")
+def knowledge_import_local_markdown(
+    export_path: Annotated[Path, typer.Argument(help="Approved project-local Markdown export.")],
+    manifest_path: Annotated[Path, typer.Option(help="Hash-pinned item spans and completeness.")],
+    build_arguments: Annotated[
+        bool, typer.Option(help="Build existing semantic units from verified full items.")
+    ] = False,
+) -> None:
+    """Register original local text; incomplete material remains review-only."""
+    from astock.knowledge.local_markdown import ingest_local_markdown
+
+    paths, state, objects = _services()
+    result = ingest_local_markdown(
+        project_root=paths.root,
+        state=state,
+        objects=objects,
+        export_path=export_path,
+        manifest_path=manifest_path,
+    )
+    versions = cast(tuple[str, ...], result.pop("verified_version_ids"))
+    if build_arguments and versions:
+        execution = _semantic_funnel_service(paths, state, objects).run(
+            str(result["source_id"]), version_ids=versions
+        )
+        result["semantic_run"] = {
+            "status": execution.run.stage,
+            "run_id": execution.run.run_id,
+            "content_item_count": execution.run.content_item_count,
+            "argument_unit_count": execution.run.argument_unit_count,
+            "ready_argument_count": execution.ready_argument_count,
+            "scope": "CURRENT_IMPORT_VERIFIED_VERSIONS",
+        }
+    _emit(result)
 
 
 @app.command("knowledge-semantic-plan")

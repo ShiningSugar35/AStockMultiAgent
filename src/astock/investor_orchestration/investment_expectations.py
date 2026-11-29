@@ -26,8 +26,11 @@ from astock.schemas.full_research import (
 
 _LOG = logging.getLogger(__name__)
 _NUMBER = r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+# A leading contribution is a budget shorthand. Elsewhere the host identifies the spender.
+_CONTRIBUTION = r"^\s*加投"
 _CAPITAL = re.compile(
-    rf"(?:本金|可用资金|投入资金|资金|预算|投入|我有)\s*(?:为|是|有|约|大约|:|=)?\s*"
+    rf"(?:本金|可用资金|投入资金|资金|预算|投入|我有|{_CONTRIBUTION})\s*"
+    r"(?:为|是|有|约|大约|:|=)?\s*"
     rf"(?P<value>{_NUMBER})\s*(?P<unit>万元?|[wW]|千元?|[kK]|元|人民币)"
 )
 _ANNUAL = re.compile(
@@ -46,9 +49,9 @@ _FOREIGN_CURRENCY_SUFFIX = re.compile(
 @dataclass(frozen=True, slots=True)
 class ResolvedInvestmentExpectation:
     capital_rmb: Decimal
-    target_annual_return: Decimal
+    target_annual_return: Decimal | None
     capital_source: InvestmentExpectationValueSource
-    target_annual_return_source: InvestmentExpectationValueSource
+    target_annual_return_source: InvestmentExpectationValueSource | None
     history_references: tuple[str, ...] = ()
     notes: tuple[str, ...] = ()
 
@@ -138,22 +141,17 @@ def current_expectation_values(
     return capital, target
 
 
-def _recorded_values(assumptions: Mapping[str, Any]) -> tuple[Decimal | None, Decimal | None]:
+def _recorded_capital(assumptions: Mapping[str, Any]) -> Decimal | None:
     constraints = assumptions.get("user_constraints")
-    constraints = constraints if isinstance(constraints, Mapping) else {}
-    values: list[Decimal | None] = []
-    for field, source_key, parser in (
-        ("capital_rmb", "capital_source", _positive_decimal),
-        ("target_annual_return", "target_annual_return_source", _annual_return_decimal),
+    source = assumptions.get("capital_source")
+    if source in {"CURRENT_USER", "RECENT_HISTORY"} or (
+        source is None and isinstance(constraints, Mapping) and "capital_rmb" in constraints
     ):
-        source = assumptions.get(source_key)
-        explicit = source in {"CURRENT_USER", "RECENT_HISTORY"}
-        legacy = source is None and field in constraints
-        values.append(parser(assumptions.get(field)) if explicit or legacy else None)
-    return values[0], values[1]
+        return _positive_decimal(assumptions.get("capital_rmb"))
+    return None
 
 
-type HistoryItem = tuple[datetime, str | None, str, Decimal | None, Decimal | None]
+type HistoryItem = tuple[datetime, str | None, str, Decimal | None]
 
 
 def _history_item(payload: Any, record: Mapping[str, Any]) -> HistoryItem | None:
@@ -166,10 +164,10 @@ def _history_item(payload: Any, record: Mapping[str, Any]) -> HistoryItem | None
         if not _RECOMMENDATION_WORDS.search(request.raw_text):
             return None
         supplied = request.metadata.get("portfolio_assumptions")
-        capital, target = current_expectation_values(
+        capital, _ = current_expectation_values(
             request.raw_text, supplied if isinstance(supplied, Mapping) else None
         )
-        return request.question_time, request.account_id, request.request_id, capital, target
+        return request.question_time, request.account_id, request.request_id, capital
     if kind == "RecommendationResearchReceipt":
         receipt = RecommendationResearchReceipt.model_validate(payload)
         digest = content_hash(receipt.model_dump(exclude={"receipt_id", "receipt_hash"}))
@@ -186,9 +184,9 @@ def _history_item(payload: Any, record: Mapping[str, Any]) -> HistoryItem | None
             return None
     else:
         return None
-    capital, target = _recorded_values(contract.portfolio_assumptions.model_dump(mode="json"))
     return (
-        contract.as_of_timestamp, contract.account_id, contract.request_id, capital, target
+        contract.as_of_timestamp, contract.account_id, contract.request_id,
+        _recorded_capital(contract.portfolio_assumptions.model_dump(mode="json")),
     )
 
 
@@ -206,14 +204,14 @@ def resolve_investment_expectation(
     registry_scan_limit: int = 1024,
     max_history_object_bytes: int = 524288,
 ) -> ResolvedInvestmentExpectation:
-    """Current values > newest recorded user values > disclosed research defaults."""
+    """Recover the last verified principal. A return goal applies only to its own request."""
     capital, target = current_expectation_values(raw_text, supplied_assumptions)
-    current_capital, current_target = capital is not None, target is not None
+    current_capital = capital is not None
     refs: list[str] = []
     notes: list[str] = []
     candidates = []
     cutoff = as_of or datetime.now(UTC)
-    if (capital is None or target is None) and state is not None and objects is not None:
+    if capital is None and state is not None and objects is not None:
         try:
             records = state.recent_artifact_records(
                 (
@@ -235,30 +233,21 @@ def resolve_investment_expectation(
                 item = _history_item(json.loads(objects.get_bytes(digest)), record)
                 if item is None:
                     continue
-                at, account, historical_id, old_capital, old_target = item
+                at, account, historical_id, old_capital = item
                 if account != account_id or historical_id == request_id or at > cutoff:
                     continue
-                candidates.append((at, str(record["artifact_id"]), old_capital, old_target))
+                if old_capital is not None:
+                    candidates.append((at, str(record["artifact_id"]), old_capital))
             except (StorageError, OSError, ValueError, TypeError, KeyError):
                 continue
-        candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
-        for _, ref, old_capital, old_target in candidates:
-            used = False
-            if capital is None and old_capital is not None:
-                capital, used = old_capital, True
-            if target is None and old_target is not None:
-                target, used = old_target, True
-            if used:
-                refs.append(ref)
-            if capital is not None and target is not None:
-                break
+        if candidates:
+            _, ref, capital = max(candidates)
+            refs.append(ref)
     capital_source = _value_source(current_capital, capital)
-    target_source = _value_source(current_target, target)
+    target_source = InvestmentExpectationValueSource.CURRENT_USER if target is not None else None
     if capital is None:
         capital = _positive_decimal(defaults.get("capital_rmb"))
-    if target is None:
-        target = _annual_return_decimal(defaults.get("target_annual_return"))
-    if capital is None or target is None:
+    if capital is None:
         raise ValueError("investment expectation policy defaults are invalid")
     return ResolvedInvestmentExpectation(
         capital, target, capital_source, target_source, tuple(refs), tuple(notes)

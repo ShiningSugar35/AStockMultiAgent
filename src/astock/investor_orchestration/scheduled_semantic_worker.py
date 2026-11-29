@@ -33,6 +33,7 @@ from astock.investor_orchestration.scheduled_context import (
     minimal_analysis_context,
 )
 from astock.investor_orchestration.scheduled_input_coverage import (
+    ScheduledInputCoverageReport,
     ScheduledInputCoverageService,
     load_input_audit_policy,
 )
@@ -45,6 +46,10 @@ class ScheduledSemanticSubjectWork(StrictModel):
     domain: ScheduledDomain
     instrument_id: str
     source_report_id: str
+    checked_families: tuple[str, ...] = ()
+    coverage_gaps: dict[str, str] = Field(default_factory=dict)
+    incremental_items: dict[str, tuple[tuple[str, str, str], ...]] = Field(default_factory=dict)
+    technicals: dict[str, dict[str, object]] = Field(default_factory=dict)
     context: ScheduledAnalysisContext
 
 
@@ -134,8 +139,10 @@ class ScheduledSemanticWorkService:
             raise ScheduledSemanticWorkInProgress("scheduled semantic bucket is already claimed")
         try:
             report_map = self._report_map(request)
-            entity_ids = tuple(sorted({instrument for _, instrument in report_map}))
-            investor_request = self._investor_request(request, policy, entity_ids)
+            entity_ids = tuple(sorted(
+                {key[1] for key, report in report_map.items() if report.reviewable}
+            ))
+            investor_request = self._investor_request(request, policy, entity_ids, report_map)
             preflight = self.preflight.build(investor_request)
             current_subjects = self.scheduler._subjects_by_domain(preflight)
             selected_subjects = {
@@ -150,10 +157,8 @@ class ScheduledSemanticWorkService:
                 interval_start=request.source_interval_start,
                 interval_end=request.source_interval_end,
             )
-            if not coverage.all_families_checked or coverage.verified_subject_count != len(
-                report_map
-            ):
-                raise ValueError("scheduled source coverage is not complete at semantic claim time")
+            if not coverage.verified_subject_count:
+                raise ValueError("scheduled source coverage has no reviewable subjects")
             expected = {
                 (domain, normalized_instrument(instrument))
                 for domain, instruments in selected_subjects.items()
@@ -167,7 +172,17 @@ class ScheduledSemanticWorkService:
                 ScheduledSemanticSubjectWork(
                     domain=domain,
                     instrument_id=instrument,
-                    source_report_id=report_map[(domain, instrument)],
+                    source_report_id=report.artifact_id,
+                    checked_families=report.checked_families,
+                    coverage_gaps={
+                        c.family.value: c.reason or c.status for c in report.checks
+                        if c.family.value not in report.checked_families
+                    },
+                    technicals=next((c.technicals for c in report.checks if c.technicals), {}),
+                    incremental_items={
+                        c.family.value: c.incremental_items
+                        for c in report.checks if c.incremental_items
+                    },
                     context=minimal_analysis_context(
                         preflight,
                         policy,
@@ -176,9 +191,9 @@ class ScheduledSemanticWorkService:
                         window=request.window,
                     ),
                 )
-                for domain, instrument in sorted(
-                    expected, key=lambda item: (item[0].value, item[1])
-                )
+                for (domain, instrument), report in sorted(
+                    report_map.items(), key=lambda item: (item[0][0].value, item[0][1])
+                ) if report.reviewable
             )
             return ScheduledSemanticWorkItem(
                 owner_id=owner_id,
@@ -215,8 +230,10 @@ class ScheduledSemanticWorkService:
         if not already_staged:
             self._require_current_lease(binding_id, schedule_bucket, submission.owner_id)
         report_map = self._report_map(request)
-        entity_ids = tuple(sorted({instrument for _, instrument in report_map}))
-        investor_request = self._investor_request(request, policy, entity_ids)
+        entity_ids = tuple(sorted(
+            {key[1] for key, report in report_map.items() if report.reviewable}
+        ))
+        investor_request = self._investor_request(request, policy, entity_ids, report_map)
         _preflight, _plan, coverage = InvestorOrchestrationService(
             self.store
         ).execute_registered_inputs(
@@ -233,7 +250,9 @@ class ScheduledSemanticWorkService:
             (item.domain, normalized_instrument(item.instrument_id)): item
             for item in submission.results
         }
-        if len(results) != len(submission.results) or set(results) != set(report_map):
+        if len(results) != len(submission.results) or set(results) != {
+            key for key, report in report_map.items() if report.reviewable
+        }:
             raise ValueError(
                 "scheduled semantic submission must cover each frozen subject exactly once"
             )
@@ -244,11 +263,15 @@ class ScheduledSemanticWorkService:
         registered: list[str] = []
         for key in sorted(results, key=lambda item: (item[0].value, item[1])):
             result = results[key]
-            source_report_id = report_map[key]
+            source_report_id = report_map[key].artifact_id
+            extra = set(result.evidence_artifact_ids) - {source_report_id}
             if (
                 result.run_id != request.run_id
                 or result.as_of != request.requested_at
-                or result.evidence_artifact_ids != (source_report_id,)
+                or source_report_id not in result.evidence_artifact_ids
+                or len(extra) > 1
+                or any(not x.startswith("PortfolioTransitionReport:") for x in extra)
+                or (extra and not result.material_change)
             ):
                 raise ValueError(
                     "scheduled semantic result differs from its frozen subject evidence"
@@ -260,6 +283,8 @@ class ScheduledSemanticWorkService:
             )
             if result.material_change and digest is None:
                 raise ValueError("scheduled material result is missing its submitted typed digest")
+            if extra and (digest is None or not extra.issubset(digest.source_artifact_ids)):
+                raise ValueError("holding transition is not bound to this semantic digest")
             registered.append(self.scheduler.register_semantic_result(result, digest=digest))
         if set(digests_by_artifact) != {
             item.digest_artifact_id
@@ -288,15 +313,14 @@ class ScheduledSemanticWorkService:
     def _report_map(
         self,
         request: ScheduledRunRequest,
-    ) -> dict[tuple[ScheduledDomain, str], str]:
-        result: dict[tuple[ScheduledDomain, str], str] = {}
+    ) -> dict[tuple[ScheduledDomain, str], ScheduledInputCoverageReport]:
+        result: dict[tuple[ScheduledDomain, str], ScheduledInputCoverageReport] = {}
         for artifact_id in request.source_coverage_artifact_ids:
             report = self.audit.verify_registered(artifact_id)
             audit = report.request
             key = (audit.domain, normalized_instrument(audit.scope.instrument_id))
             if (
-                not report.all_families_checked
-                or key in result
+                key in result
                 or audit.run_id != request.run_id
                 or audit.window is not request.window
                 or audit.as_of != request.requested_at
@@ -304,7 +328,7 @@ class ScheduledSemanticWorkService:
                 or audit.interval_end != request.source_interval_end
             ):
                 raise ValueError("scheduled semantic source report set is inconsistent")
-            result[key] = artifact_id
+            result[key] = report
         if not result:
             raise ValueError("scheduled semantic work has no verified source reports")
         return result
@@ -337,6 +361,7 @@ class ScheduledSemanticWorkService:
         request: ScheduledRunRequest,
         policy: ScheduledResearchPolicy,
         entity_ids: tuple[str, ...],
+        report_map: dict[tuple[ScheduledDomain, str], ScheduledInputCoverageReport],
     ) -> InvestorRequestEnvelope:
         return InvestorRequestEnvelope(
             request_id=f"scheduled:{request.run_id}",
@@ -349,6 +374,8 @@ class ScheduledSemanticWorkService:
             entity_ids=entity_ids,
             idempotency_key=request.idempotency_key,
             metadata={
+                **({} if any("MARKET" in r.checked_families for r in report_map.values())
+                   else {"monitor_price_review": False}),
                 "binding_id": request.binding_id,
                 "schedule_bucket": request.schedule_bucket,
                 "disclosure_level": policy.disclosure_level.value,

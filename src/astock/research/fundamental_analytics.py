@@ -277,6 +277,25 @@ def equity_from_enterprise(value: Decimal, assumption: ValuationScenarioAssumpti
     return value + equity_adjustment(assumption)
 
 
+def normalized_multiple_value(
+    assumption: ValuationScenarioAssumption,
+) -> tuple[Decimal | None, Decimal]:
+    """Apply a like-for-like multiple, then bridge enterprise value at most once."""
+    metric, multiple = assumption.normalized_metric, assumption.valuation_multiple
+    if metric is None or multiple is None:
+        raise ValueError("mid-cycle valuation requires normalized metric and multiple")
+    if not metric.is_finite() or not multiple.is_finite() or multiple <= 0:
+        raise ValueError("mid-cycle valuation requires finite metric and positive multiple")
+    if assumption.normalized_metric_basis != assumption.valuation_multiple_basis:
+        raise ValueError("normalized metric and multiple value bases must match")
+    product = metric * multiple
+    if assumption.normalized_metric_basis == "PARENT_EQUITY":
+        # Net income attributable to the parent times PE already values its equity.
+        return None, product
+    # Both absent is the original v1 contract; do not reinterpret frozen artifacts.
+    return product, equity_from_enterprise(product, assumption)
+
+
 def _discount_times(periods: list[ForecastPeriod], valuation_date: date | None) -> list[Decimal]:
     dates = [period.period_end for period in periods]
     if len(set(dates)) != len(dates) or any(

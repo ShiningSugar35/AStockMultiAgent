@@ -23,13 +23,13 @@ from tests.unit.test_full_research_recommendation import _build_receipt, _reques
 from tests.unit.test_investment_request_closure import _coverage, _plan
 
 
-def test_broad_recommendation_defaults_to_three_minimum_five_target() -> None:
+def test_broad_recommendation_without_quantity_has_no_quota() -> None:
     request = _request("请向我推荐现在可买的股票", request_id="breadth-default")
-    assert recommendation_quantity_targets(request.raw_text) == (3, 5)
-    assert request.metadata["recommendation_minimum_actionable"] == 3
-    assert request.metadata["recommendation_target_actionable"] == 5
+    assert recommendation_quantity_targets(request.raw_text) == (0, 0)
+    assert "recommendation_minimum_actionable" not in request.metadata
+    assert "recommendation_target_actionable" not in request.metadata
     contract = FullResearchRecommendationService().request_contract(request)
-    assert contract.requested_count == 5
+    assert contract.requested_count is None
 
 
 def test_explicit_counts_override_defaults_and_single_stock_has_no_quota() -> None:
@@ -202,7 +202,7 @@ def test_three_actionable_names_still_require_a_formal_full_market_universe(
 
 
 def test_fulfillment_distinguishes_universe_recovery_from_more_candidates(monkeypatch) -> None:
-    request = _request("请向我推荐现在可买的股票", request_id="funnel-state")
+    request = _request("请推荐三只股票", request_id="funnel-state")
     plan = _plan(request)
     coverage = _coverage(request, plan)
     records = []
@@ -239,7 +239,9 @@ def test_fulfillment_distinguishes_universe_recovery_from_more_candidates(monkey
     assert set(partial.watch_instruments) == set(receipt.candidate_universe)
 
     duplicate_seed = SimpleNamespace(company_id="600001", research_priority_score=0.99)
-    next_seed = SimpleNamespace(company_id="600099", research_priority_score=0.91)
+    next_seed = SimpleNamespace(
+        company_id="600099", seed_id="seed-next", current_price=None, research_priority_score=0.91
+    )
     formal_report = SimpleNamespace(
         report_id="formal-seeds",
         formal_full_market_coverage_allowed=True,
@@ -253,3 +255,12 @@ def test_fulfillment_distinguishes_universe_recovery_from_more_candidates(monkey
     assert "600001" in more.next_seed_exclusions
     assert "600002" in more.next_seed_exclusions
     assert all(len(value) == 6 and value.isdigit() for value in more.next_seed_exclusions)
+
+    empty = SimpleNamespace(
+        report_id="formal-seeds", formal_full_market_coverage_allowed=True, seeds=()
+    )
+    monkeypatch.setattr(fulfillment, "_seed_reports", lambda *_: (empty,))
+    exhausted = fulfillment.assess(request, coverage)
+    assert exhausted is not None and exhausted.satisfied
+    assert exhausted.actionable_instruments == ()
+    assert exhausted.next_action == "PUBLISH_AVAILABLE_SUPPLY_AND_CASH"

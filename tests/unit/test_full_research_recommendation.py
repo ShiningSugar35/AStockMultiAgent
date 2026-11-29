@@ -742,7 +742,7 @@ def test_non_decision_research_does_not_force_full_research() -> None:
     assert request.normalized_intent is RequestIntent.RESEARCH
 
 
-def test_full_research_star_entry_uses_effective_minimum_and_single_share_step():
+def test_full_research_star_entry_intersects_exchange_minimum_and_research_board_lots():
     service = FullResearchRecommendationService()
     contract = service.request_contract(_request("推荐现在可以买的股票"))
     code = "688001.XSHG"
@@ -752,9 +752,10 @@ def test_full_research_star_entry_uses_effective_minimum_and_single_share_step()
     position, = snapshot.positions
     assert position.declaration_rule is not None
     assert position.declaration_rule.minimum_buy_quantity == 200 and position.lot_size == 1
-    assert position.target_shares >= 200
-    assert position.initial_buy_quantity() >= 200
-    assert position.model_copy(update={"target_shares": 399}).initial_buy_quantity() == 399
+    assert position.target_shares >= 200 and position.target_shares % 100 == 0
+    assert position.initial_buy_quantity() >= 200 and position.initial_buy_quantity() % 100 == 0
+    with pytest.raises(ValidationError, match="rounded research budget"):
+        PortfolioPositionPlan.model_validate({**position.model_dump(), "target_shares": 399})
 
 
 def test_default_model_portfolio_is_explicit_and_does_not_ask_for_missing_constraints() -> None:
@@ -762,11 +763,11 @@ def test_default_model_portfolio_is_explicit_and_does_not_ask_for_missing_constr
     contract = service.request_contract(_request("推荐现在可以买的股票"))
     assert contract.portfolio_assumptions.source.value == "MODEL_PORTFOLIO"
     assert contract.portfolio_assumptions.capital_rmb == Decimal("100000")
-    assert contract.portfolio_assumptions.target_annual_return == Decimal("1")
+    assert contract.portfolio_assumptions.target_annual_return is None
     assert contract.portfolio_assumptions.capital_source is not None
-    assert contract.portfolio_assumptions.target_annual_return_source is not None
+    assert contract.portfolio_assumptions.target_annual_return_source is None
     assert contract.portfolio_assumptions.capital_source.value == "DEFAULT"
-    assert contract.portfolio_assumptions.target_annual_return_source.value == "DEFAULT"
+    assert contract.requested_count is None
     assert contract.portfolio_assumptions.risk_profile == "MEDIUM"
     assert (
         contract.portfolio_assumptions.horizon_min_months,
@@ -793,7 +794,7 @@ def test_target_return_propagates_to_profit_loss_plan_and_public_answer() -> Non
     service = FullResearchRecommendationService()
     receipt = _build_receipt(
         service,
-        _request("推荐现在可以买的股票", request_id="expectation-public"),
+        _request("年化目标100%，推荐现在可以买的股票", request_id="expectation-public"),
     )
 
     assert receipt.portfolio.target_annual_return == Decimal("1")
@@ -1215,3 +1216,250 @@ def test_regime_change_creates_new_revision_without_mutating_historical_receipt(
     assert revision.original_receipt_hash == original_hash
     assert receipt.receipt_hash == original_hash
     assert revision.revision_hash != original_hash
+
+
+def test_ranked_replacements_and_dynamic_capital_cover_all_in_costs() -> None:
+    service = FullResearchRecommendationService()
+    codes = ["600001.XSHG", "600002.XSHG", "600003.XSHG", "600004.XSHG"]
+    candidates = [_candidate(code, _factor(code), industry_id=code) for code in codes]
+    values = [_valuation(code) for code in codes]
+    # One lot costs over 12,500 but fits the larger principal's single-name allowance.
+    pricey = values[0].model_copy(update={
+        "current_price": Decimal("150"),
+        "scenarios": tuple(s.model_copy(update={"per_share_value": s.per_share_value * 15})
+                           for s in values[0].scenarios),
+    })
+    values[0] = pricey
+    candidates[1] = candidates[1].model_copy(update={"expected_return": Decimal("-0.01")})
+    for text, expected in [
+        ("本金5万，推荐2只股票", codes[2:]),
+        ("本金50万，推荐2只股票", [codes[0], codes[2]]),
+    ]:
+        contract = service.request_contract(_request(text))
+        result = service.build_portfolio(contract, candidates, values)
+        assert [p.instrument_id for p in result.positions] == expected
+        assert all(p.target_shares % 100 == 0 for p in result.positions)
+        assert result.allocation_exclusions[codes[1]] == "NONPOSITIVE_NET_EXPECTATION"
+        cash_used = sum(
+            p.reference_price * p.target_shares + p.estimated_cost + p.estimated_slippage
+            for p in result.positions
+        )
+        assert cash_used + result.cash == contract.portfolio_assumptions.capital_rmb
+        assert result.cash > 0
+
+
+def test_unrestricted_supply_exceeds_historical_eight_names_and_freezes_triggers() -> None:
+    service = FullResearchRecommendationService()
+    receipt = _build_receipt(service, _request("本金50万，请推荐股票"), candidate_count=10)
+    assert len(receipt.portfolio.positions) == 10
+    assert all(
+        p.sizing and p.sizing.kelly_fraction == Decimal("0.25") for p in receipt.portfolio.positions
+    )
+    execution = receipt.execution_plans[0]
+    thresholds = {
+        (rule.metric.value, rule.comparison.value, rule.threshold)
+        for rule in execution.monitor_rules
+    }
+    assert ("LAST_PRICE", "GE", 14.0) in thresholds
+    assert ("RETURN_5D", "LT", 0.0) in thresholds
+    assert any("非经营性资金占用" in s for s in execution.thesis_invalidation_conditions)
+
+
+@pytest.mark.parametrize(("wording", "count"), [
+    ("我想配置两只股票", 2), ("本金50万，请买十只", 10),
+])
+def test_semantic_count_drives_request_and_actual_portfolio(wording: str, count: int) -> None:
+    from astock.investor_orchestration.recommendation_fulfillment import (
+        RecommendationFulfillmentService,
+    )
+
+    payload = _request(wording).model_dump()
+    request = InvestorRequestEnvelope.model_validate({
+        **payload, "normalized_intent": "RESEARCH", "recommendation_count": count,
+    })
+    service = FullResearchRecommendationService()
+    contract = service.request_contract(request)
+    assert request.normalized_intent is RequestIntent.FULL_RESEARCH_RECOMMENDATION
+    assert contract.requested_count == count
+    assert RecommendationFulfillmentService._targets(request) == (count, count)
+    codes = [f"6000{n:02d}.XSHG" for n in range(1, 13)]
+    candidates = [_candidate(code, _factor(code), industry_id=code) for code in codes]
+    result = service.build_portfolio(contract, candidates, [_valuation(code) for code in codes])
+    assert len(result.positions) == count
+    assert service.request_contract(_request("请推荐股票")).requested_count is None
+
+
+def test_ambiguous_explicit_semantic_count_does_not_silently_become_unrestricted() -> None:
+    request = InvestorRequestEnvelope.model_validate({
+        **_request("我原先说那几只，按那个数配置").model_dump(),
+        "recommendation_count": "NEEDS_CLARIFICATION",
+    })
+    with pytest.raises(ValueError, match="确认本轮具体想配置几只"):
+        FullResearchRecommendationService().request_contract(request)
+
+
+def test_minimum_commission_prevents_a_boundary_lot_purchase() -> None:
+    service = FullResearchRecommendationService()
+    code = "600001.XSHG"
+    candidate = _candidate(code, _factor(code))
+    valuation = _valuation(code)
+    tight = service.request_contract(_request("本金4010元，请推荐股票"))
+    assert not service.build_portfolio(tight, [candidate], [valuation]).positions
+    funded = service.request_contract(_request("本金4100元，请推荐股票"))
+    result = service.build_portfolio(funded, [candidate], [valuation])
+    position, = result.positions
+    assert position.target_shares == 100
+    assert position.estimated_cost == Decimal("5.01")
+    assert result.cash == Decimal("3094.19")
+
+
+def test_small_order_net_edge_must_support_its_own_fractional_kelly_budget() -> None:
+    service = FullResearchRecommendationService()
+    contract = service.request_contract(_request("本金145000元，请推荐股票"))
+    code = "600001.XSHG"
+    base = _valuation(code)
+    scenarios = tuple(
+        s.model_copy(update={"probability": Decimal(p), "expected_return": Decimal(r),
+                             "per_share_value": Decimal(10) * (1 + Decimal(r))})
+        for s, p, r in zip(base.scenarios, (".491", "0", ".509"),
+                           ("-.5", ".4", ".5"), strict=True)
+    )
+    valuation = base.model_copy(
+        update={"scenarios": scenarios, "expected_return_mean": Decimal(".009")}
+    )
+    result = service.build_portfolio(contract, [_candidate(code, _factor(code))], [valuation])
+    # Positive net edge, but commission on a 1,000-yuan ticket cuts its quarter-Kelly
+    # budget below the minimum lot. A size based solely on 20bp would buy 100 shares.
+    assert result.positions == () and result.cash == Decimal("145000")
+
+
+def test_priced_seed_over_the_single_name_budget_skips_provider_work(tmp_path: Path) -> None:
+    from astock.candidates.promotion import ResearchSeedPromotionService
+    from astock.schemas.candidate_promotion import SeedPromotionRequest
+    from astock.schemas.research_seeds import ResearchSeedOrigin
+    from tests.unit.test_candidate_promotion import (
+        PROJECT_ROOT,
+        _register_single_seed_report,
+        _runtime,
+        _seed,
+    )
+
+    state, objects = _runtime(tmp_path)
+    intake = FullResearchRecommendationService(
+        InvestorOrchestrationStore(state.path), objects=objects
+    )
+    request = _request("本金5万，请推荐股票", request_id="budget-50k")
+    intake.request_contract(request)
+    seed = _seed("688001", origins=[ResearchSeedOrigin.MARKET]).model_copy(
+        update={"current_price": 65.0}
+    )
+    registered = _register_single_seed_report(state, objects, seed, "priced-seed")
+    # A single 200-share STAR declaration costs 13,000 before fees; budget is 12,500.
+    unavailable = cast(Any, object())
+    service = ResearchSeedPromotionService(
+        project_root=PROJECT_ROOT, state=state, objects=objects, reference=unavailable,
+        candidates=unavailable, financial_sources=unavailable, trading_classification=unavailable,
+        cninfo=unavailable,
+    )
+    report = service.promote(SeedPromotionRequest(
+        seed_report_artifact_id=registered, research_request_id=request.request_id, created_at=NOW,
+    ))
+    assert report.selected_seed_count == 0 and report.unaffordable_seed_ids == (seed.seed_id,)
+    bigger = intake.request_contract(_request("本金50万，请推荐股票", request_id="budget-500k"))
+    assert not intake.unaffordable_seeds(bigger, [seed])
+
+
+def test_holding_research_is_available_only_at_actual_seal_time(tmp_path: Path) -> None:
+    store = InvestorOrchestrationStore(tmp_path / "state.sqlite")
+    store.initialize()
+    service = FullResearchRecommendationService(store)
+    receipt = _build_receipt(
+        service, _request("我持有这只股票500股，现在要不要减仓？", request_id="check-hold"),
+        all_ineligible=True, holding_action="HOLD",
+    )
+    assert receipt.portfolio.positions == ()
+    assert service.state is not None
+    record = service.state.artifact_record(receipt.receipt_id)
+    assert record is not None
+    events = store.subject_events(event_types=("RESEARCHED",))
+    event, = [item for item in events if item.artifact_id == receipt.receipt_id]
+    assert event.instrument_id == "XSHG:600001"
+    assert event.available_at == datetime.fromisoformat(str(record["created_at"]))
+    assert not store.subject_events(event_types=("RECOMMENDED",))
+
+
+def test_fractional_kelly_responds_to_payoff_and_entry_costs() -> None:
+    from astock.portfolio.research_sizing import scenario_kelly
+
+    base = _valuation("600001.XSHG").scenarios
+    # Equal-probability gain/loss of +100% / -50% has a known full Kelly weight of 50%.
+    two = tuple(s.model_copy(update={"probability": prob, "expected_return": outcome})
+                for s, prob, outcome in zip(base, (Decimal(".5"), Decimal(0), Decimal(".5")),
+                                             (Decimal("-.5"), Decimal(0), Decimal(1)), strict=True))
+    full = scenario_kelly(two, Decimal(0))
+    assert abs(full - Decimal(".5")) < Decimal(".000001")
+    assert scenario_kelly(two, Decimal(".01")) < full
+    assert scenario_kelly(two, Decimal(".26")) == 0
+
+
+
+def test_risk_audit_reprices_only_funded_notional_at_actual_weights(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from astock.investor_orchestration.full_research_assembly import FullResearchReceiptAssembler
+    from astock.portfolio.service import PortfolioService
+    from astock.schemas.market import Market
+    from astock.schemas.research_seeds import ResearchSeed
+    from tests.integration.test_portfolio_service import _history
+
+    store = InvestorOrchestrationStore(tmp_path / "state.sqlite")
+    store.initialize()
+    assembler = FullResearchReceiptAssembler(store)
+    codes = ("600001", "600002")
+    seeds = {
+        code: ResearchSeed.model_validate({
+            "company_id": code, "market": "XSHG", "seed_id": code, "name": code,
+            "origins": ["MARKET"], "reason_codes": ["MARKET"], "research_priority_score": 1,
+            "amount_cny": 500000000,
+        }) for code in codes
+    }
+    markets = {code: Market.XSHG for code in codes}
+    histories = {
+        code: _history(assembler.state, assembler.objects, code, market, drift=0.0005)
+        for code, market in (markets | {"000300": Market.INDEX}).items()
+    }
+    reads: list[str] = []
+
+    def history(_service: Any, symbol: str, _market: Market, **options: Any) -> Any:
+        assert options["live"] is False
+        reads.append(symbol)
+        return histories[symbol]
+
+    monkeypatch.setattr(PortfolioService, "_history", history)
+    candidates = [_candidate(c, _factor(c), industry_id=c) for c in codes]
+    values = [_valuation(c) for c in codes]
+    reports = []
+    for count in (2, 1):
+        request = _request(f"本金10万，推荐{count}只股票", request_id=f"risk-{count}")
+        portfolio = assembler.research.build_portfolio(
+            assembler.research.request_contract(request), candidates, values,
+            security_markets=markets,
+        )
+        assert len(portfolio.positions) == count
+        reads.clear()
+        report = assembler._funded_risk_report(portfolio, seeds, reports, request)
+        assert set(reads) == {*(c.instrument_id for c in portfolio.positions), "000300"}
+        reports.append(report)
+    assert report.metrics is not None
+    assert [asset.company_id for asset in report.assets] == ["600001"]
+    position, = portfolio.positions
+    weight = position.reference_price * position.target_shares / portfolio.capital
+    assert report.metrics.beta_to_benchmark == pytest.approx(float(weight))
+    assert weight < position.target_weight  # Commission and slippage have no stock beta.
+    reads.clear()
+    assert assembler._funded_risk_report(portfolio, seeds, reports, request) == report
+    assert not reads
+    artifact_id = f"PortfolioAnalysisReport:{report.report_id}"
+    audit = assembler._risk_audit(portfolio, seeds, report, (artifact_id,))
+    assert audit.source_artifact_ids == (artifact_id,)
+    assert audit.turnover == Decimal(str(float(weight)))

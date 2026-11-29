@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections import Counter
 from copy import deepcopy
-from datetime import datetime
+from datetime import datetime, timedelta
+from decimal import Decimal
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from astock.core.atomic import atomic_write_text
 from astock.core.errors import StorageError
@@ -15,12 +19,36 @@ from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore
 from astock.investor_orchestration.canonical_state import aware_time, normalized_instrument
 from astock.investor_orchestration.models import InvestorSessionPreflightReceipt
+from astock.investor_orchestration.position_document_view import (
+    DIRECTIONS,
+    governance_and_valuation,
+    render_active,
+    research_controls,
+    short,
+)
 from astock.investor_orchestration.run_ownership import (
     ScheduledRunInProgress,
     schedule_run_ownership,
 )
+from astock.investor_orchestration.store import InvestorOrchestrationStore
 from astock.investor_orchestration.subjects import ResearchSubjectRegistryService
 from astock.investor_orchestration.utils import content_hash
+
+
+@lru_cache(maxsize=32)
+def _verified_object(path: Path, artifact_id: str, object_hash: str) -> None:
+    """Replay a sealed generation once per process and retain only its identity."""
+    from astock.investor_orchestration.full_research import FullResearchRecommendationService
+
+    service = FullResearchRecommendationService(InvestorOrchestrationStore(path))
+    receipt, _ = service.load_and_replay(artifact_id)
+    if receipt.receipt_id != artifact_id:
+        raise ValueError("registered receipt identity mismatch")
+
+
+def _research_content(research: dict[str, Any]) -> dict[str, Any]:
+    clocks = {"as_of", "knowledge_as_of", "receipt_id", "holding_revision", "holding_review_hash"}
+    return {k: v for k, v in research.items() if k not in clocks}
 
 
 class PositionDocumentProjector:
@@ -35,8 +63,7 @@ class PositionDocumentProjector:
     def __init__(self, project_root: Path, subjects: ResearchSubjectRegistryService) -> None:
         self.root = project_root / "user_state" / "position_tracking"
         self.subjects = subjects
-        self._research_snapshot_cache: dict[tuple[str, str], dict[str, object]] = {}
-        self._subject_event_cache: tuple[Any, ...] | None = None
+        self._research_snapshot_cache: dict[tuple[str, ...], dict[str, object]] = {}
 
     def update(self, preflight: InvestorSessionPreflightReceipt) -> dict[str, object]:
         self.root.mkdir(parents=True, exist_ok=True)
@@ -60,7 +87,6 @@ class PositionDocumentProjector:
         )
 
         self._research_snapshot_cache.clear()
-        self._subject_event_cache = None
         active = self._active(preflight, previous)
         store = getattr(self.subjects, "store", None)
         try:
@@ -86,6 +112,7 @@ class PositionDocumentProjector:
                 price_kind=price_kind,
             ),
         )
+        self._enrich_active(active, previous.get("active", {}), preflight)
         watch = [
             {
                 "instrument_id": event.instrument_id,
@@ -193,10 +220,6 @@ class PositionDocumentProjector:
                         preflight,
                         observed_price=observed_price,
                     ),
-                    "current_research": self._formal_research_snapshot(
-                        item.instrument_id, preflight.as_of
-                    )
-                    or prior.get("current_research", {}),
                     "current_market_regime": (
                         preflight.regime.state.value
                         if preflight.regime.available and preflight.regime.state
@@ -207,6 +230,279 @@ class PositionDocumentProjector:
                     "source_revision": item.source_revision,
                 }
         return result
+
+    def _enrich_active(
+        self, active: dict[str, Any], prior: dict[str, Any],
+        preflight: InvestorSessionPreflightReceipt,
+    ) -> None:
+        store = getattr(self.subjects, "store", None)
+        account_counts = Counter(
+            (v["lane"], normalized_instrument(v["instrument_id"])) for v in active.values()
+        )
+        technicals = {}
+        if store and active:
+            from astock.investor_orchestration.scheduled_technicals import latest_holding_technicals
+
+            holdings: dict[tuple[str, str], datetime] = {}
+            for item in active.values():
+                if item["coverage"] == "CHECKED":
+                    instrument = normalized_instrument(item["instrument_id"])
+                    scope = (f"{item['lane']}_HOLDING", instrument)
+                    start = aware_time(item.get("entry_trade_time") or item["first_seen_at"])
+                    holdings[scope] = min(start, holdings.get(scope, start))
+            technicals = latest_holding_technicals(store, as_of=preflight.as_of, holdings=holdings)
+        for key, item in active.items():
+            if item["coverage"] != "CHECKED":
+                continue
+            previous = prior.get(key, {})
+            if previous.get("trade_episode_id") not in {None, item.get("trade_episode_id")}:
+                previous = {}
+            if previous.get("display_name"):
+                item["display_name"] = previous["display_name"]
+            start = aware_time(item.get("entry_trade_time") or item["first_seen_at"])
+            item["current_events"] = {
+                event_id: event for event_id, event in item["current_events"].items()
+                if aware_time(event["available_at"]) >= start
+            }
+            account = item["account_id"]
+            lane = item["lane"]
+            research = self._formal_research_snapshot(
+                item["instrument_id"], preflight.as_of, account=account, lane=lane,
+                start=start,
+            )
+            old_research = previous.get("current_research") or {}
+            if _research_content(research) == _research_content(old_research):
+                research = old_research
+            item["current_research"] = research
+            self._freeze_baseline(item, previous, start, preflight.as_of, research)
+            changes = list(previous.get("conclusion_changes", []))
+            old_core = (old_research.get("investment_thesis"), old_research.get("triggers"))
+            new_core = (research.get("investment_thesis"), research.get("triggers"))
+            if old_research and research and new_core != old_core:
+                changes.append({
+                    "at": research.get("knowledge_as_of") or research["as_of"],
+                    "direction": "核心逻辑调整", "reason": short(new_core[0] or new_core[1]),
+                })
+            if store:
+                domain = f"{item['lane']}_HOLDING"
+                instrument = normalized_instrument(item["instrument_id"])
+                with store.connect() as conn:
+                    self._research_updates(
+                        conn, item, previous, domain, instrument, start, preflight.as_of, changes,
+                        unique_owner=account_counts[(item["lane"], instrument)] == 1,
+                    )
+                    self._calendar(conn, item, instrument, preflight.as_of)
+                self._technical_view(
+                    item, technicals.get((domain, instrument), {}), start, preflight.as_of
+                )
+            item["conclusion_changes"] = sorted(
+                {content_hash(row): row for row in changes}.values(),
+                key=lambda row: aware_time(row["at"]),
+            )[-16:]
+        self._account_values(active, preflight)
+
+    def _freeze_baseline(self, item, prior, start, as_of, research) -> None:
+        scope = (item["account_id"], item["lane"])
+        previous = prior.get("research_baseline")
+        if previous and tuple(prior.get("baseline_scope", ())) == scope:
+            item["research_baseline"] = previous
+            item["baseline_kind"] = prior["baseline_kind"]
+            item["baseline_scope"] = list(scope)
+            return
+        anchor = item["entry_snapshot"]
+        anchor.pop("formal_research", None)
+        entry_research = self._formal_research_snapshot(
+            item["instrument_id"], start, account=scope[0], lane=scope[1],
+            recommended_only=True,
+        )
+        if entry_research and (
+            entry_research.get("recommended") or not item.get("entry_trade_time")
+        ):
+            anchor["formal_research"] = entry_research
+            anchor["research_status"] = "RESEARCHED"
+        if entry_research.get("recommended"):
+            baseline, kind = entry_research, "RECOMMENDATION"
+        elif research:
+            baseline = self._formal_research_snapshot(
+                item["instrument_id"], as_of, account=scope[0], lane=scope[1], start=start,
+                first=True,
+            )
+            kind = "FIRST_ASSESSMENT"
+        else:
+            return
+        if baseline:
+            item.update(research_baseline=baseline, baseline_kind=kind, baseline_scope=list(scope))
+
+    @staticmethod
+    def _research_updates(
+        conn, item, prior, domain, instrument, start, as_of, changes, *, unique_owner: bool
+    ) -> None:
+        # rowid advances only for committed runs. Later activations read just new digests.
+        # Markdown and the projection cache never grant an account or publication write.
+        market, _, symbol = instrument.partition(":")
+        cursor = prior.get("review_cursor", 0)
+        updates = dict(prior.get("dimension_updates", {}))
+        sources = dict(prior.get("dimension_sources", {}))
+        direction = prior.get("baseline_direction")
+        conditions = prior.get("decision_conditions") or []
+        catalyst = prior.get("catalyst_note")
+        rows = conn.execute(
+            "SELECT r.rowid AS cursor,d.payload_json,p.payload_json AS preflight "
+            "FROM scheduled_research_runs r "
+            "JOIN material_change_digests d ON r.run_id=d.run_id "
+            "LEFT JOIN investor_request_receipts p "
+            "ON p.receipt_id=json_extract(r.payload_json,'$.preflight_receipt_id') "
+            "WHERE r.rowid>? AND r.outcome='MATERIAL_CHANGE' "
+            "AND d.domain=? AND d.instrument_id IN (?,?) "
+            "AND julianday(d.as_of) BETWEEN julianday(?) AND julianday(?) "
+            "AND julianday(r.completed_at)<=julianday(?) "
+            "AND d.digest_id IN (SELECT value FROM json_each(r.payload_json,'$.digest_ids')) "
+            "ORDER BY r.rowid,d.digest_id",
+            (cursor, domain, instrument, f"{symbol}.{market}", start.isoformat(), as_of.isoformat(),
+             as_of.isoformat()),
+        )
+        for row in rows:
+            cursor = row["cursor"]
+            if row["preflight"]:
+                side = json.loads(row["preflight"])["context"][item["lane"].lower()]
+                owners = {p["account_id"] for p in side["positions"]
+                          if Decimal(str(p["quantity"])) > 0
+                          and normalized_instrument(p["instrument_id"]) == instrument}
+                if owners != {item["account_id"]}:
+                    continue
+            elif not unique_owner:
+                continue
+            digest = json.loads(row["payload_json"])
+            evidence = digest.get("source_artifact_ids")
+            if not evidence:
+                continue
+            for field, value in (digest.get("dimension_updates") or {}).items():
+                if field == "catalysts":
+                    catalyst = {"at": digest["as_of"], "text": short(value)}
+                else:
+                    updates[field] = short(value)
+                    sources[field] = evidence[:4]
+            new_direction = digest.get("baseline_direction") or direction
+            new_conditions = digest.get("action_conditions") or conditions
+            if new_direction != direction or new_conditions != conditions:
+                if new_direction != "UNCHANGED" or direction or new_conditions != conditions:
+                    changes.append({
+                        "at": digest["as_of"],
+                        "direction": DIRECTIONS.get(new_direction, "触发条件调整"),
+                        "reason": short(digest["change_summary"], 160),
+                    })
+                    del changes[:-16]
+                direction, conditions = new_direction, new_conditions
+        if cursor:
+            item["review_cursor"] = cursor
+        if direction:
+            item["baseline_direction"] = direction
+        if conditions:
+            item["decision_conditions"] = conditions
+        if catalyst and as_of - aware_time(catalyst["at"]) <= timedelta(days=7):
+            item["catalyst_note"] = catalyst
+        item["dimension_updates"] = updates
+        item["dimension_sources"] = sources
+
+    @staticmethod
+    def _calendar(conn, item, instrument, as_of) -> None:
+        market, _, symbol = instrument.partition(":")
+        cutoff = as_of.isoformat()
+        target = conn.execute(
+            "SELECT company_id,display_name FROM continuous_monitor_target WHERE market=? "
+            "AND symbol=? AND julianday(updated_at)<=julianday(?)", (market, symbol, cutoff)
+        ).fetchone()
+        if target:
+            item.setdefault("display_name", target["display_name"])
+        company = target["company_id"] if target else instrument
+        rows = conn.execute(
+            "SELECT * FROM (SELECT c.catalyst_type,c.expected_from,c.expected_to,"
+            "coalesce((SELECT m.evaluated_status FROM catalyst_monitor_index m "
+            "WHERE m.catalyst_id=c.catalyst_id AND julianday(m.as_of)<=julianday(?) "
+            "ORDER BY julianday(m.as_of) DESC,m.monitor_id DESC LIMIT 1),c.status) status "
+            "FROM catalyst_registry_index c WHERE c.company_id IN (?,?) "
+            "AND julianday(c.created_at)<=julianday(?)) "
+            "WHERE (status='EXPECTED' AND julianday(expected_to)>=julianday(?)) "
+            "OR (status='CONFIRMED' AND julianday(expected_to) BETWEEN "
+            "julianday(?) AND julianday(?)) ORDER BY julianday(expected_from),"
+            "catalyst_type LIMIT 16",
+            (cutoff, company, instrument, cutoff, cutoff,
+             (as_of - timedelta(days=7)).isoformat(), cutoff),
+        ).fetchall()
+        item["calendar"] = [
+            f"{short(row['catalyst_type'], 90)} {row['expected_from'][:10]} "
+            f"至 {row['expected_to'][:10]}"
+            + ("（已落地）" if row["status"] == "CONFIRMED" else "（预计）")
+            for row in rows
+        ]
+
+    @staticmethod
+    def _technical_view(item, periods, start, as_of) -> None:
+        summaries = []
+        quotes = []
+        for period, label in (("1d", "日线"), ("60m", "60分钟")):
+            summary = periods.get(period) or {}
+            observed = summary.get("observed_at")
+            status = summary.get("status")
+            if not observed or not start <= aware_time(observed) <= as_of or status == "STALE":
+                if periods:
+                    summaries.append(f"{label}：本周期缺少已核实行情。")
+                continue
+            if status not in {"AVAILABLE", "INSUFFICIENT_HISTORY"}:
+                continue
+            price = summary.get("close")
+            source = short(summary.get("source"), 48)
+            if summary.get("adjustment") == "NONE" and price is not None:
+                quotes.append((aware_time(observed), Decimal(str(price))))
+            parts = [f"{label}（{observed}，{source}），收盘 {price} 元"]
+            if status == "INSUFFICIENT_HISTORY":
+                parts.append("样本不足，趋势待核实")
+            else:
+                for key, title in (("support", "支撑"), ("resistance", "阻力"),
+                                   ("volume_ratio", "量比")):
+                    if summary.get(key) is not None:
+                        parts.append(f"{title} {summary[key]}")
+                for key, title in (("return_over_window", "区间涨跌"),
+                                   ("return_volatility_per_bar", "每根收益波动")):
+                    if summary.get(key) is not None:
+                        parts.append(f"{title} {Decimal(str(summary[key])):.2%}")
+            summaries.append("，".join(parts))
+        if summaries:
+            item["technical_summary"] = summaries
+        if quotes and item.get("market_value") is None:
+            observed, price = max(quotes, key=lambda quote: quote[0])
+            shanghai = ZoneInfo("Asia/Shanghai")
+            if observed.astimezone(shanghai).date() < as_of.astimezone(shanghai).date():
+                item["previous_close"] = {"price": str(price), "at": observed.isoformat()}
+                return
+            item["market_value"] = str(price * Decimal(item["quantity"]))
+            item["price_from_valuation"] = str(price)
+            item["valuation_as_of"] = observed.isoformat()
+
+    @staticmethod
+    def _account_values(active, preflight) -> None:
+        by_account: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for item in active.values():
+            by_account.setdefault((item["lane"], item["account_id"]), []).append(item)
+        for lane in (preflight.context.actual, preflight.context.paper):
+            for account in lane.account_ids:
+                items = by_account.get((lane.lane.value, account), [])
+                cash = lane.cash_by_account.get(account)
+                nav = None
+                if cash is not None and all(item.get("market_value") is not None for item in items):
+                    if not lane.frozen_cash or len(lane.account_ids) == 1:
+                        holdings = sum(Decimal(item["market_value"]) for item in items)
+                        nav = cash + (lane.frozen_cash or 0) + holdings
+                for item in items:
+                    value = item.get("market_value")
+                    if value is None:
+                        continue
+                    if nav and nav > 0:
+                        item["weight"] = f"{Decimal(value) / nav:.2%}"
+                    if item.get("cost_status") == "EXACT" and item.get("average_cost") is not None:
+                        cost = Decimal(item["quantity"]) * Decimal(item["average_cost"])
+                        pnl = Decimal(value) - cost
+                        item["unrealized_pnl"] = f"{pnl:.2f} 元"
 
     def _monitor_plan_text(
         self, preflight: InvestorSessionPreflightReceipt, active: dict[str, Any]
@@ -250,11 +546,8 @@ class PositionDocumentProjector:
         preflight_at = aware_time(preflight.as_of)
         if cutoff > preflight_at:
             raise ValueError("entry snapshot cannot use a future cutoff")
-        research = self._formal_research_snapshot(instrument_id, cutoff)
         same_observation = cutoff == preflight_at
-        if research:
-            research_status = "RESEARCHED"
-        elif same_observation and instrument_id in preflight.context.recommended_instruments:
+        if same_observation and instrument_id in preflight.context.recommended_instruments:
             research_status = "RECOMMENDED"
         elif same_observation and instrument_id in preflight.context.researched_instruments:
             research_status = "RESEARCHED"
@@ -277,69 +570,129 @@ class PositionDocumentProjector:
             ][:5],
             "note": "按可靠成交时点或首次可核实观察时点冻结；不把后来信息倒填进历史。",
         }
-        if research:
-            snapshot["formal_research"] = research
         return snapshot
 
-    def _formal_research_snapshot(self, instrument_id: str, as_of: datetime) -> dict[str, object]:
-        """Project an already-sealed research receipt; never call a provider or model here."""
-
-        cache_key = (normalized_instrument(instrument_id), as_of.isoformat())
-        if cache_key in self._research_snapshot_cache:
-            return deepcopy(self._research_snapshot_cache[cache_key])
+    def _formal_research_snapshot(
+        self, instrument_id: str, as_of: datetime, *, account: str, lane: str,
+        start: datetime | None = None, first: bool = False, recommended_only: bool = False,
+    ) -> dict[str, object]:
+        """Stream eligible sealed receipts in temporal order, with explicit owner and cycle."""
         store = getattr(self.subjects, "store", None)
         if store is None:
-            self._research_snapshot_cache[cache_key] = {}
             return {}
-        try:
-            if self._subject_event_cache is None:
-                self._subject_event_cache = tuple(store.subject_events())
-
-            def same_instrument(event: Any) -> bool:
+        canonical = normalized_instrument(instrument_id)
+        key = (canonical, account, lane, as_of.isoformat(), str(start), str(first),
+               str(recommended_only))
+        if key in self._research_snapshot_cache:
+            return deepcopy(self._research_snapshot_cache[key])
+        market, _, symbol = canonical.partition(":")
+        order = "ASC" if first else "DESC"
+        kinds = ("'RESEARCHED'" if first else "'RECOMMENDED','MONITOR_ENROLLED'"
+                 if recommended_only else "'RECOMMENDED','RESEARCHED','MONITOR_ENROLLED'")
+        known = "max(julianday(e.available_at),julianday(a.created_at))"
+        args = [canonical, f"{symbol}.{market}", as_of.isoformat()]
+        after = ""
+        if start and first:
+            after = f"AND {known}>=julianday(?)"
+            args.append(start.isoformat())
+        sql = (
+            "SELECT e.event_type,e.available_at,e.request_id,a.created_at,a.object_hash,"
+            "a.artifact_id FROM research_subject_events e JOIN artifact_registry a "
+            "ON a.artifact_id=e.artifact_id "
+            f"WHERE e.event_type IN ({kinds}) AND e.instrument_id IN (?,?) "
+            "AND a.type='RecommendationResearchReceipt' AND e.request_id IS NOT NULL "
+            f"AND {known}<=julianday(?) {after} ORDER BY {known} {order},e.event_id"
+        )
+        result: dict[str, object] = {}
+        with store.connect() as connection:
+            for row in connection.execute(sql, args):
+                known_at = max(aware_time(row["available_at"]), aware_time(row["created_at"]))
+                if known_at > as_of or (first and start and known_at < start):
+                    continue
                 try:
-                    return normalized_instrument(str(event.instrument_id)) == cache_key[0]
-                except (AttributeError, TypeError, ValueError):
-                    return False
-
-            candidates = sorted(
-                (
-                    event
-                    for event in self._subject_event_cache
-                    if event.artifact_id
-                    and aware_time(event.available_at) <= as_of
-                    and same_instrument(event)
-                ),
-                key=lambda event: (aware_time(event.available_at), event.event_id),
-                reverse=True,
-            )
-            state = StateStore(store.path)
-            objects = ObjectStore(store.path.parent / "objects" / "sha256")
-            seen: set[str] = set()
-            for event in candidates[:32]:
-                artifact_id = str(event.artifact_id)
-                if artifact_id in seen:
+                    compact = self._verified_research(row, canonical, account, lane, start, as_of)
+                except (OSError, UnicodeError, ValueError, TypeError, StorageError, sqlite3.Error):
                     continue
-                seen.add(artifact_id)
-                record = state.artifact_record(artifact_id)
-                if record is None or record.get("type") != "RecommendationResearchReceipt":
-                    continue
-                raw = json.loads(objects.get_bytes(str(record["object_hash"])))
-                compact = self._compact_research_snapshot(raw, instrument_id, as_of)
                 if compact:
-                    self._research_snapshot_cache[cache_key] = compact
-                    return deepcopy(compact)
-        except (
-            OSError,
-            UnicodeError,
-            ValueError,
-            KeyError,
-            TypeError,
-            StorageError,
-            sqlite3.Error,
+                    result = {**compact, "knowledge_as_of": known_at.isoformat(),
+                              "receipt_id": row["artifact_id"]}
+                    break
+        self._research_snapshot_cache[key] = result
+        return deepcopy(result)
+
+    def _verified_research(self, row, instrument, account, lane, start, as_of) -> dict[str, object]:
+        store = self.subjects.store
+        objects = ObjectStore(store.path.parent / "objects" / "sha256")
+        raw = json.loads(objects.get_bytes(row["object_hash"]))
+        contract = raw.get("request_contract") or {}
+        if (
+            row["artifact_id"] != raw.get("receipt_id")
+            or row["request_id"] != raw.get("request_id")
+            or contract.get("request_id") != row["request_id"]
+            or contract.get("account_id") not in {None, account}
+            or not (raw.get("publication") or {}).get("formal_recommendation_allowed")
         ):
-            pass
-        self._research_snapshot_cache[cache_key] = {}
-        return {}
+            return {}
+        personal = row["event_type"] == "RESEARCHED"
+        source = raw if personal else {**raw, "holding_reviews": []}
+        compact = self._compact_research_snapshot(source, instrument, as_of)
+        if personal:
+            if not compact.get("holding_reviewed") or (start and aware_time(raw["as_of"]) < start):
+                return {}
+            preflight = store.get_preflight_for_request(row["request_id"])
+            if preflight is not None:
+                if preflight.context.aggregate_revision != compact.get("holding_revision"):
+                    return {}
+                owners = {
+                    (pos.account_id, pos.lane.value)
+                    for side in (preflight.context.actual, preflight.context.paper)
+                    for pos in side.positions
+                    if normalized_instrument(pos.instrument_id) == instrument
+                    and pos.quantity > 0 and contract.get("account_id") in {None, pos.account_id}
+                }
+                if owners != {(account, lane)}:
+                    return {}
+            else:
+                return {}
+        elif not compact.get("recommended"):
+            return {}
+        # Existing seal/replay owns hash, DAG, portfolio and publication invariants.
+        _verified_object(store.path, row["artifact_id"], row["object_hash"])
+        if personal:
+            self._attach_plan(compact, instrument, store, objects, aware_time(raw["as_of"]))
+        return compact
+
+    @staticmethod
+    def _attach_plan(compact, instrument, store, objects, cutoff) -> None:
+        """Follow the held account's sealed review to its immutable plan, never the latest plan."""
+        from astock.research.lifecycle_repository import LifecycleRepository
+
+        with store.connect() as conn:
+            row = conn.execute(
+                "SELECT plan_id FROM holding_review_index WHERE object_hash=? AND position_id=?",
+                (compact.get("holding_review_hash"), compact.get("position_id")),
+            ).fetchone()
+        if row is None:
+            return
+        repository = LifecycleRepository(StateStore(store.path), objects)
+        plan = repository.get_plan(row["plan_id"])
+        if plan is None or plan.position_id != compact.get("position_id") or not plan.as_of:
+            return
+        company = plan.company_id.removeprefix("company:")
+        if normalized_instrument(company) not in {instrument, instrument.split(":")[-1]}:
+            return
+        if plan.as_of > cutoff or plan.plan_id != row["plan_id"]:
+            return
+        text = [str(rule["description"]) for rules in (
+            plan.price_rules, plan.fundamental_rules, plan.event_rules
+        ) for rule in rules if rule.get("description")]
+        text.extend(plan.add_conditions + plan.trim_conditions + plan.exit_conditions)
+        text.extend(plan.invalidation_conditions)
+        if text:
+            compact["triggers"] = "；".join(
+                dict.fromkeys(short(condition, 160) for condition in text)
+            )[:960]
+            compact["monitoring_plan_id"] = plan.plan_id
 
     @staticmethod
     def _compact_research_snapshot(
@@ -362,6 +715,19 @@ class PositionDocumentProjector:
         if at.tzinfo is None or at.utcoffset() is None or at > cutoff:
             return {}
 
+        # Bare company IDs are usable only when this sealed receipt binds the identity.
+        identities: dict[str, set[str]] = {}
+        for row in [
+            *payload.get("holding_reviews", []),
+            *(payload.get("portfolio") or {}).get("positions", []),
+        ]:
+            code = row.get("instrument_id")
+            bound = row.get("account_instrument_id") or (
+                row.get("declaration_rule") or {}
+            ).get("instrument_id")
+            if isinstance(code, str) and isinstance(bound, str):
+                identities.setdefault(code, set()).add(normalized_instrument(bound))
+
         def matching(items: object, *, id_key: str = "instrument_id") -> dict[str, Any] | None:
             if not isinstance(items, list):
                 return None
@@ -369,7 +735,11 @@ class PositionDocumentProjector:
                 if not isinstance(item, dict) or not isinstance(item.get(id_key), str):
                     continue
                 try:
-                    if normalized_instrument(str(item[id_key])) == target:
+                    identity = str(item[id_key])
+                    if (
+                        normalized_instrument(identity) == target
+                        or identities.get(identity) == {target}
+                    ):
                         return item
                 except ValueError:
                     continue
@@ -381,10 +751,12 @@ class PositionDocumentProjector:
         governance = matching(payload.get("governance"))
         valuation = matching(payload.get("valuations"))
         ranking = matching(payload.get("candidate_rankings"))
-        if not any((narrative, fundamental, financial, governance, valuation, ranking)):
+        review = matching(payload.get("holding_reviews"))
+        if not any((narrative, fundamental, financial, governance, valuation, ranking, review)):
             return {}
 
         result: dict[str, object] = {"as_of": receipt_as_of}
+        result.update(research_controls(payload, matching, review, narrative))
         if narrative is not None:
             thesis = narrative.get("investment_thesis")
             why_now = narrative.get("why_now")
@@ -416,7 +788,12 @@ class PositionDocumentProjector:
                 risks = industry.get("industry_risks")
                 if isinstance(risks, list) and risks and isinstance(risks[0], str):
                     parts.append(f"主要行业风险：{risks[0]}")
+                dimensions = industry.get("dimensions") or {}
+                for field in ("demand", "pricing", "value_chain_bargaining_power"):
+                    if value := dimensions.get(field):
+                        parts.append(short(value, 100))
                 result["industry"] = "；".join(parts)
+                result["competitors"] = dimensions.get("competition") or competition or ""
                 break
         macro = payload.get("macro")
         if isinstance(macro, dict):
@@ -440,42 +817,24 @@ class PositionDocumentProjector:
             if score is not None:
                 parts.append(f"会计质量评分{score}/100")
             if isinstance(opinion, str) and opinion:
-                parts.append(f"审计意见：{opinion}")
+                labels = {"STANDARD_UNQUALIFIED": "标准无保留意见", "QUALIFIED": "保留意见",
+                          "ADVERSE": "否定意见", "DISCLAIMER": "无法表示意见"}
+                if label := labels.get(opinion, None if opinion.isupper() else opinion):
+                    parts.append(f"审计意见：{label}")
             veto = financial.get("critical_veto")
             if veto is True:
                 reasons = financial.get("critical_veto_reasons")
                 if isinstance(reasons, list) and reasons and isinstance(reasons[0], str):
-                    parts.append(f"存在重大否决项：{reasons[0]}")
+                    reason = reasons[0] if not reasons[0].isupper() else "财务风险审查未通过"
+                    parts.append(f"存在重大否决项：{reason}")
             else:
                 flags = financial.get("red_flags")
                 if isinstance(flags, list) and flags and isinstance(flags[0], str):
-                    parts.append(f"主要关注：{flags[0]}")
+                    flag = flags[0] if not flags[0].isupper() else "财务异常待复核"
+                    parts.append(f"主要关注：{flag}")
             if parts:
                 result["financial_audit"] = "；".join(parts)
-        if governance is not None:
-            parts = []
-            score = governance.get("governance_score")
-            stability = governance.get("management_stability")
-            if score is not None:
-                parts.append(f"治理评分{score}/100")
-            if isinstance(stability, str) and stability:
-                parts.append(f"管理层稳定性：{stability}")
-            flags = (
-                governance.get("critical_veto_reasons")
-                if governance.get("critical_veto") is True
-                else governance.get("red_flags")
-            )
-            if isinstance(flags, list) and flags and isinstance(flags[0], str):
-                prefix = (
-                    "重大治理否决："
-                    if governance.get("critical_veto") is True
-                    else "主要治理关注："
-                )
-                parts.append(prefix + flags[0])
-            if parts:
-                result["governance"] = "；".join(parts)
-        if valuation is not None and valuation.get("current_price") is not None:
-            result["research_price"] = str(valuation["current_price"])
+        result.update(governance_and_valuation(governance, valuation))
         return result
 
     @staticmethod
@@ -626,7 +985,7 @@ class PositionDocumentProjector:
     def _publish(self, state: dict[str, Any]) -> None:
         self._validate_state(state, ready_to_publish=True)
         documents = {
-            "当前持仓.md": self._render_active(state, state["as_of"]),
+            "当前持仓.md": render_active(state, state["as_of"]),
             "已结束交易.md": self._render_closed(state["closed"]),
             "主动跟踪计划.md": state["monitor_plan"],
         }
@@ -643,111 +1002,6 @@ class PositionDocumentProjector:
         except StorageError as exc:
             # Preflight's existing optional-document fallback accepts OSError.
             raise OSError("optional position document write failed") from exc
-
-    @staticmethod
-    def _render_active(state: dict[str, Any], as_of: str) -> str:
-        lines = ["# 当前持仓与观察", "", f"> 最近内容更新：{as_of}", ""]
-        for item in state["active"].values():
-            lane = "实盘" if item["lane"] == "ACTUAL" else "模拟盘"
-            lines += [
-                f"## {item['instrument_id']} · {lane}",
-                f"持有 {item['quantity']} 股；单位成本 {item['average_cost'] or '未知'} 元；"
-                f"首次记录 {item['first_seen_at']}。",
-            ]
-            if item.get("coverage") == "UNAVAILABLE":
-                lines.append("本次未能完整核实该账户，暂保留上次记录；不视为清仓。")
-            if item.get("market_value") is not None:
-                lines.append(
-                    f"已记录持仓市值 {item['market_value']} 元；按该估值折算每股 "
-                    f"{item['price_from_valuation']} 元，时效以原始估值记录为准。"
-                )
-            else:
-                lines.append("当前报价尚未核实；不把成本当作最新市价。")
-            if item.get("entry_trade_time"):
-                label = "实际首次买入" if item.get("entry_time_kind") == "TRADE" else "转入记录"
-                lines.append(
-                    f"{label}：{item['entry_trade_time']}；"
-                    f"记录价格 {item.get('entry_trade_price') or '未知'} 元。"
-                )
-            snapshot = item["entry_snapshot"]
-            if snapshot.get("first_observed_price"):
-                first_price = snapshot["first_observed_price"]
-                first_price_at = snapshot["first_observed_price_as_of"]
-                if snapshot.get("first_observed_price_source") == "TRADE":
-                    lines.append(
-                        f"建仓快照按实际买入成交时点 {first_price_at} 冻结，"
-                        f"成交价每股 {first_price} 元；后续价格和研究不回填这份快照。"
-                    )
-                else:
-                    lines.append(
-                        f"首次记录时按持仓估值折算每股 {first_price} 元（{first_price_at}）；"
-                        "这只是当时可核实的观察价，不冒充实际成交价。"
-                    )
-            else:
-                lines.append("首次记录时没有独立可核实的市价；单位成本仍只作为成本事实保存。")
-            research = {"RECOMMENDED": "已完成推荐研究", "RESEARCHED": "已有研究记录"}
-            lines.append(
-                "首次快照："
-                + research.get(snapshot.get("research_status"), "尚无可核实的完整研究摘要")
-                + "。"
-            )
-            formal = snapshot.get("formal_research")
-            if isinstance(formal, dict):
-                lines.append(f"冻结研究时间：{formal.get('as_of', '未知')}。")
-                if formal.get("research_price") is not None:
-                    lines.append(
-                        f"当次正式研究使用的价格为 {formal['research_price']} 元；"
-                        "该价格对应研究时点，不替代实际成交记录。"
-                    )
-                labels = (
-                    ("investment_thesis", "投资逻辑"),
-                    ("why_now", "时点判断"),
-                    ("fundamental", "基本面"),
-                    ("industry", "行业"),
-                    ("macro", "宏观"),
-                    ("financial_audit", "财务审计"),
-                    ("governance", "治理"),
-                )
-                for field, label in labels:
-                    value = formal.get(field)
-                    if isinstance(value, str) and value:
-                        lines.append(f"{label}：{value}。")
-            current_research = item.get("current_research")
-            if (
-                isinstance(current_research, dict)
-                and current_research
-                and current_research != formal
-            ):
-                lines.append(f"最新复核（{current_research.get('as_of', '时间未核实')}）：")
-                for field, label in (
-                    ("investment_thesis", "投资逻辑"),
-                    ("why_now", "时点判断"),
-                    ("fundamental", "基本面"),
-                    ("industry", "行业"),
-                    ("macro", "宏观"),
-                    ("financial_audit", "财务审计"),
-                    ("governance", "治理"),
-                ):
-                    text = current_research.get(field)
-                    if isinstance(text, str) and text:
-                        lines.append(f"{label}：{text}。")
-            if snapshot.get("material_events"):
-                lines.append("首次关注事项：" + "；".join(snapshot["material_events"]) + "。")
-            if item.get("current_events"):
-                lines.append(
-                    "后续记录事项："
-                    + "；".join(event["summary"] for event in item["current_events"].values())
-                    + "。"
-                )
-            lines.append("")
-        if state["watch"]:
-            lines += ["## 待入场观察", ""] + [
-                f"{item['instrument_id']}：{item['reason'] or '等待更合适的进入条件'}。"
-                for item in state["watch"]
-            ]
-        if len(lines) == 4:
-            lines.append("当前没有已记录的持仓或待入场观察标的。")
-        return "\n".join(lines)
 
     @staticmethod
     def _render_closed(closed: dict[str, Any]) -> str:

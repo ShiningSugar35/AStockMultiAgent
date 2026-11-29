@@ -25,16 +25,24 @@ mixed policies. Cite the exact Evidence excerpt for each proposed, signed, publi
 or observed action. Record executor, affected business, funding source when known, stage and
 falsifier. For a cash receipt, bind the existing validated FACT claim `policy.cash_received`
 for the same issuer, measure and receipt date to its reviewed supporting Evidence. A grant
-announcement, approval or forecast supports its own stage. Leave unknown dates empty.
+announcement, approval or forecast supports its own stage. Leave unknown dates empty. Non-fiscal regulation need not pass through disbursement or cash receipt.
+
+Trace the material channels through the existing `IndustryResearchOutcome.transmission`:
+- Operating effects: demand, orders, capacity, prices, costs, inventory and cash conversion; inspect supplier/channel/approval bottlenecks with `OperatingDependency`.
+- Asset pricing: financing cost, discount rates/risk premia and FX. Opposite signs across these channels may coexist. Unknown lags remain unknown; do not assign a fixed delay.
+- Convert supported hypotheses into `DriverInputValue.verification` bounds, falsifiers and the next review event, preserving Claim/Evidence lineage. State who can execute, who qualifies and which funding conditions apply; document publication, legal effect and observed execution separately.
+- FCFF excludes financing interest; do not deduct the same interest shock in FCFF and again in WACC. For normalized multiples declare matching `normalized_metric_basis` and `valuation_multiple_basis`: parent net income × PE is PARENT_EQUITY; EBITDA × EV/EBITDA is ENTERPRISE and uses the existing equity bridge. Metric semantics stay in the supported assumption note.
+
+Select only relevant audited Skills; expand their linked ArgumentUnits only when the source is needed. Do not add a knowledge or token-telemetry prerequisite to ordinary macro research.
 
 ## Required output contract
 
 - Produce `MacroResearchOutcome` for `macro-regime` and `PolicyRegimeProfile` for `policy-regime`; preserve the admitted task's scope and point-in-time evidence.
-- Set `MACRO_REGIME=true` or `POLICY_REGIME=true` only when authoritative vintage, regime facts, company/industry transmission, scenarios and falsifiers are frozen.
+- Return exactly the readiness keys owned by the frozen task; a market policy task can own no keys. Typed, evidence-bound policy work with explicitly unknown effects is still valid. Set an owned check true only when its corresponding facts, transmission and limits are supported; keep partial company work false and repair the affected branch.
 
 ## Output
 
-Return the registered typed regime artifact IDs, the frozen current/base/upside/downside state, the 2–4 transmission links that matter, next release checkpoints, unresolved conflicts and falsifiers. Keep broad commentary out unless it changes the named industry/company decision.
+Return the registered typed regime artifact IDs, the frozen current/base/upside/downside state, only the transmission links that matter, next release checkpoints, unresolved conflicts and falsifiers. Keep broad commentary out unless it changes the named industry/company decision.
 
 ## Gates and abstention
 

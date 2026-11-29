@@ -16,6 +16,7 @@ from astock.investor_orchestration.models import (
 )
 from astock.investor_orchestration.preflight import InvestorSessionPreflightService
 from astock.investor_orchestration.scheduled import ScheduledResearchService, policy_from_config
+from astock.investor_orchestration.scheduled_input_coverage import ScheduledInputFamily
 from astock.investor_orchestration.scheduled_preparation import ScheduledSourcePreparationService
 from astock.investor_orchestration.store import InvestorOrchestrationStore
 from astock.monitoring.news import GdeltNewsLeadProvider, NewsSearchReceipt
@@ -100,6 +101,7 @@ def _pending(
     tmp_path: Path,
     *,
     window: ScheduledWindow = ScheduledWindow.INTRADAY,
+    wake: datetime | None = None,
 ) -> tuple[InvestorOrchestrationStore, ScheduledRunRequest]:
     store = InvestorOrchestrationStore(tmp_path / "state.sqlite")
     store.initialize()
@@ -109,7 +111,7 @@ def _pending(
     policy = policy_from_config(config)
     scheduler = ScheduledResearchService(store, InvestorSessionPreflightService(store))
     scheduler.register_policy(policy)
-    wake = datetime.now(UTC) - timedelta(minutes=1)
+    wake = wake or datetime.now(UTC) - timedelta(minutes=1)
     binding = ScheduledTaskBinding(
         binding_id="auto-source-binding",
         creation_mode="LOCAL_ONLY",
@@ -125,7 +127,7 @@ def _pending(
     request = ScheduledRunRequest(
         run_id="auto-source-run",
         binding_id=binding.binding_id,
-        schedule_bucket=f"2026-09-09:{window.value}:recorded",
+        schedule_bucket=f"{wake.date()}:{window.value}:recorded",
         window=window,
         domains=tuple(ScheduledDomain),
         requested_at=wake,
@@ -183,7 +185,7 @@ def _service(
         service.audit,
         "verify_registered",
         lambda artifact_id: SimpleNamespace(
-            all_families_checked=True,
+            reviewable=True,
             report_hash=f"hash:{artifact_id}",
             checks=(),
         ),
@@ -191,19 +193,11 @@ def _service(
     return service, news, disclosures, macro, market_calls
 
 
-@pytest.mark.parametrize(
-    ("window", "expected_frequency"),
-    [
-        (ScheduledWindow.PRE_OPEN, Frequency.H1),
-        (ScheduledWindow.INTRADAY, Frequency.M5),
-        (ScheduledWindow.POST_CLOSE, Frequency.H1),
-    ],
-)
+@pytest.mark.parametrize("window", list(ScheduledWindow))
 def test_pending_bucket_automatically_stages_three_domain_five_family_sources(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     window: ScheduledWindow,
-    expected_frequency: Frequency,
 ) -> None:
     store, wake_request = _pending(tmp_path, window=window)
     start = wake_request.requested_at + timedelta(seconds=10)
@@ -229,16 +223,16 @@ def test_pending_bucket_automatically_stages_three_domain_five_family_sources(
             key=lambda item: item[0].value,
         )
     )
-    assert result.logical_external_call_budget == 9
+    assert result.logical_external_call_budget == 12
     assert len(news.calls) == 2
     assert news.calls[0]["symbol"] == "600519"
     assert news.calls[1]["symbol"] == ""
     assert news.calls[0]["names"] != news.calls[1]["names"]
     assert disclosures.calls == 1
     assert macro.calls == 2
-    assert len(market_calls) == 1
+    assert len(market_calls) == 2
     assert result.request.window is window
-    assert market_calls[0][1] is expected_frequency
+    assert [call[1] for call in market_calls] == [Frequency.D1, Frequency.H1]
     checkpoint = store.get_scheduled_checkpoint(
         wake_request.binding_id,
         wake_request.schedule_bucket,
@@ -321,4 +315,102 @@ def test_subject_drift_during_capture_does_not_stage_partial_source_set(
     staged = ScheduledRunRequest.model_validate(checkpoint["request"])
     assert staged.source_coverage_artifact_ids == ()
     assert macro.calls == 2 and len(news.calls) == 2 and disclosures.calls == 1
-    assert len(market_calls) == 1
+    assert len(market_calls) == 2
+
+
+def test_host_nonprice_review_has_zero_market_calls_and_reuses_bucket(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from astock.investor_orchestration.schedule_clock import StateTradingCalendar
+
+    weekend = datetime(2026, 9, 13, 1, tzinfo=UTC)
+    store, request = _pending(tmp_path, wake=weekend)
+    assert not StateTradingCalendar(store).is_trading_day(weekend.date())
+    service, news, disclosures, macro, market = _service(
+        store, monkeypatch, start=request.requested_at + timedelta(seconds=10),
+    )
+    families = tuple(f for f in ScheduledInputFamily if f is not ScheduledInputFamily.MARKET)
+    for _ in range(2):
+        result = service.prepare_pending(
+            request.binding_id, request.schedule_bucket, live=True, families=families,
+            industry_terms=("同业公司", "上游供应商"),
+        )
+    assert market == [] and result.logical_external_call_budget == 0
+    assert len(news.calls) == 2 and disclosures.calls == 1 and macro.calls == 2
+    assert "上游供应商" in news.calls[1]["names"]
+
+
+def test_long_unchecked_holding_backfills_in_order_without_advancing_failed_family(
+    tmp_path, monkeypatch,
+):
+    from astock.investor_orchestration import scheduled_preparation as preparation
+
+    store, wake = _pending(tmp_path)
+    at = wake.requested_at + timedelta(seconds=10)
+    opened = at - timedelta(days=92)
+    service, news, *_ = _service(store, monkeypatch, start=at)
+    monkeypatch.setattr(preparation, "position_trade_history", lambda *_args, **_kwargs: {
+        "actual:XSHG:600519": {"complete": True, "active": {"opened_at": opened.isoformat()}},
+    })
+    market = ScheduledInputFamily
+    families = (market.COMPANY_NEWS, market.INDUSTRY_NEWS)
+    successful_end = opened + timedelta(days=31)
+    report = SimpleNamespace(
+        request=SimpleNamespace(
+            scope=SimpleNamespace(
+                instrument_id="600519.XSHG", company_query=GdeltNewsLeadProvider.query_text(
+                    names=["recorded issuer"], symbol="600519",
+                ), industry_query="archived industry scope",
+            ), interval_end=at, interval_start=opened, family_since={},
+            family_until={market.COMPANY_NEWS: successful_end},
+        ),
+        checks=(
+            SimpleNamespace(family=market.COMPANY_NEWS, status="BOUNDED_LEADS"),
+            SimpleNamespace(family=market.INDUSTRY_NEWS, status="INCOMPLETE"),
+        ),
+    )
+    monkeypatch.setattr(preparation, "recent_source_reports", lambda *_args, **_kwargs: [report])
+    result = service.prepare_pending(wake.binding_id, wake.schedule_bucket, live=True,
+                                     families=families)
+    assert result.interval_start == opened
+    assert [(call["start"], call["end"]) for call in news.calls] == [
+        (successful_end, successful_end + timedelta(days=31)), (opened, successful_end),
+    ]
+
+
+def test_backdated_holding_replays_first_gap_and_changed_source_scope(tmp_path, monkeypatch):
+    from astock.investor_orchestration import scheduled_preparation as preparation
+
+    store, wake = _pending(tmp_path)
+    at = wake.requested_at + timedelta(seconds=10)
+    opened, yesterday = at - timedelta(weeks=3), at - timedelta(days=1)
+    service, news, _, _, _ = _service(store, monkeypatch, start=at)
+    monkeypatch.setattr(preparation, "position_trade_history", lambda *_args, **_kwargs: {
+        "actual:XSHG:600519": {"complete": True, "active": {"opened_at": opened.isoformat()}},
+    })
+    family = ScheduledInputFamily
+    company = GdeltNewsLeadProvider.query_text(names=["recorded issuer"], symbol="600519")
+    old_scope = SimpleNamespace(instrument_id="600519.XSHG", company_query=company,
+                                industry_query="former competitor", policy_families=(("NBS", "A"),))
+    old = SimpleNamespace(
+        request=SimpleNamespace(
+            scope=old_scope, interval_start=opened, interval_end=at - timedelta(minutes=1),
+            family_since={family.COMPANY_NEWS: yesterday}, family_until={},
+        ),
+        checks=[SimpleNamespace(family=f, status="CHECKED") for f in (
+            family.COMPANY_NEWS, family.INDUSTRY_NEWS, family.POLICIES,
+        )],
+    )
+    monkeypatch.setattr(preparation, "recent_source_reports", lambda *_args, **kwargs: [old])
+    result = service.prepare_pending(
+        wake.binding_id, wake.schedule_bucket, live=True,
+        families=(family.COMPANY_NEWS, family.INDUSTRY_NEWS, family.POLICIES),
+        industry_terms=("new supplier",),
+    )
+    assert result.interval_start == opened
+    assert [(x["start"], x["end"]) for x in news.calls] == [(opened, yesterday), (opened, at)]
+    starts, _ = service._source_intervals(
+        wake.binding_id, ("XSHG:600519",), (family.POLICIES,), at,
+        policy_families=(("NBS", "A"), ("NBS", "B")),
+    )
+    assert starts["XSHG:600519"][family.POLICIES] == opened

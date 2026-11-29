@@ -59,6 +59,10 @@ def register_financial_presentation_commands(
         page: Annotated[
             list[int] | None, typer.Option("--page", help="Exact official page number.")
         ] = None,
+        image_page: Annotated[
+            list[int] | None, typer.Option("--image-page", help="Render an explicit PDF page for "
+                                           "shadow visual review (at most two).")
+        ] = None,
         max_pages: Annotated[int, typer.Option(min=1, max=12)] = 8,
         market: Annotated[Market | None, typer.Option(case_sensitive=False)] = None,
         allow_capture: Annotated[bool, typer.Option("--allow-capture")] = False,
@@ -70,7 +74,7 @@ def register_financial_presentation_commands(
                 raise ValueError("as_of must be timezone aware")
             result = _source().context(
                 company_id, date.fromisoformat(period_end), period_type, as_of=timestamp,
-                page_numbers=page, max_pages=max_pages,
+                page_numbers=page, image_pages=image_page, max_pages=max_pages,
                 market=market, allow_uncertified_capture=allow_capture,
             )
         except (OSError, RuntimeError, ValueError, ValidationError) as exc:

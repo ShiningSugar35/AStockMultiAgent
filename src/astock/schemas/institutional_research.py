@@ -896,6 +896,14 @@ class ValuationScenarioAssumption(AStockModel):
     shares_outstanding: Decimal = Field(gt=0)
     normalized_metric: Decimal | None = None
     valuation_multiple: Decimal | None = None
+    # Omitted legacy inputs retain enterprise-value semantics and JSON identity.
+    # Metric names and economic applicability remain evidence-backed Agent work.
+    normalized_metric_basis: Literal["ENTERPRISE", "PARENT_EQUITY"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    valuation_multiple_basis: Literal["ENTERPRISE", "PARENT_EQUITY"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     explicit_equity_value: Decimal | None = None
     assumption_claim_ids: list[str] = Field(default_factory=list)
     assumption_evidence_ids: list[str] = Field(default_factory=list)

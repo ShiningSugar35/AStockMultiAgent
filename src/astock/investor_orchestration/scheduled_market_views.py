@@ -27,6 +27,7 @@ from astock.investor_orchestration.utils import utc_now
 from astock.market_data.quality import _expected_times, cross_validate_batches
 from astock.market_data.storage import CanonicalMarketStore, _canonical_bar
 from astock.providers.eastmoney import EastMoney5mProvider
+from astock.providers.mootdx_fallback import MootdxFallbackProvider
 from astock.providers.sina import Sina5mProvider
 from astock.schemas import (
     AdjustmentMode,
@@ -104,6 +105,36 @@ class _CapturedResponse:
         return self.snapshot
 
 
+class _CapturedMootdx(MootdxFallbackProvider):
+    """Feed the original SDK parser a pinned response without starting its worker."""
+
+    def _capture(self, wire: dict[str, Any]) -> tuple[dict[str, Any], SourceSnapshot, int]:
+        payload = json.loads(self.raw)
+        original = payload.get("request", {})
+        if (
+            payload.get("schema_version") != "mootdx-raw-v1"
+            or payload.get("sdk") != "mootdx" or payload.get("sdk_version") != "0.11.7"
+            or payload.get("transport_sdk") != "tdxpy"
+            or payload.get("transport_sdk_version") != "0.2.7"
+            or payload.get("adjustment_mode") != "NONE"
+            or payload.get("protocol", "STANDARD") != original.get("protocol")
+            or original.get("protocol") not in {"STANDARD", "MAC_COMPAT"}
+            or (original["protocol"] == "MAC_COMPAT"
+                and payload.get("transport_patch") != "astock-mootdx-mac-v1")
+            or any(original.get(k) != wire[k]
+                   for k in ("operation", "symbol", "market", "frequency"))
+            or self.snapshot.source_url != (
+                f"tdx://configured-public-servers/bars/{wire['market']}/{wire['symbol']}"
+            )
+            or not isinstance(payload.get("rows"), list)
+        ):
+            raise ValueError("captured Mootdx response identity differs from its request")
+        return payload, self.snapshot, 0
+
+    raw: bytes
+    snapshot: SourceSnapshot
+
+
 class _CapturedEastMoney(_CapturedResponse, EastMoney5mProvider):
     """Original EastMoney parser over a read-only captured response."""
 
@@ -167,11 +198,14 @@ class ScheduledIntradayViews:
             raise ValueError("intraday cutoff must be timezone-aware and not in the future")
 
     def latest(
-        self, instrument_id: str, frequency: Frequency, *, as_of: datetime
+        self, instrument_id: str, frequency: Frequency, *, as_of: datetime,
+        research_only: bool = False,
     ) -> VerifiedIntradayPrice:
         self._time(as_of)
         market, symbol = self._identity(instrument_id, frequency)
-        parent = self._parent(market, symbol, frequency, as_of, expected_hash=None)
+        parent = self._parent(
+            market, symbol, frequency, as_of, expected_hash=None, research_only=research_only,
+        )
         eligible = [bar for bar in parent.bars if _bar_end(bar) <= as_of]
         if not eligible:
             raise ValueError("no closed intraday bar exists at the requested cutoff")
@@ -180,10 +214,10 @@ class ScheduledIntradayViews:
             f"{_PREFIX}{market.value}:{symbol}:{frequency.value}:"
             f"{parent.manifest['content_hash']}:{bar.observation_id}"
         )
-        return self._price(parent, bar, locator, as_of)
+        return self._price(parent, bar, locator, as_of, research_only=research_only)
 
     def load_many(
-        self, locators: tuple[str, ...], *, as_of: datetime
+        self, locators: tuple[str, ...], *, as_of: datetime, research_only: bool = False
     ) -> dict[str, VerifiedIntradayPrice]:
         self._time(as_of)
         if len(locators) > 256:
@@ -207,14 +241,52 @@ class ScheduledIntradayViews:
             key = tuple(parts[1:5])
             if key not in parents:
                 parents[key] = self._parent(
-                    market, symbol, frequency, as_of, expected_hash=parts[4]
+                    market, symbol, frequency, as_of, expected_hash=parts[4],
+                    research_only=research_only,
                 )
             parent = parents[key]
             matches = [bar for bar in parent.bars if bar.observation_id == parts[5]]
             if len(matches) != 1:
                 raise ValueError("intraday locator does not identify exactly one canonical bar")
-            result[locator] = self._price(parent, matches[0], locator, as_of)
+            result[locator] = self._price(
+                parent, matches[0], locator, as_of, research_only=research_only,
+            )
         return result
+
+    def hourly_tail(
+        self, locator: str, *, as_of: datetime,
+    ) -> tuple[VerifiedIntradayPrice, list[MarketBar], str]:
+        self._time(as_of)
+        _, exchange, symbol, frequency, parent_hash, observation = locator.split(":")
+        if frequency != Frequency.H1.value or not _hex_digest(parent_hash):
+            raise ValueError("hourly technicals need a frozen hourly source")
+        parent = self._parent(
+            Market(exchange), symbol, Frequency.H1, as_of,
+            expected_hash=parent_hash, research_only=True,
+        )
+        eligible = [bar for bar in parent.bars if _bar_end(bar) <= as_of]
+        if not eligible or eligible[-1].observation_id != observation:
+            raise ValueError("hourly technical endpoint differs from its verified locator")
+        # Recheck the bounded canonical tail against the captured primary bytes in one pass.
+        primary = str(parent.manifest["selected_provider"])
+        cutoff = eligible[-21:][0].timestamp
+        raw_by_time = {
+            row.timestamp: row for snapshot, batch in sorted(
+                parent.batches, key=lambda pair: pair[0].available_to_system_at,
+            ) if snapshot.source_id == primary for row in batch.bars if row.timestamp >= cutoff
+        }
+        tail: list[MarketBar] = []
+        for bar in reversed(eligible[-21:]):
+            raw = raw_by_time.get(bar.timestamp)
+            if raw is None:
+                break
+            if _canonical_bar(raw).model_dump(exclude={"created_at"}) != bar.model_dump(
+                exclude={"created_at"}
+            ):
+                raise ValueError("hourly OHLCV history contradicts captured source")
+            tail.append(bar)
+        price = self._price(parent, eligible[-1], locator, as_of, research_only=True)
+        return price, list(reversed(tail)), primary
 
     def _parent(
         self,
@@ -224,6 +296,7 @@ class ScheduledIntradayViews:
         as_of: datetime,
         *,
         expected_hash: str | None,
+        research_only: bool = False,
     ) -> _Parent:
         probe = BarRequest(
             symbol=symbol,
@@ -244,13 +317,17 @@ class ScheduledIntradayViews:
             if frequency is Frequency.M5
             else ReplayQuality.PROVIDER_1H_APPROX
         )
+        research_hourly = research_only and frequency is Frequency.H1
+        providers = {"eastmoney-5m", "sina-5m"}
+        if research_hourly:
+            providers.add(MootdxFallbackProvider.provider_id)
         if (
             manifest.get("schema_version") != "1.4"
             or manifest.get("market") != market.value
             or manifest.get("symbol") != symbol
             or manifest.get("frequency") != frequency.value
             or manifest.get("instrument_type") not in {"STOCK", "ETF"}
-            or manifest.get("selected_provider") not in {"eastmoney-5m", "sina-5m"}
+            or manifest.get("selected_provider") not in providers
             or manifest.get("adjustment_mode") != "NONE"
             or manifest.get("quality_status") != QualityStatus.PASS.value
             or manifest.get("replay_quality") != expected_quality.value
@@ -271,7 +348,7 @@ class ScheduledIntradayViews:
             raise ValueError("intraday canonical files exceed the bounded audit")
         if (
             not isinstance(sources, list)
-            or not 2 <= len(sources) <= _MAX_SOURCES
+            or not (1 if research_hourly else 2) <= len(sources) <= _MAX_SOURCES
             or not all(isinstance(item, str) and item for item in sources)
             or len(sources) != len(set(sources))
         ):
@@ -295,6 +372,12 @@ class ScheduledIntradayViews:
                 "instrument_type": InstrumentType(str(manifest["instrument_type"])),
             }
         )
+        batches, revisions = self._replay_captured_bars(sources, request, as_of, research_hourly)
+        return _Parent(dict(manifest), bars, batches, revisions)
+
+    def _replay_captured_bars(
+        self, sources: list[str], request: BarRequest, as_of: datetime, research_hourly: bool,
+    ) -> tuple[tuple[tuple[SourceSnapshot, MarketDataBatch], ...], dict[str, str]]:
         batches = []
         revisions = {}
         scanned = 0
@@ -320,6 +403,10 @@ class ScheduledIntradayViews:
                 batch = _CapturedEastMoney(snapshot, raw).fetch_bars(request)
             elif snapshot.source_id == Sina5mProvider.provider_id:
                 batch = _CapturedSina(snapshot, raw).fetch_bars(request)
+            elif snapshot.source_id == MootdxFallbackProvider.provider_id and research_hourly:
+                adapter = _CapturedMootdx(self.objects, self.state)
+                adapter.raw, adapter.snapshot = raw, snapshot
+                batch = adapter.fetch_bars(request)
             else:
                 raise ValueError("intraday raw capture has no admitted replay parser")
             # A provider may include the still-forming last bar. Never use it as
@@ -342,11 +429,12 @@ class ScheduledIntradayViews:
             revisions[f"capture-metadata:{identity}"] = content_hash(
                 snapshot.model_dump(mode="json")
             )
-        return _Parent(dict(manifest), bars, tuple(batches), revisions)
+        return tuple(batches), revisions
 
     @staticmethod
     def _price(
-        parent: _Parent, bar: MarketBar, locator: str, as_of: datetime
+        parent: _Parent, bar: MarketBar, locator: str, as_of: datetime, *,
+        research_only: bool = False,
     ) -> VerifiedIntradayPrice:
         manifest = parent.manifest
         close_at = _bar_end(bar)
@@ -376,20 +464,21 @@ class ScheduledIntradayViews:
                 or snapshot.available_to_system_at > previous[0].available_to_system_at
             ):
                 selected[snapshot.source_id] = snapshot, batch, matches[0]
-        if set(selected) != {EastMoney5mProvider.provider_id, Sina5mProvider.provider_id}:
+        if str(manifest["selected_provider"]) not in selected:
+            raise ValueError("intraday canonical bar lacks its captured primary source")
+        if (not research_only or bar.frequency is not Frequency.H1) and set(selected) != {
+            EastMoney5mProvider.provider_id, Sina5mProvider.provider_id,
+        }:
             raise ValueError("intraday target bar lacks two independent captured providers")
         primary = selected[str(manifest["selected_provider"])]
-        secondary = next(
-            value for key, value in selected.items() if key != manifest["selected_provider"]
-        )
         canonical = _canonical_bar(primary[2])
         if canonical.model_dump(exclude={"created_at"}) != bar.model_dump(exclude={"created_at"}):
             raise ValueError("intraday canonical bar no longer matches its captured primary source")
-        quality = cross_validate_batches(primary[1], secondary[1])
-        if quality.quality_status is not QualityStatus.PASS:
-            raise ValueError(
-                "intraday captured sources fail the existing cross-source quality gate"
-            )
+        for provider, secondary in selected.items():
+            if provider != manifest["selected_provider"]:
+                quality = cross_validate_batches(primary[1], secondary[1])
+                if quality.quality_status is not QualityStatus.PASS:
+                    raise ValueError("intraday captured sources fail the cross-source quality gate")
         return VerifiedIntradayPrice(
             locator,
             bar,

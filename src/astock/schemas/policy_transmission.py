@@ -87,7 +87,10 @@ class ObservedLag(BaseModel):
 class TransmissionLink(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     driver: str = Field(min_length=1)
-    outcome: Literal["CAPACITY", "ORDERS", "PRICE", "COST", "INVENTORY", "CASH_FLOW"]
+    outcome: Literal[
+        "CAPACITY", "ORDERS", "PRICE", "COST", "INVENTORY", "CASH_FLOW",
+        "FINANCING_COST", "DISCOUNT_RATE", "EXCHANGE_RATE",
+    ]
     business_scope: str = Field(min_length=1)
     condition: str = Field(min_length=1)
     observation: str = Field(min_length=1)

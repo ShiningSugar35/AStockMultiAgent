@@ -1,0 +1,11 @@
+# Configured identities authorize local inputs when supplied. Presence is checked during import.
+version: local-markdown-v1
+sources:
+  local:champion: 不熬夜睡觉冠军.md
+  local:guli: 谷粒.md
+  local:zhiran: 栀染.md
+max_export_bytes: 8388608
+max_manifest_bytes: 1048576
+max_items: 2048
+max_export_lines: 32768
+max_derived_paragraphs: 8192

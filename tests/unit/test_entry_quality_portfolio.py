@@ -2,10 +2,9 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from decimal import Decimal
-from pathlib import Path
 
 from astock.investor_orchestration.full_research import FullResearchRecommendationService
-from astock.paper_trading.operation import load_paper_trading_rules
+from astock.investor_orchestration.models import InvestorRequestEnvelope
 from astock.schemas.entry_quality import EntryQualityState
 from astock.schemas.full_research import (
     CandidateRankingEntry,
@@ -92,26 +91,36 @@ def _valuation() -> RecommendationValuationSnapshot:
 
 
 def test_entry_quality_only_scales_already_eligible_initial_weight() -> None:
-    rules = load_paper_trading_rules(
-        Path(__file__).resolve().parents[2] / "configs" / "paper_trading_rules.yaml"
+    service = FullResearchRecommendationService()
+    request = InvestorRequestEnvelope.model_validate(
+        {
+            "request_id": "entry-quality-sizing",
+            "idempotency_key": "entry-quality-sizing",
+            "question_time": datetime(2026, 9, 11, 1, tzinfo=UTC),
+            "user_timezone": "Asia/Shanghai",
+            "raw_text": "本金100万元，推荐股票",
+            "normalized_intent": "FULL_RESEARCH_RECOMMENDATION",
+            "side_effect": "READ",
+        }
     )
-    valuations = {INSTRUMENT_ID: _valuation()}
-    base_positions, extended_positions = (
-        FullResearchRecommendationService._build_positions(
-            capital=Decimal("1000000"),
-            eligible=(_candidate(state),),
-            valuations=valuations,
-            max_single=Decimal("0.25"),
-            max_industry=Decimal("0.40"),
-            rules=rules,
-            as_of=datetime(2026, 9, 11, 1, tzinfo=UTC),
-            transaction_cost_rate=Decimal("0"),
-            slippage_rate=Decimal("0"),
-            entry_quality_multipliers={"EXTENDED": Decimal("0.50")},
-        )[0]
+    contract = service.request_contract(request)
+    valuation = _valuation()
+    base, extended = (
+        service.build_portfolio(contract, [_candidate(state)], [valuation]).positions[0]
         for state in (None, EntryQualityState.EXTENDED)
     )
 
-    assert base_positions[0].target_weight == Decimal("0.25")
-    assert extended_positions[0].target_weight == Decimal("0.125")
-    assert extended_positions[0].target_weight < base_positions[0].target_weight
+    assert base.sizing is not None and extended.sizing is not None
+    assert base.sizing.budget_before_rounding == 250000
+    assert extended.sizing.budget_before_rounding == 125000
+    assert (base.target_shares, extended.target_shares) == (24900, 12400)
+    assert (base.target_amount, extended.target_amount) == (249498, 124248)
+    assert (base.target_weight, extended.target_weight) == (
+        Decimal("0.249498"), Decimal("0.124248"),
+    )
+
+    watch = _candidate(EntryQualityState.ATTRACTIVE_DISLOCATION).model_copy(
+        update={"eligible": False, "rejection_reasons": ("COMMITTEE_WATCH",)}
+    )
+    excluded = service.build_portfolio(contract, [watch], [valuation])
+    assert not excluded.positions and excluded.cash == 1000000

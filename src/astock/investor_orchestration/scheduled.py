@@ -13,6 +13,7 @@ from astock.investor_orchestration.models import (
     CapabilityCoverageReceipt,
     DisclosureLevel,
     InvestorRequestEnvelope,
+    InvestorSessionPreflightReceipt,
     MaterialChangeDigest,
     RequestIntent,
     ScheduledActionPolicy,
@@ -33,6 +34,7 @@ from astock.investor_orchestration.preflight import InvestorSessionPreflightServ
 from astock.investor_orchestration.scheduled_context import minimal_analysis_context
 from astock.investor_orchestration.scheduled_input_coverage import (
     ScheduledInputAuditPolicy,
+    ScheduledInputCoverageReport,
     ScheduledInputCoverageService,
     ScheduledRunSourceCoverage,
     load_input_audit_policy,
@@ -621,9 +623,57 @@ class ScheduledResearchService:
             if not capability_coverage.semantic_coverage_complete:
                 degradation_reasons.append("SEMANTIC_CAPABILITY_COVERAGE_UNAVAILABLE")
         degradation_reasons.extend(source_coverage.degradation_reasons)
+        digests = self._analyze_reviewable_subjects(
+            request, policy, preflight, selected_subjects, source_coverage, degradation_reasons,
+        )
+        if (not digests and source_coverage.verified_subject_count
+                and source_coverage.checked_through is None):
+            degradation_reasons.append("INCOMPLETE_SOURCE_CHECK_CANNOT_PROVE_NO_CHANGE")
+        if not degradation_reasons and source_coverage.all_families_checked:
+            paper_replay_ids = self._replay_confirmed_paper_orders(
+                policy=policy,
+                request=request,
+                preflight=preflight,
+                degradation_reasons=degradation_reasons,
+            )
+        receipt = self._persist_completed_run(
+            request,
+            request_fingerprint,
+            policy,
+            preflight,
+            digests,
+            paper_replay_ids,
+            degradation_reasons,
+            capability_receipt_id,
+            source_coverage,
+        )
+        self._resume_notification(request, receipt, policy)
+        if receipt.outcome in {
+            ScheduledRunOutcome.MATERIAL_CHANGE, ScheduledRunOutcome.NO_MATERIAL_CHANGE,
+        } and not preflight.context.empty_holdings:
+            # Read canonical holdings again after the digest/receipt transaction. The original
+            # preflight and the economic ledger remain immutable; rendering is best effort.
+            from contextlib import suppress
+            from sqlite3 import Error as SQLiteError
+
+            with suppress(ValueError, OSError, SQLiteError):
+                self.preflight_service.build(investor_request.model_copy(update={
+                    "request_id": f"holding-view:{receipt.receipt_id}",
+                    "decision_time": receipt.completed_at,
+                }))
+        return receipt
+
+    def _analyze_reviewable_subjects(
+        self, request: ScheduledRunRequest, policy: ScheduledResearchPolicy,
+        preflight: InvestorSessionPreflightReceipt,
+        selected_subjects: Mapping[ScheduledDomain, tuple[str, ...]],
+        source_coverage: ScheduledRunSourceCoverage, degradation_reasons: list[str],
+    ) -> list[MaterialChangeDigest]:
         semantic_digests = self._registered_semantic_digests(
             request,
-            selected_subjects,
+            source_coverage.reviewable_bindings if source_coverage.report_ids else tuple(
+                (d, normalized_instrument(i)) for d, ids in selected_subjects.items() for i in ids
+            ),
             degradation_reasons,
         )
         digests: list[MaterialChangeDigest] = []
@@ -633,7 +683,7 @@ class ScheduledResearchService:
                 digests.append(digest)
         else:
             for domain in request.domains:
-                selected = subjects.get(domain, ())
+                selected = selected_subjects.get(domain, ())
                 if len(selected) > policy.max_subjects_per_run:
                     degradation_reasons.append("SUBJECT_COVERAGE_TRUNCATED")
                 for instrument_id in selected[: policy.max_subjects_per_run]:
@@ -669,26 +719,7 @@ class ScheduledResearchService:
                         )
                     self._enforce_domain_action(policy, digest)
                     digests.append(digest)
-        if not degradation_reasons:
-            paper_replay_ids = self._replay_confirmed_paper_orders(
-                policy=policy,
-                request=request,
-                preflight=preflight,
-                degradation_reasons=degradation_reasons,
-            )
-        receipt = self._persist_completed_run(
-            request,
-            request_fingerprint,
-            policy,
-            preflight,
-            digests,
-            paper_replay_ids,
-            degradation_reasons,
-            capability_receipt_id,
-            source_coverage,
-        )
-        self._resume_notification(request, receipt, policy)
-        return receipt
+        return digests
 
     def _reuse_session_briefs(self, request, preflight, subjects, policy):
         """Consume canonical monitor state in this run, without another timer/sink."""
@@ -819,16 +850,12 @@ class ScheduledResearchService:
     def _registered_semantic_digests(
         self,
         request: ScheduledRunRequest,
-        subjects: Mapping[ScheduledDomain, tuple[str, ...]],
+        reviewable_subjects: tuple[tuple[ScheduledDomain, str], ...],
         degradation_reasons: list[str],
     ) -> tuple[MaterialChangeDigest, ...] | None:
         if request.semantic_capability_receipt_id is None:
             return None
-        expected = {
-            (domain, normalized_instrument(instrument_id))
-            for domain in request.domains
-            for instrument_id in subjects.get(domain, ())
-        }
+        expected = set(reviewable_subjects)
         if not request.semantic_result_artifact_ids:
             for domain, instrument_id in sorted(
                 expected, key=lambda item: (item[0].value, item[1])
@@ -865,7 +892,11 @@ class ScheduledResearchService:
             if key not in expected or key in seen:
                 raise ValueError("scheduled semantic result has an unexpected or duplicate subject")
             evidence = set(result.evidence_artifact_ids)
-            if not evidence or not evidence.issubset(source_reports):
+            transition_ids = {
+                ref for ref in evidence if ref.startswith("PortfolioTransitionReport:")
+            }
+            if (not evidence - transition_ids or not (evidence - transition_ids) <= source_reports
+                    or len(transition_ids) > 1 or (transition_ids and not result.material_change)):
                 raise ValueError(
                     "scheduled semantic result is not grounded in frozen source reports"
                 )
@@ -891,6 +922,11 @@ class ScheduledResearchService:
                 raise ValueError(
                     "scheduled semantic digest does not match its authenticated result"
                 )
+            if transition_ids != {
+                ref for ref in digest.source_artifact_ids
+                if ref.startswith("PortfolioTransitionReport:")
+            }:
+                raise ValueError("scheduled transition must belong to the signed subject digest")
             digests.append(digest)
         for domain, instrument_id in sorted(
             expected - seen, key=lambda item: (item[0].value, item[1])
@@ -912,7 +948,15 @@ class ScheduledResearchService:
         capability_receipt_id: str | None,
         source_coverage: ScheduledRunSourceCoverage,
     ) -> ScheduledRunReceipt:
-        if degradation_reasons:
+        # Partial source reports permit independently verified subjects to finish. Integrity,
+        # semantic-capability and permission failures still invalidate the attempted run.
+        from astock.investor_orchestration.scheduled_technicals import only_source_gaps
+
+        partial_sources = (
+            bool(request.semantic_capability_receipt_id and source_coverage.verified_subject_count)
+            and bool(digests) and only_source_gaps(degradation_reasons)
+        )
+        if degradation_reasons and not partial_sources:
             return self._persist_degraded_attempt(
                 request=request,
                 request_fingerprint=request_fingerprint,
@@ -954,12 +998,13 @@ class ScheduledResearchService:
                 "digest_ids": tuple(digest.digest_id for digest in digests),
                 "watchlist_revision_ids": tuple(revision.revision_id for revision in revisions),
                 "paper_replay_ids": paper_replay_ids,
-                "degradation_reasons": (),
+                "degradation_reasons": tuple(degradation_reasons),
                 "notification_required": bool(notify),
                 "notification_reason": "MATERIAL_ACTUAL_OR_PAPER_HOLDING_CHANGE"
                 if notify
                 else None,
-                "next_watermark": self._next_watermark(preflight),
+                "next_watermark": (source_coverage.checked_through.isoformat()
+                                   if source_coverage.checked_through else None),
                 "economic_write_count": 0,
                 "completed_at": utc_now(),
             }
@@ -980,7 +1025,7 @@ class ScheduledResearchService:
                 job_status="SUCCEEDED",
             )
             if notify:
-                self._publish_notification(request, notify)
+                self._publish_notification(request, notify, preflight)
         return receipt
 
     def _pending_attempt(
@@ -1131,7 +1176,13 @@ class ScheduledResearchService:
                         digests.append(digest)
             if not digests:
                 raise ValueError("undelivered notification has no verified message content")
-            self._publish_notification(request, digests)
+            frozen = self.store.get_preflight_for_request(f"scheduled:{request.run_id}")
+            self._publish_notification(
+                request, digests,
+                frozen if (frozen and frozen.receipt_id == receipt.preflight_receipt_id
+                           and RegisteredOutputVerifier(self.store).authenticated_preflight(frozen))
+                else None,
+            )
         if self.notification_sink is not None:
             self.outbox.deliver(key, self.notification_sink)
 
@@ -1288,17 +1339,157 @@ class ScheduledResearchService:
             return digest.severity == "CRITICAL"
         return False
 
+    def _notification_statements(
+        self, request: ScheduledRunRequest, digest: MaterialChangeDigest,
+        preflight: InvestorSessionPreflightReceipt | None,
+    ) -> tuple[str, ...]:
+        from contextlib import suppress
+
+        from astock.core.errors import AStockError
+
+        identity = normalized_instrument(digest.instrument_id)
+        statements = []
+        if (preflight is not None and preflight.as_of >= digest.as_of
+                and preflight.request_id == f"scheduled:{digest.run_id}"):
+            statements.extend(
+                event.summary for event in preflight.context.material_events
+                if event.event_id in digest.source_artifact_ids and event.instrument_id
+                and normalized_instrument(event.instrument_id) == identity
+                and event.available_at <= digest.as_of
+            )
+        report_ids = set(request.source_coverage_artifact_ids).intersection(
+            digest.source_artifact_ids
+        )
+        for ref in sorted(report_ids):
+            with suppress(AStockError, OSError, ValueError):
+                record = self.source_audit.state.artifact_record(ref)
+                if record is None or record["type"] != "ScheduledInputCoverageReport":
+                    continue
+                report = ScheduledInputCoverageReport.model_validate_json(
+                    self.source_audit.objects.get_bytes(record["object_hash"])
+                )
+                if (report.artifact_id == ref and report.report_hash == content_hash({
+                        "request": report.request, "policy": report.policy, "checks": report.checks,
+                        "all_families_checked": report.all_families_checked,
+                    }) and report.request.run_id == digest.run_id
+                        and report.request.domain == digest.domain
+                        and report.request.as_of == digest.as_of
+                        and normalized_instrument(report.request.scope.instrument_id) == identity):
+                    statements.extend(
+                        title for check in report.checks
+                        if check.status in {"CHECKED", "BOUNDED_LEADS"}
+                        for _, title, _ in check.incremental_items
+                    )
+        return tuple(dict.fromkeys(statements))
+
     @staticmethod
-    def _next_watermark(preflight: Any) -> str:
-        if not preflight.context.material_events:
-            return preflight.as_of.isoformat()
-        return max(event.available_at for event in preflight.context.material_events).isoformat()
+    def _notification_summary(summary: str, statements: tuple[str, ...]) -> str:
+        """Only project source statements; unbound reasoning stays in the full research digest."""
+        from astock.research.presentation import audit_public_answer
+
+        if not statements:
+            return "持仓依据出现变化"
+        source = "\n".join(statements)
+        clauses = (part.strip() for part in summary.replace("；", "。").split("。"))
+        # Prefer the evidence selected by the analyst, then the first usable original finding.
+        for statement in (*dict.fromkeys(part for part in clauses if part), *statements):
+            if audit_public_answer(
+                statement, source_text=source, source_statements=statements,
+            ).safe_to_send:
+                return f"来源记载“{statement}”"
+        return "持仓依据出现变化"
+
+    @staticmethod
+    def _holding_account(
+        digest: MaterialChangeDigest, preflight: InvestorSessionPreflightReceipt | None,
+        revisions: Mapping[str, str],
+    ) -> str | None:
+        if (preflight is None or preflight.request_id != f"scheduled:{digest.run_id}"
+                or preflight.as_of != digest.as_of or digest.domain is ScheduledDomain.WATCHLIST):
+            return None
+        lane = (preflight.context.actual if digest.domain is ScheduledDomain.ACTUAL_HOLDING
+                else preflight.context.paper)
+        if lane.audit_status != "PASS" or lane.source_revision != revisions.get(
+            lane.lane.value.lower()
+        ):
+            return None
+        identity = normalized_instrument(digest.instrument_id)
+        owners = {position.account_id for position in lane.positions if position.quantity > 0
+                  and normalized_instrument(position.instrument_id) == identity}
+        return next(iter(owners)) if len(owners) == 1 else None
+
+    def _quantity_advice(
+        self, digest: MaterialChangeDigest, revisions: Mapping[str, str],
+        preflight: InvestorSessionPreflightReceipt | None,
+    ) -> str:
+        """Project only the existing lot/fee/settlement-checked transition for this review."""
+        from astock.schemas.portfolio_decision import (
+            PortfolioTransitionReport,
+            PortfolioTransitionRequest,
+        )
+
+        refs = [ref for ref in digest.source_artifact_ids
+                if ref.startswith("PortfolioTransitionReport:")]
+        if not refs or digest.action not in {"ADD_REVIEW", "TRIM_REVIEW", "EXIT_REVIEW"}:
+            return ""
+        if len(refs) != 1 or digest.domain is ScheduledDomain.WATCHLIST:
+            raise ValueError("a holding adjustment requires one exact transition report")
+        state, objects = self.source_audit.state, self.source_audit.objects
+        record = state.artifact_record(refs[0])
+        if record is None or record["type"] != "PortfolioTransitionReport":
+            raise ValueError("scheduled quantity source is unregistered")
+        report = PortfolioTransitionReport.model_validate_json(
+            objects.get_bytes(record["object_hash"])
+        )
+        if (refs[0] != f"PortfolioTransitionReport:{report.report_id}"
+                or sorted(record["input_hashes"]) != report.source_object_hashes
+                or report.as_of != digest.as_of):
+            raise ValueError("scheduled transition does not match its frozen inputs or time")
+        inputs = [i for i in report.source_artifact_ids
+                  if i.startswith("PortfolioTransitionRequest:")]
+        if len(inputs) != 1:
+            raise ValueError("scheduled transition is missing its frozen request")
+        parent = state.artifact_record(inputs[0])
+        if (parent is None or parent["type"] != "PortfolioTransitionRequest"
+                or parent["object_hash"] not in report.source_object_hashes):
+            raise ValueError("scheduled transition request lineage changed")
+        original = PortfolioTransitionRequest.model_validate_json(
+            objects.get_bytes(parent["object_hash"])
+        )
+        lane = "ACTUAL" if digest.domain is ScheduledDomain.ACTUAL_HOLDING else "PAPER"
+        if original.implementation_lane != lane or original.intent.as_of != report.as_of:
+            raise ValueError("scheduled transition belongs to another portfolio lane or time")
+        projected = report.implementation_assessment
+        owner = self._holding_account(digest, preflight, revisions)
+        if (owner is None or original.implementation_account_id != owner
+                or projected is None or projected.status != "RESEARCH_PROJECTED"
+                or not projected.account_revision
+                or projected.account_revision != revisions.get(lane.lower())):
+            return ""
+        identity = normalized_instrument(digest.instrument_id)
+        band = next((b for b in report.target_bands if b.instrument_id == identity), None)
+        symbol = identity.split(":")[-1]
+        target = projected.projected_quantities.get(symbol)
+        weight = projected.projected_weights.get(symbol)
+        if band is None or band.current_quantity is None or target is None or weight is None:
+            return ""
+        change = target - band.current_quantity
+        if (not change or (abs(change) % 100 and target != 0)
+                or (digest.action == "ADD_REVIEW") != (change > 0)
+                or (digest.action == "EXIT_REVIEW") != (target == 0)):
+            return ""
+        verb = "加仓" if change > 0 else "减仓" if target else "清仓卖出"
+        return f"；建议{verb}{abs(change)}股，调整后目标仓位{weight:.2%}"
 
     def _publish_notification(
         self,
         request: ScheduledRunRequest,
         digests: Sequence[MaterialChangeDigest],
+        preflight: InvestorSessionPreflightReceipt | None,
     ) -> None:
+        from contextlib import suppress
+
+        from astock.core.errors import AStockError
         from astock.research.presentation import audit_public_answer
         from astock.research.public_polish import polish_public_text
 
@@ -1312,12 +1503,28 @@ class ScheduledResearchService:
             "EXIT_REVIEW": "复核退出条件",
             "REMOVE": "移出观察",
         }
-        lines = [
-            f"{digest.instrument_id}：{digest.change_summary}；建议：{action_labels[digest.action]}"
-            for digest in digests
-        ]
+        revisions = (CanonicalStateProjectionReader(self.store).revision_vector() if any(
+            ref.startswith("PortfolioTransitionReport:")
+            for digest in digests for ref in digest.source_artifact_ids
+        ) else {})
+        lines = []
+        fact_sources = []
+        for digest in digests:
+            quantities = ""
+            with suppress(AStockError, OSError, ValueError):
+                quantities = self._quantity_advice(digest, revisions, preflight)
+            advice = quantities or f"；建议：{action_labels[digest.action]}"
+            statements = self._notification_statements(request, digest, preflight)
+            summary = self._notification_summary(digest.change_summary, statements)
+            domain = "正式持仓" if digest.domain is ScheduledDomain.ACTUAL_HOLDING else "模拟持仓"
+            direction = {
+                "BULLISH": "，原持仓依据增强", "UNCHANGED": "，原持仓依据维持",
+                "BEARISH": "，原持仓依据减弱",
+            }.get(digest.baseline_direction or "", "")
+            lines.append(f"{domain} {digest.instrument_id}：{summary}{direction}{advice}")
+            fact_sources.extend((digest.instrument_id, *statements, direction, advice))
         body = polish_public_text("\n".join(lines), explain_terms=False).text
-        audit = audit_public_answer(body, source_text=body)
+        audit = audit_public_answer(body, source_text="\n".join(fact_sources))
         if not audit.safe_to_send:
             raise ValueError("notification public-content audit failed")
         self.outbox.publish(
@@ -1376,6 +1583,18 @@ class ScheduledResearchService:
                 else "BLOCKED_MANUAL",
             )
         return receipt
+
+
+def config_in_registered_order(
+    config: Mapping[str, Any], policy: ScheduledResearchPolicy,
+) -> dict[str, Any]:
+    """Use the registered tie-break order for ticking and verifying the same host configuration."""
+    ordered = dict(config)
+    for section, members in (("domains", policy.domains), ("windows", policy.windows)):
+        values = config[section]
+        first = {member.value: values[member.value] for member in members if member.value in values}
+        ordered[section] = {**first, **values}
+    return ordered
 
 
 def policy_from_config(

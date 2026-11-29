@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -20,7 +21,9 @@ from astock.external_accounts import ExternalAccountRepository
 from astock.financial_integrity import FinancialIntegrityService
 from astock.investor_orchestration.account_operations import ExternalAccountOperationReceiptService
 from astock.investor_orchestration.capabilities import CapabilityExecutionResult, CapabilityHandler
+from astock.investor_orchestration.full_research import FullResearchRecommendationService
 from astock.investor_orchestration.models import (
+    CapabilityCoverageReceipt,
     DatePrecision,
     InvestorRequestEnvelope,
     MarketRegimeFeatureSnapshot,
@@ -35,6 +38,7 @@ from astock.investor_orchestration.store import InvestorOrchestrationStore
 from astock.investor_orchestration.subjects import ResearchSubjectRegistryService
 from astock.market_data.reference import MarketReferenceService
 from astock.market_data.reference_storage import ReferenceParquetStore
+from astock.portfolio.service import PortfolioService, _History
 from astock.research import (
     PositionLifecycleService,
     ResearchCoreService,
@@ -166,6 +170,7 @@ class RecordedBank:
     objects: ObjectStore
     question_time: datetime
     handlers: dict[str, CapabilityHandler]
+    portfolio_history: Callable[..., _History]
 
 
 def _register_model(
@@ -662,7 +667,9 @@ def _complete_company_team(
     return output_ids
 
 
-def _portfolio_report(root: Path, state: StateStore, objects: ObjectStore) -> str:
+def _portfolio_report(
+    root: Path, state: StateStore, objects: ObjectStore,
+) -> tuple[str, Callable[..., _History]]:
     from astock.committee.config import load_committee_rules
 
     reference = MarketReferenceService(
@@ -705,7 +712,7 @@ def _portfolio_report(root: Path, state: StateStore, objects: ObjectStore) -> st
             minimum_common_sessions=60,
         )
     )
-    return f"PortfolioAnalysisReport:{report.report_id}"
+    return f"PortfolioAnalysisReport:{report.report_id}", service._history
 
 
 def _recorded_etf_metrics(state: StateStore, objects: ObjectStore) -> str:
@@ -1646,7 +1653,9 @@ def _build_economic_bank(root: Path) -> RecordedBank:
     handlers = dict(bank.handlers)
     handlers["EXTERNAL_ACCOUNT"] = _external_account_handler(bank, repository, seeded)
     handlers["PAPER"] = paper_handler
-    return RecordedBank(bank.store, bank.state, bank.objects, question_time, handlers)
+    return RecordedBank(
+        bank.store, bank.state, bank.objects, question_time, handlers, bank.portfolio_history,
+    )
 
 
 def _build_recorded_bank(root: Path) -> RecordedBank:
@@ -1766,7 +1775,7 @@ def _build_recorded_bank(root: Path) -> RecordedBank:
         current_market_id=current_market_id,
         decision_context_id=company_research_id,
     )
-    portfolio_id = _portfolio_report(root, state, objects)
+    portfolio_id, portfolio_history = _portfolio_report(root, state, objects)
     committee_id = _committee_protocol(
         state,
         objects,
@@ -1818,7 +1827,7 @@ def _build_recorded_bank(root: Path) -> RecordedBank:
     # Freeze the user request only after every recorded research artifact exists.
     # This keeps the fixture PIT-causal instead of creating evidence after the decision cutoff.
     question_time = datetime.now(UTC)
-    return RecordedBank(store, state, objects, question_time, handlers)
+    return RecordedBank(store, state, objects, question_time, handlers, portfolio_history)
 
 
 @pytest.fixture(scope="module")
@@ -1846,7 +1855,10 @@ READ_SCENARIO_IDS = (
 def test_recorded_read_scenarios_run_through_real_registered_domains(
     recorded_bank: RecordedBank,
     scenario_id: int,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Preserve the same recorded price boundary through final funded-weight risk evaluation.
+    monkeypatch.setattr(PortfolioService, "_history", staticmethod(recorded_bank.portfolio_history))
     orchestration = InvestorOrchestrationService(recorded_bank.store)
     runner = ScenarioContractRunner.from_path(
         orchestration,
@@ -1866,16 +1878,31 @@ def test_recorded_read_scenarios_run_through_real_registered_domains(
         idempotency_key=f"business-e2e-{scenario_id}",
     )
     result = runner.run(scenario_id, request, handlers=recorded_bank.handlers)
-    # Scenario 36 asks for a multi-stock allocation, while this recorded bank
-    # certifies only one company. Capability coverage alone must NOT certify
-    # a current broad recommendation requiring at least three eligible names.
+    assert result.failures == ()
+    assert not result.answer.degraded
     if scenario_id == 36:
-        assert result.failures == ("ANSWER_NOT_CERTIFIED",)
-        assert result.answer.degraded
-        assert result.answer.degradation_reason
-    else:
-        assert result.failures == ()
-        assert not result.answer.degraded
+        with recorded_bank.store.connect() as connection:
+            row = connection.execute(
+                "SELECT payload_json FROM capability_coverage_receipts WHERE receipt_id=?",
+                (result.evidence["coverage_receipt_id"],),
+            ).fetchone()
+        assert row is not None
+        coverage = CapabilityCoverageReceipt.model_validate_json(row[0])
+        gate, = [r for r in coverage.records if r.capability_id == "FULL_RESEARCH_GATE"]
+        receipt_id, = gate.artifact_ids
+        service = FullResearchRecommendationService(recorded_bank.store)
+        frozen, replay = service.load_and_replay(receipt_id)
+        assert replay["status"] == "PASS" and frozen.request_id == request.request_id
+        assert frozen.request_contract.portfolio_assumptions.capital_source == "CURRENT_USER"
+        assert frozen.portfolio.capital == frozen.portfolio.cash == 100000
+        assert frozen.portfolio.cash_weight == 1 and not frozen.portfolio.positions
+        assert not frozen.execution_plans and not result.answer.actions
+        assert "COMMITTEE_WATCH" in frozen.rejected_candidates[COMPANY]
+        assert "LIQUIDITY_EVIDENCE_UNAVAILABLE" in frozen.rejected_candidates[COMPANY]
+        assert frozen.risk_audit.status == "PASS" and frozen.publication.status == "PUBLISH"
+        assert frozen.publication.formal_recommendation_allowed
+        assert not frozen.publication.instant_trade_parameters_allowed
+        assert "保留现金100000元" in result.answer.conclusion
     assert result.coverage_complete
     assert result.required_capability_coverage == 1.0
     assert result.prohibited_call_count == 0
@@ -2068,7 +2095,9 @@ def _assert_economic_postcondition(
 def test_recorded_economic_scenarios_preserve_lane_and_operation_contracts(
     economic_bank: RecordedBank,
     scenario_id: int,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(PortfolioService, "_history", staticmethod(economic_bank.portfolio_history))
     orchestration = InvestorOrchestrationService(economic_bank.store)
     runner = ScenarioContractRunner.from_path(
         orchestration,

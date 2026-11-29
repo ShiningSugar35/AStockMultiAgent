@@ -115,9 +115,7 @@ class RecommendationFulfillmentService:
                 next_action="REBUILD_CURRENT_RECOMMENDATION_RECEIPT",
             )
         immediate, conditional = self._actionability(receipt)
-        # The breadth quota is a current-buildability contract. A stale quote or
-        # an untriggered conditional entry remains useful to the watch section, but
-        # must not make a 3–5 name request look satisfied.
+        # Stale quotes and conditional entries remain watch items.
         actionable = immediate
         researched = tuple(sorted(receipt.candidate_universe))
         researched_company_ids = {_company_id(value) for value in researched}
@@ -143,14 +141,21 @@ class RecommendationFulfillmentService:
             if seed_reports
             else None
         )
+        remaining = [
+            seed for report in seed_reports for seed in report.seeds
+            if seed.company_id not in researched_company_ids
+        ]
+        if remaining:
+            from astock.investor_orchestration.full_research import (
+                FullResearchRecommendationService,
+            )
+
+            excluded = FullResearchRecommendationService().unaffordable_seeds(
+                receipt.request_contract, remaining
+            )
+            remaining = [seed for seed in remaining if seed.seed_id not in excluded]
         ranked_seeds = sorted(
-            (
-                seed
-                for report in seed_reports
-                for seed in report.seeds
-                if seed.company_id not in researched_company_ids
-            ),
-            key=lambda item: (-item.research_priority_score, item.company_id),
+            remaining, key=lambda item: (-item.research_priority_score, item.company_id)
         )
         next_candidates = tuple(
             dict.fromkeys(seed.company_id for seed in ranked_seeds)
@@ -167,7 +172,12 @@ class RecommendationFulfillmentService:
                 }
             )
         )
-        if len(actionable) >= minimum and universe_formal is True:
+        if not receipt.publication.formal_recommendation_allowed:
+            return RecommendationFulfillmentAssessment(
+                **base, state=RecommendationFulfillmentState.REFRESH_CURRENT_RESEARCH,
+                satisfied=False, next_action="REBUILD_CURRENT_RECOMMENDATION_RECEIPT",
+            )
+        if universe_formal is True and (len(actionable) >= minimum or not next_candidates):
             return RecommendationFulfillmentAssessment(
                 **base,
                 actionable_instruments=actionable,
@@ -182,20 +192,16 @@ class RecommendationFulfillmentService:
                 state=RecommendationFulfillmentState.SATISFIED,
                 satisfied=True,
                 next_action=(
-                    "OPTIONALLY_EXPAND_TO_TARGET"
-                    if len(actionable) < target
+                    "PUBLISH_AVAILABLE_SUPPLY_AND_CASH" if len(actionable) < target
                     else "PUBLISH_VERIFIED_RECOMMENDATION"
                 ),
             )
         if universe_formal is not True:
             state = RecommendationFulfillmentState.RECOVER_FORMAL_UNIVERSE
             action = "RECOVER_OFFICIAL_UNIVERSE_AND_REGENERATE_SEEDS"
-        elif next_candidates:
+        else:
             state = RecommendationFulfillmentState.EXPAND_EXISTING_SEEDS
             action = "DEEP_RESEARCH_NEXT_CANDIDATE_BATCH"
-        else:
-            state = RecommendationFulfillmentState.GENERATE_NEXT_SEED_BATCH
-            action = "GENERATE_NEXT_SEED_BATCH_WITH_EXCLUSIONS"
         return RecommendationFulfillmentAssessment(
             **base,
             actionable_instruments=actionable,
@@ -214,12 +220,12 @@ class RecommendationFulfillmentService:
 
     @staticmethod
     def _targets(request: InvestorRequestEnvelope) -> tuple[int, int] | None:
-        minimum = request.metadata.get("recommendation_minimum_actionable")
-        target = request.metadata.get("recommendation_target_actionable")
-        if isinstance(minimum, int) and isinstance(target, int):
-            if minimum <= 0 or target < minimum:
-                raise ValueError("recommendation quantity targets are invalid")
-            return minimum, target
+        if (request.normalized_intent.value != "FULL_RESEARCH_RECOMMENDATION"
+                or request.metadata.get("full_research_holding_context")):
+            return None
+        count = request.requested_stock_count()
+        if count is not None:
+            return count, count
         return recommendation_quantity_targets(request.raw_text)
 
     def _receipt(self, artifact_id: str, request_id: str) -> RecommendationResearchReceipt:

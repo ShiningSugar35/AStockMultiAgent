@@ -2,7 +2,7 @@
 
 > 状态：RELEASED（软件实现提交 `7bb7288`；External Dependency Resilience v0.1.0 安全门增强已正式发布）
 >
-> 初始日期：2026-08-24；现行合同更新：2026-11-21
+> 初始日期：2026-08-24；现行合同更新：2026-11-29
 >
 > 适用范围：AStockMultiAgent 当前主线；默认运行入口为 ChatGPT/Codex Chat 会话唤醒，不依赖后台常驻 LLM 服务。
 >
@@ -258,11 +258,7 @@ operation/input 身份。损坏的结构化输入保留原操作供纠正提交�
 
 > `Skill 占该作者全部 Skill ≥ 1.5%`
 
-新规则只保留绝对证据门：
-
-> 某行业至少命中 `minimum_domain_skill_count`（默认 3）条 audited active Skills。
-
-`skill_share` 仍可作为诊断指标展示，但**不再参与准入**。
+私有 Skill 的覆盖数量与占比只作诊断，不是通用研究或推荐的前置条件。现役运行按需消费 audited active registry；未经方法与证据审计的作者条目不能凭数量取得知识权威。
 
 ### 6.2 Blind Scan 与 Expert Overlay 分离
 
@@ -271,8 +267,8 @@ operation/input 身份。损坏的结构化输入保留原操作供纠正提交�
 - Blind tranche 由统一市场/质量条件产生；
 - Expert overlay 只能增加研究优先级，不得创造 BUY；
 - Expert seed 必须仍满足市场 Universe / 流动性 / 市值等基础资格；
-- 默认 `max_market_seeds=20` 的 blind tranche 在最终 `max_total_seeds=40` 中优先保留，不得被 Skill seed 全部挤出；
-- Expert overlay 对优先级的额外加成设硬上限，防止知识库覆盖密集行业垄断 shortlist。
+- blind tranche 在版本化总预算内优先保留；当前预算与增量扩池只由现役配置定义，不在文档复制另一套固定数量；
+- 现役方法发现只接收带当前 registry/method-contract 证据的 VerifiedDiscoverySeedRelease；泛化作者热度、关键词命中和旧视觉 overlay 不能成为候选来源。
 
 ### 6.3 行业分析能力与私有 Edge 分离
 
@@ -302,33 +298,7 @@ Coverage 报告只描述“研究覆盖是否足够”，不自行产生 BUY 权
 
 ## 7. 轻薄本自适应预算
 
-### LOW_RESOURCE
-
-适用于 ≤4 核或 <16 GiB RAM 等保守环境：
-
-- provider workers: 2
-- logical agent workers: 2
-- DuckDB threads: 2
-- parallel deep companies: 2
-- initial deep-research shortlist: 6
-
-### STANDARD
-
-- provider workers: 3
-- logical agent workers: 3
-- DuckDB threads: 4
-- parallel deep companies: 3
-- shortlist: 8
-
-### HIGH_RESOURCE
-
-- provider workers: 4
-- logical agent workers: 6
-- DuckDB threads: 8
-- parallel deep companies: 4
-- shortlist: 10
-
-所有值都属于 versioned policy，不写死在业务 Service；运行时只做硬件分类。
+资源档由现役硬件检测和 versioned research policy 决定 provider、逻辑Agent、DuckDB及同时深研数。具体默认值从配置读取；研究池预算、单轮深研预算与最终证券数量是不同概念。最终数量由本轮需求、合格供给、资金和风险共同决定，不用资源档的公司数量凑组合。
 
 ## 8. 数据权威性
 
@@ -372,7 +342,7 @@ A 股公告优先入口包括上海证券交易所最新公告和巨潮资讯。
 
 `OperatingReconciliation` 用同期间同单位的总额、分项和显式抵销复核分部收入、现金转换或维持/成长资本开支拆分。未提供明细保留信息缺口，不用零补全。量价、份额、费用、营运资本等变量继续使用已有算术 DriverTree；加减的单位须一致，FCFF 的金额单位须一致、税率和利润率须为比例。行业方法沿用既有 operating FCFF、financial residual income、asset NAV、pre-profit scenario，不把银行/保险强行套用工业企业现金流。
 
-FCFF 仍由 Python 复算：`EBIT × (1 − tax) + D&A − capex − Δworking_capital`。DCF 与 mid-cycle 的股东价值桥必须显式给出净债务、现金之外的非经营资产、少数股东权益、其他优先索取权与完全稀释股数；零值需要明确的依据说明，净债务不再默认零。现金已在净债务中处理，不能在非经营资产中重复加回。股权专用方法不凭空构造企业价值。DCF 使用一致的年度现金流和自估值日期起的 ACT/365F 折现时间，季度流量不能作为年度流量直接进入永续估值。
+FCFF 仍由 Python 复算：`EBIT × (1 − tax) + D&A − capex − Δworking_capital`。DCF 与企业价值口径 mid-cycle 的股东价值桥必须显式给出净债务、现金之外的非经营资产、少数股东权益、其他优先索取权与完全稀释股数；零值需要明确的依据说明，净债务不再默认零。现金已在净债务中处理，不能在非经营资产中重复加回。正常化指标和倍数以相同 `ENTERPRISE` 或 `PARENT_EQUITY` 口径配对：EBITDA×EV/EBITDA只做一次企业到股权桥接，归母净利润×PE直接得到归母股权价值，不再扣一次净债务；只给一侧或两侧口径冲突须修正。旧工件未声明这两个字段时继续按原企业价值合同解释，省略新字段保持旧hash。股权专用方法不凭空构造企业价值。DCF 使用一致的年度现金流和自估值日期起的 ACT/365F 折现时间，季度流量不能作为年度流量直接进入永续估值。
 
 依据：[Damodaran 财务度量定义](https://pages.stern.nyu.edu/~adamodar/New_Home_Page/definitions.html)、[每股价值调整](https://pages.stern.nyu.edu/adamodar/New_Home_Page/littlebook/valuepershare.htm)、[企业现金流估值讲义](https://pages.stern.nyu.edu/adamodar/pdfiles/eqnotes/packet2b.pdf)。具体口径以本项目 schema、数据单位与复算测试为准，不将这些通用讲义视为某家公司事实证据。
 
@@ -400,4 +370,10 @@ FCFF 仍由 Python 复算：`EBIT × (1 − tax) + D&A − capex − Δworking_c
 
 可选争议复核回调同时支持旧版自然语言与显式结构化报告。普通方括号标题、编号引文、Markdown 链接、一般代码围栏及正文讨论 schema_version 均可作为文本；明确 JSON 对象、独立 JSON 数组或显式 json 围栏进入严格结构验证。无效结构、未冻结来源及与已完成回复冲突的重放继续拒绝。校验失败不改写已领取的 reservation；同 operation/input_hash 修正后可完成，相同已完成回调重放返回原回执。该恢复不重新领取一次模型生成，不扩大冻结输入和发布权限。
 
-上述修复的反例和依赖范围见[门控审计](../scouting/2026-11-29-research-gate-audit.md)，不代表已测得线上提前退出率。宏观政策的实体收益与资产定价双通道整合仍是待实施的方法改进，现有中周期估值须先区分企业价值与股权价值口径；具体取舍见[逐篇审计与架构评审](../scouting/2026-11-29-agent-architecture-review.md)。
+全市场既有冻结计划的 policy 就绪标签可为空，但提交仍须有真正的 PolicyRegimeProfile 成员与已绑定证据。错误类型可在同一任务修正；有据的UNKNOWN与公司任务显式False保留。实现复用本次提交已解析的对象，不新增全局必需标签，不使旧计划永远缺键。
+
+宏观政策方法同时考虑经营与资产定价通道。复用 PolicyMeasure/Event 记录执行机关、权限、适用资格与资金条件，IndustryResearchOutcome 的 TransmissionLink / OperatingDependency 记录量、价、成本、瓶颈，以及融资成本、折现率和汇率；DriverInputValue.verification 承接范围、反证和下一核验点。利好现金流与抬升折现率可以并存，未知时滞保留未知。FCFF 不含融资利息，不能同时在其现金流和WACC重复计量同一影响。
+
+设备更新贴息录制案例区分2024年再贷款支持前提与2026年取消该前提，并分别保留签发、公开和生效日期；追溯生效不代表过去已经可知，公告也不代表公司实际到账。依据：[财政部2024通知](https://www.mof.gov.cn/jrttts/202406/t20240626_3937996.htm)、[财政部2026通知](https://jrs.mof.gov.cn/zhengcefabu/phjr/202601/t20260119_3982162.htm)、[ECB传导机制](https://www.ecb.europa.eu/mopo/intro/transmission/html/index.en.html)、[CFA价格与企业价值倍数](https://www.cfainstitute.org/insights/professional-learning/refresher-readings/2026/market-based-valuation-price-enterprise-value-multiples)。
+
+具体逐篇取舍和未具原件的知识准入边界见[架构评审](../scouting/2026-11-29-agent-architecture-review.md)，软件回归不冒称线上提前退出率或投资收益改善。

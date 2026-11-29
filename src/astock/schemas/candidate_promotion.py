@@ -60,6 +60,9 @@ class SeedPromotionCompanyResult(AStockModel):
 class SeedPromotionRequest(AStockModel):
     schema_version: str = "seed-promotion-request-v1"
     seed_report_artifact_id: str = Field(min_length=1)
+    research_request_id: str | None = Field(
+        default=None, min_length=1, exclude_if=lambda v: v is None
+    )
     max_seeds: int = Field(default=60, ge=1, le=60)
     reference_lookback_days: int = Field(default=140, ge=40, le=500)
     announcement_lookback_days: int = Field(default=90, ge=30, le=365)
@@ -76,6 +79,7 @@ class SeedPromotionReport(AStockModel):
     live: bool
     status: SeedPromotionStatus
     selected_seed_count: int = Field(ge=0)
+    unaffordable_seed_ids: tuple[str, ...] = Field(default=(), exclude_if=lambda v: not v)
     promoted_company_count: int = Field(ge=0)
     blocked_company_count: int = Field(ge=0)
     reused_candidate_count: int = Field(ge=0)

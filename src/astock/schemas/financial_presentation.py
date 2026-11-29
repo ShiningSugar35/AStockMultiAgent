@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date
 from enum import StrEnum
 
-from pydantic import AwareDatetime, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictInt, model_validator
 
 from astock.schemas.base import AStockModel
 from astock.schemas.financial import (
@@ -74,6 +74,30 @@ class FinancialLineSuggestion(AStockModel):
     ambiguity_reason: str | None = Field(default=None, max_length=800)
 
 
+class FinancialVisualCandidate(BaseModel):
+    """A host interpretation of a rendered official page, pending independent row verification."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    page_number: int = Field(ge=1, strict=True)
+    image_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    box_px: tuple[StrictInt, StrictInt, StrictInt, StrictInt]
+    original_label: str = Field(min_length=1, max_length=180)
+    numeric_text: str = Field(min_length=1, max_length=110)
+    field_code: FinancialFieldCode | None = None
+    statement_type: FinancialStatementType
+    statement_scope: FinancialStatementScope | None = None
+    column_date: date | None = None
+    currency: str | None = Field(default=None, pattern=r"^[A-Z]{3}$")
+    unit: FinancialUnit | None = None
+
+    @model_validator(mode="after")
+    def _positive_box(self) -> FinancialVisualCandidate:
+        left, top, right, bottom = self.box_px
+        if not (0 <= left < right and 0 <= top < bottom):
+            raise ValueError("visual region must be a positive rectangle in page pixels")
+        return self
+
+
 class FinancialPresentationProposal(AStockModel):
     """LLM-authored hypothesis bound to one certified release or official capture."""
 
@@ -113,6 +137,9 @@ class FinancialPresentationProposal(AStockModel):
     restatement_evidence: list[FinancialPageAnchor] = Field(default_factory=list, max_length=8)
     proposed_rule_ids: list[str] = Field(default_factory=list, max_length=30)
     lines: list[FinancialLineSuggestion] = Field(default_factory=list, max_length=100)
+    visual_candidates: list[FinancialVisualCandidate] = Field(
+        default_factory=list, max_length=100, exclude_if=lambda value: not value,
+    )
 
     @model_validator(mode="after")
     def _semantic_constraints(self) -> FinancialPresentationProposal:

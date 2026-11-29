@@ -7,6 +7,7 @@ import pytest
 from astock.research.fundamental_analytics import (
     dcf_fcff_value,
     equity_from_enterprise,
+    normalized_multiple_value,
     solve_bounded_driver,
 )
 from astock.schemas.institutional_research import (
@@ -50,6 +51,50 @@ def test_consolidated_enterprise_to_parent_equity_is_explicit():
     for item in (assumption(net_debt=None), assumption(equity_adjustments=None)):
         with pytest.raises(ValueError, match="BRIDGE_INCOMPLETE"):
             equity_from_enterprise(D("100"), item)
+
+
+def test_normalized_pe_values_parent_equity_without_a_second_debt_deduction():
+    pe = assumption(
+        method=ValuationMethod.MID_CYCLE_NORMALIZED,
+        normalized_metric=D("10"), valuation_multiple=D("12"),
+        normalized_metric_basis="PARENT_EQUITY", valuation_multiple_basis="PARENT_EQUITY",
+        assumption_note="Normalized parent net income in CNY times price/earnings.",
+    )
+    # Debt and other bridge context may be present; it is irrelevant to parent PE.
+    assert normalized_multiple_value(pe) == (None, D("120"))
+    ev = pe.model_copy(update={
+        "normalized_metric_basis": "ENTERPRISE", "valuation_multiple_basis": "ENTERPRISE",
+        "assumption_note": "Normalized EBITDA in CNY times EV/EBITDA.",
+    })
+    assert normalized_multiple_value(ev) == (D("120"), D("102"))
+    with pytest.raises(ValueError, match="bases must match"):
+        normalized_multiple_value(pe.model_copy(update={"valuation_multiple_basis": "ENTERPRISE"}))
+    with pytest.raises(ValueError, match="bases must match"):
+        normalized_multiple_value(pe.model_copy(update={"valuation_multiple_basis": None}))
+
+
+def test_legacy_normalized_artifacts_keep_original_value_and_serialization():
+    from astock.core.hashing import content_hash
+
+    legacy = assumption(
+        method=ValuationMethod.MID_CYCLE_NORMALIZED,
+        normalized_metric=D("10"), valuation_multiple=D("12"),
+    )
+    payload = legacy.model_dump(mode="json")
+    assert "normalized_metric_basis" not in payload and "valuation_multiple_basis" not in payload
+    restored = ValuationScenarioAssumption.model_validate(payload)
+    assert content_hash(restored.model_dump(mode="json")) == content_hash(payload)
+    assert normalized_multiple_value(restored) == (D("120"), D("102"))
+
+
+@pytest.mark.parametrize("changes", [
+    {"normalized_metric": None}, {"valuation_multiple": D("0")},
+    {"valuation_multiple": D("NaN")}, {"normalized_metric": D("Infinity")},
+])
+def test_normalized_multiple_rejects_missing_or_invalid_numeric_inputs(changes):
+    valid = assumption(normalized_metric=D("10"), valuation_multiple=D("12"))
+    with pytest.raises(ValueError, match="mid-cycle valuation"):
+        normalized_multiple_value(valid.model_copy(update=changes))
 
 
 def test_dcf_uses_actual_discount_horizon_and_annual_cash_flows():
@@ -125,6 +170,35 @@ def frozen_model(tmp_path):
     tree = read(forecast.driver_tree_artifact_id, DriverTree)
     valuation = read(bundle.valuation_pack_artifact_id, ValuationPack)
     return state, objects, service, request, bundle, forecast, tree, valuation
+
+
+def test_registered_cyclical_valuation_uses_explicit_parent_equity_basis(frozen_model):
+    from astock.schemas.institutional_research import CompanyArchetype, ValuationPack
+
+    state, objects, service, request, _, _, _, _ = frozen_model
+    scenarios = [
+        item.model_copy(update={
+            "method": ValuationMethod.MID_CYCLE_NORMALIZED,
+            "normalized_metric": D("10"), "valuation_multiple": D("12"),
+            "normalized_metric_basis": "PARENT_EQUITY", "valuation_multiple_basis": "PARENT_EQUITY",
+            "assumption_note": "Frozen scenario: parent net income times PE; no EV adjustment.",
+        }) for item in request.valuation_scenarios
+    ]
+    revised = request.model_copy(update={
+        "company_economics": request.company_economics.model_copy(update={
+            "archetype": CompanyArchetype.CYCLICAL,
+        }),
+        "valuation_archetype": CompanyArchetype.CYCLICAL, "valuation_scenarios": scenarios,
+    })
+    bundle = service.finalize(revised)
+    record = state.artifact_record(bundle.valuation_pack_artifact_id)
+    assert record is not None
+    value = ValuationPack.model_validate_json(objects.get_bytes(record["object_hash"]))
+    assert all(
+        item.enterprise_value is None and item.equity_value == D("120")
+        and item.per_share_value == D("12") for item in value.results
+    )
+    assert service.finalize(revised).valuation_pack_artifact_id == bundle.valuation_pack_artifact_id
 
 
 def test_frozen_assumptions_units_and_affected_descendants(frozen_model):

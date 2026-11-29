@@ -18,10 +18,10 @@ from astock.evidence import EvidenceRepository
 from astock.research.fundamental_analytics import (
     dcf_fcff_value,
     equity_adjustment,
-    equity_from_enterprise,
     evaluate_driver_period,
     forecast_period_from_nodes,
     implied_terminal_growth,
+    normalized_multiple_value,
     solve_bounded_driver,
     topological_order,
     validate_forecast_units,
@@ -768,10 +768,7 @@ class InstitutionalResearchService:
                     periods, assumption, valuation_date=request.as_of.date()
                 )
             elif assumption.method is ValuationMethod.MID_CYCLE_NORMALIZED:
-                if assumption.normalized_metric is None or assumption.valuation_multiple is None:
-                    raise ValueError("mid-cycle valuation requires normalized metric and multiple")
-                enterprise_value = assumption.normalized_metric * assumption.valuation_multiple
-                equity_value = equity_from_enterprise(enterprise_value, assumption)
+                enterprise_value, equity_value = normalized_multiple_value(assumption)
             else:
                 if assumption.explicit_equity_value is None:
                     raise ValueError(

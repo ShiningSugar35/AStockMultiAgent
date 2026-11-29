@@ -855,6 +855,33 @@ class ResearchTeamService:
         )
         return report
 
+    def _completion_output(
+        self, plan: ResearchTeamPlan, task: ResearchTeamTask, output_artifact_id: str,
+    ) -> tuple[ResearchRoleOutput, str]:
+        record = self.state.artifact_record(output_artifact_id)
+        if (
+            record is None
+            or str(record["type"]) != "ResearchRoleOutput"
+            or not self.objects.verify(str(record["object_hash"]))
+        ):
+            raise ValueError(
+                "COMPLETE role result requires registered ResearchRoleOutput artifacts"
+            )
+        output = ResearchRoleOutput.model_validate_json(
+            self.objects.get_bytes(str(record["object_hash"]))
+        )
+        if (
+            output.plan_id != plan.plan_id
+            or output.task_id != task.task_id
+            or output.output_contract != task.output_contract
+        ):
+            raise ValueError("ResearchRoleOutput lineage does not match the planned task")
+        if task.role is ResearchTaskRole.POLICY:
+            expected = self._policy_role_checks(task, output, plan, None)
+            if expected != output.readiness_check_results:
+                raise RoleFieldError("readiness_check_results", "policy readiness differs")
+        return output, str(record["object_hash"])
+
     def register_role_result(self, result: ResearchRoleResult) -> dict[str, object]:
         plan = self.get_plan(result.plan_id)
         if plan is None:
@@ -869,25 +896,8 @@ class ResearchTeamService:
         output_evidence_ids: set[str] = set()
         if result.state is ResearchTeamTaskState.COMPLETE:
             for output_artifact_id in result.output_artifact_ids:
-                record = self.state.artifact_record(output_artifact_id)
-                if (
-                    record is None
-                    or str(record["type"]) != "ResearchRoleOutput"
-                    or not self.objects.verify(str(record["object_hash"]))
-                ):
-                    raise ValueError(
-                        "COMPLETE role result requires registered ResearchRoleOutput artifacts"
-                    )
-                output = ResearchRoleOutput.model_validate_json(
-                    self.objects.get_bytes(str(record["object_hash"]))
-                )
-                if (
-                    output.plan_id != plan.plan_id
-                    or output.task_id != task.task_id
-                    or output.output_contract != task.output_contract
-                ):
-                    raise ValueError("ResearchRoleOutput lineage does not match the planned task")
-                output_hashes.append(str(record["object_hash"]))
+                output, output_hash = self._completion_output(plan, task, output_artifact_id)
+                output_hashes.append(output_hash)
                 output_evidence_ids.update(output.evidence_ids)
             if set(result.evidence_ids) != output_evidence_ids:
                 raise ValueError(
@@ -1568,7 +1578,32 @@ class ResearchTeamService:
         )
 
     def _task_checkpoint(self, plan_id: str, task_id: str) -> dict[str, Any] | None:
-        return self.state.get_checkpoint("research-team-task", f"{plan_id}:{task_id}")
+        checkpoint = self.state.get_checkpoint("research-team-task", f"{plan_id}:{task_id}")
+        if not checkpoint or checkpoint["status"] != ResearchTeamTaskState.COMPLETE.value:
+            return checkpoint
+        if task_id != "policy-regime" and (
+            checkpoint["cursor"].get("role") != ResearchTaskRole.POLICY.value
+        ):
+            return checkpoint
+        # Old market plans could record COMPLETE against untyped notes. Project that task
+        # as pending until a valid output supersedes it. Keep the original CAS immutable.
+        try:
+            plan = self.get_plan(plan_id)
+            if plan is None:
+                raise ValueError("policy checkpoint plan missing")
+            task = next(item for item in plan.tasks if item.task_id == task_id)
+            result = ResearchRoleResult.model_validate_json(
+                self.objects.get_bytes(str(checkpoint["object_hash"]))
+            )
+            if (result.plan_id, result.task_id, result.state.value) != (
+                plan_id, task_id, ResearchTeamTaskState.COMPLETE.value,
+            ):
+                raise ValueError("policy checkpoint does not match its frozen result")
+            for output_id in result.output_artifact_ids:
+                self._completion_output(plan, task, output_id)
+        except (ValueError, StorageError, StopIteration):
+            return {**checkpoint, "status": ResearchTeamTaskState.PENDING.value}
+        return checkpoint
 
     def _team_dag_complete(self, plan: ResearchTeamPlan) -> bool:
         for item in plan.tasks:
@@ -1902,6 +1937,36 @@ class ResearchTeamService:
                 return False
         return True
 
+    def _policy_role_checks(
+        self,
+        task: ResearchTeamTask,
+        output: ResearchRoleOutput,
+        plan: ResearchTeamPlan,
+        resolved: list[PolicyRegimeProfile | IndustryResearchOutcome] | None,
+    ) -> dict[str, bool]:
+        values = (
+            resolved if resolved is not None
+            else self._load_typed_member_artifacts(output, PolicyRegimeProfile)
+        )
+        bound = set(output.evidence_ids)
+        formal = bool(values) and len(values) == len(output.member_artifact_ids) and all(
+            isinstance(item, PolicyRegimeProfile)
+            and (plan.company_id is None or item.company_id == plan.company_id)
+            and set(item.evidence_ids) <= bound
+            for item in values
+        )
+        # Frozen market plans own no recommendation label for this role. Validate
+        # the submitted artifact itself without adding a new global readiness key.
+        if not task.readiness_checks and not formal:
+            raise RoleFieldError(
+                "member_artifact_ids",
+                "policy output requires typed PolicyRegimeProfile members with bound evidence",
+            )
+        return {
+            check: bool(formal and output.readiness_check_results.get(check))
+            for check in task.readiness_checks
+        }
+
     def _typed_full_research_role_checks(
         self,
         task: ResearchTeamTask,
@@ -1910,21 +1975,7 @@ class ResearchTeamService:
         resolved: list[PolicyRegimeProfile | IndustryResearchOutcome] | None = None,
     ) -> dict[str, bool] | None:
         if task.role is ResearchTaskRole.POLICY:
-            values = (
-                resolved if resolved is not None
-                else self._load_typed_member_artifacts(output, PolicyRegimeProfile)
-            )
-            bound = set(output.evidence_ids)
-            formal = bool(values) and len(values) == len(output.member_artifact_ids) and all(
-                isinstance(item, PolicyRegimeProfile)
-                and (plan.company_id is None or item.company_id == plan.company_id)
-                and set(item.evidence_ids) <= bound
-                for item in values
-            )
-            return {
-                check: bool(formal and output.readiness_check_results.get(check))
-                for check in task.readiness_checks
-            }
+            return self._policy_role_checks(task, output, plan, resolved)
         if task.role is ResearchTaskRole.MACRO:
             values = self._load_typed_member_artifacts(output, MacroResearchOutcome)
             formal = bool(values) and all(

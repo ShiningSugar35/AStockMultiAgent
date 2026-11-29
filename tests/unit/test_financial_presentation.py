@@ -143,3 +143,17 @@ def test_wp78_cli_commands_expose_host_llm_schema_without_data_writes() -> None:
                     "financial-presentation-rule-preview"):
         help_result = CliRunner().invoke(app, [command, "--help"])
         assert help_result.exit_code == 0, help_result.output
+
+
+def test_visual_readings_preserve_legacy_serialization_and_require_pixel_rectangles():
+    legacy = FinancialPresentationProposal.model_validate(_base())
+    assert "visual_candidates" not in legacy.model_dump(mode="json", exclude_none=False)
+    raw = {
+        "page_number": 1, "image_sha256": "a" * 64, "box_px": [50, 20, 40, 80],
+        "statement_type": "BALANCE_SHEET", "original_label": "资产总计", "numeric_text": "100",
+    }
+    with pytest.raises(ValidationError, match="positive rectangle"):
+        FinancialPresentationProposal.model_validate({**_base(), "visual_candidates": [raw]})
+    help_result = CliRunner().invoke(app, ["financial-presentation-context", "--help"])
+    assert help_result.exit_code == 0
+    assert "image" in help_result.output and "page" in help_result.output

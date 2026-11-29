@@ -19,7 +19,7 @@ from astock.investor_orchestration.store import InvestorOrchestrationStore
 from astock.schemas.full_research import ModelPortfolioAssumptions, PortfolioPositionPlan
 from tests.unit.test_full_research_recommendation import _valuation
 
-DEFAULTS = {"capital_rmb": 100000, "target_annual_return": 1}
+DEFAULTS = {"capital_rmb": 100000, "target_annual_return": None}
 NOW = datetime(2026, 9, 15, 2, tzinfo=UTC)
 
 
@@ -53,6 +53,32 @@ def test_common_current_values(text: str, capital: str, annual: str) -> None:
     assert value.target_annual_return == Decimal(annual)
 
 
+def test_new_contribution_and_quoted_holding_amounts_are_different() -> None:
+    question = "加投5万，买哪些？去年加投20万元，目前持仓市值8万元，股价35元。"
+    value = resolve(question)
+    assert value.capital_rmb == 50000 and value.capital_source.value == "CURRENT_USER"
+    for context in (
+        "去年加投20万元，目前持仓市值8万元，股价35元，这次不加投5万。",
+        "公司加投5万元，某股票价格5万元，请推荐股票。",
+    ):
+        unchanged = resolve(context)
+        assert unchanged.capital_rmb == 100000 and unchanged.capital_source.value == "DEFAULT"
+
+
+@pytest.mark.parametrize(("text", "amount"), [
+    ("我再拨五万块进来，这次请推荐股票。", 50000),
+    ("这家公司决定扩产，加投5万元购买设备。我再拨两万块进来，请帮我选股。", 20000),
+])
+def test_host_can_supply_a_current_contribution_with_colloquial_wording(text, amount) -> None:
+    req = InvestorRequestEnvelope.model_validate({
+        **request(text, "typed-contribution").model_dump(),
+        "normalized_intent": "FULL_RESEARCH_RECOMMENDATION",
+        "metadata": {"portfolio_assumptions": {"capital_rmb": amount}},
+    })
+    assumptions = FullResearchRecommendationService().request_contract(req).portfolio_assumptions
+    assert assumptions.capital_rmb == amount and assumptions.capital_source == "CURRENT_USER"
+
+
 @pytest.mark.parametrize("text", ["本金0元推荐股票", "本金-1万元推荐股票", "年化-20%推荐股票"])
 def test_explicit_invalid_values_do_not_silently_create_default_money(text: str) -> None:
     with pytest.raises(ValueError, match="核对"):
@@ -62,7 +88,7 @@ def test_explicit_invalid_values_do_not_silently_create_default_money(text: str)
 def test_missing_history_db_does_not_create_file_or_block(tmp_path: Path) -> None:
     state = StateStore(tmp_path / "not-created.sqlite")
     value = resolve(state=state, objects=ObjectStore(tmp_path / "objects"))
-    assert value.capital_rmb == 100000 and value.target_annual_return == 1
+    assert value.capital_rmb == 100000 and value.target_annual_return is None
     assert value.notes
     assert not state.path.exists()
 
@@ -89,7 +115,7 @@ def test_account_isolation_future_history_and_unfinished_request_recovery(tmp_pa
     service = FullResearchRecommendationService(store)
     contract = service.request_contract(request("推荐投资组合", "new", account="actual-a"))
     assert contract.portfolio_assumptions.capital_rmb == 180000
-    assert contract.portfolio_assumptions.target_annual_return == Decimal("0.25")
+    assert contract.portfolio_assumptions.target_annual_return is None
     assert contract.portfolio_assumptions.expectation_history_references
 
 

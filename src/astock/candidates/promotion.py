@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, date, datetime, timedelta
+from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -158,8 +159,28 @@ class ResearchSeedPromotionService:
             raise ValueError("ResearchSeedReport object is unavailable")
         seed_report = ResearchSeedReport.model_validate_json(self.objects.get_bytes(seed_hash))
         promotion_as_of = request.created_at if request.live else seed_report.as_of
-        selected = seed_report.seeds[: request.max_seeds]
         source_artifacts: set[str] = {request.seed_report_artifact_id}
+        skipped: set[str] = set()
+        if request.research_request_id:
+            from astock.investor_orchestration.full_research import (
+                FullResearchRecommendationService,
+            )
+            from astock.schemas.full_research import FullResearchRequestContract
+
+            contract_id = f"FullResearchRequestContract:{content_hash(request.research_request_id)}"
+            record = self.state.artifact_record(contract_id)
+            if not record or record["type"] != "FullResearchRequestContract":
+                raise ValueError("portfolio seed promotion requires the frozen research request")
+            contract = FullResearchRequestContract.model_validate_json(
+                self.objects.get_bytes(str(record["object_hash"]))
+            )
+            if contract.request_id != request.research_request_id:
+                raise ValueError("portfolio seed promotion request identity mismatch")
+            service = FullResearchRecommendationService(project_root=self.project_root)
+            skipped = service.unaffordable_seeds(contract, seed_report.seeds)
+            source_artifacts.add(contract_id)
+        affordable = (seed for seed in seed_report.seeds if seed.seed_id not in skipped)
+        selected = list(islice(affordable, request.max_seeds))
         tasks: list[SeedPromotionTask] = []
         results: list[SeedPromotionCompanyResult] = []
         promoted: list[
@@ -276,7 +297,8 @@ class ResearchSeedPromotionService:
         )
         status = (
             SeedPromotionStatus.SUCCEEDED
-            if blocked_count == 0 and not tasks and (promoted_count or reused_count)
+            if blocked_count == 0 and not tasks
+            and (promoted_count or reused_count or (skipped and not selected))
             else SeedPromotionStatus.PARTIAL
             if promoted_count or reused_count
             else SeedPromotionStatus.NEEDS_INFO
@@ -297,6 +319,7 @@ class ResearchSeedPromotionService:
             live=request.live,
             status=status,
             selected_seed_count=len(selected),
+            unaffordable_seed_ids=tuple(sorted(skipped)),
             promoted_company_count=promoted_count,
             blocked_company_count=blocked_count,
             reused_candidate_count=reused_count,

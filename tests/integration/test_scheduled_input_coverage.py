@@ -848,3 +848,114 @@ def test_three_domain_recorded_controlled_run_and_rollback_are_economically_read
     assert rollback.ledger_write_count == 0
     assert not any(rollback.feature_flags.values())
     assert economics() == rollback_before
+
+
+def test_nonprice_scope_never_reads_market_or_certifies_skipped_families(context, monkeypatch):
+    service, request = context
+    family = coverage.ScheduledInputFamily
+    monkeypatch.setattr(service, "_market", lambda *_: pytest.fail("unexpected market I/O"))
+    selected = request.model_copy(update={
+        "selected_families": (family.DISCLOSURES, family.POLICIES), "market_references": (),
+    })
+    report_id = service.register(selected)
+    report = service.verify_registered(report_id)
+    assert report.reviewable and report.selected_scope_checked and not report.all_families_checked
+    assert report.checked_families == ("DISCLOSURES", "POLICIES")
+    bound = service.bind_run(
+        run_id=request.run_id, window=request.window, requested_at=request.as_of,
+        subjects={request.domain: (request.scope.instrument_id,)}, report_ids=(report_id,),
+        interval_start=request.interval_start, interval_end=request.interval_end,
+    )
+    assert bound.verified_subject_count == 1 and bound.checked_through == request.interval_end
+    assert not bound.all_families_checked and not bound.price_review
+    missing = service.build(selected.model_copy(update={"policy_capture_artifact_ids": ()}))
+    assert missing.reviewable and not missing.selected_scope_checked
+
+
+def test_daily_technicals_survive_missing_hourly_without_fabricating_a_signal(context):
+    service, request = context
+    selected = request.model_copy(update={
+        "technical_review": True, "selected_families": (coverage.ScheduledInputFamily.MARKET,),
+    })
+    check = service.build(selected).checks[0]
+    assert check.status == "CHECKED"
+    assert check.technicals["1d"]["bar_count"] >= 1
+    assert check.technicals["60m"] == {"status": "UNAVAILABLE"}
+
+    broken = selected.model_copy(update={
+        "market_references": (*selected.market_references, "intraday-observation:invalid"),
+    })
+    verified = service.verify_registered(service.register(broken)).checks[0]
+    assert verified.technicals["1d"] == check.technicals["1d"]
+    assert verified.technicals["60m"]["status"] == "INVALID"
+    assert verified.technicals["60m"]["reason"]
+
+
+def test_holding_technical_survives_33_unrelated_completed_windows(context, monkeypatch):
+    from pathlib import Path
+
+    import yaml
+
+    from astock.investor_orchestration.models import ScheduledRunReceipt, ScheduledTaskBinding
+    from astock.investor_orchestration.scheduled import policy_from_config
+    from astock.investor_orchestration.scheduled_technicals import latest_holding_technicals
+
+    audit, request = context
+    store = audit.store
+    config = yaml.safe_load(Path("configs/scheduled_investor_tracking_v1.yaml").read_text("utf-8"))
+    policy = policy_from_config(config)
+    store.save_scheduled_policy(policy)
+    binding = ScheduledTaskBinding(
+        binding_id="technical-read-history", creation_mode="LOCAL_ONLY",
+        execution_surface="LOCAL_DAEMON", schedule_expression="RECORDED_RESEARCH",
+        timezone=policy.market_timezone, policy_id=policy.policy_id, policy_hash=policy.policy_hash,
+        confirmed_at=START, consent_hash="recorded",
+    )
+    store.save_binding(binding)
+    key = ("ACTUAL_HOLDING", request.scope.instrument_id)
+    watch_hashes = set()
+    family = coverage.ScheduledInputFamily
+    for index in range(35):
+        watch = 0 < index < 34
+        domain = ScheduledDomain.WATCHLIST if watch else ScheduledDomain.ACTUAL_HOLDING
+        # The older window lacking prices finishes last. It cannot supersede a newer quote.
+        families = (family.DISCLOSURES,) if watch else (family.MARKET, family.DISCLOSURES)
+        audit_request = request.model_copy(update={
+            "domain": domain, "run_id": f"scoped-tech-{index}", "technical_review": not watch,
+            "scope": request.scope.model_copy(update={"instrument_id": "600519.XSHG"}),
+            "as_of": AT + timedelta(seconds=1) if index == 0 else AT,
+            "market_references": () if index == 34 else request.market_references,
+            "selected_families": families,
+        })
+        source = audit.register(audit_request)
+        cap = audit.register_run_coverage(
+            run_id=audit_request.run_id, window=request.window, requested_at=audit_request.as_of,
+            subjects={domain: (key[1],)}, report_ids=(source,),
+            interval_start=request.interval_start, interval_end=request.interval_end,
+        )
+        if watch:
+            watch_hashes.add(audit.state.artifact_record(source)["object_hash"])
+        receipt = ScheduledRunReceipt(
+            receipt_id=f"recorded-tech-{index}", run_id=audit_request.run_id,
+            binding_id=binding.binding_id, schedule_bucket=audit_request.run_id,
+            outcome="NO_MATERIAL_CHANGE", capability_receipt_id=cap.receipt_id,
+            source_coverage_artifact_ids=(source,), completed_at=AT + timedelta(seconds=index + 2),
+            receipt_hash=f"recorded-hash-{index}",
+        )
+        assert store.save_scheduled_receipt(receipt, idempotency_key=audit_request.run_id)
+
+    original = ObjectStore.get_bytes
+
+    def read(objects, digest):
+        assert digest not in watch_hashes, "unrelated individual source report read"
+        return original(objects, digest)
+
+    monkeypatch.setattr(ObjectStore, "get_bytes", read)
+    as_of = AT + timedelta(minutes=1)
+    assert latest_holding_technicals(store, as_of=as_of, holdings={}) == {}
+    result = latest_holding_technicals(store, as_of=as_of, holdings={key: START})
+    assert result == latest_holding_technicals(
+        store, as_of=AT + timedelta(seconds=2), holdings={key: START},
+    )
+    assert result[key]["1d"]["status"] in {"AVAILABLE", "INSUFFICIENT_HISTORY"}
+    assert result[key]["60m"]["status"] == "UNAVAILABLE"

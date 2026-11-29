@@ -18,6 +18,7 @@ from astock.schemas import (
     ZhihuCollectionGap,
     ZhihuCommentNode,
     ZhihuCommentPage,
+    ZhihuContentCompleteness,
     ZhihuContentRecord,
     ZhihuContentType,
     ZhihuImportedResponse,
@@ -722,6 +723,32 @@ class KnowledgeRepository:
                 (source_id, content_type.value),
             ).fetchone()
         return int(row[0]) if row else 0
+    def verified_content_versions(
+        self, source_id: str, version_ids: tuple[str, ...],
+    ) -> list[ZhihuContentRecord]:
+        """Read exactly the frozen full versions named by one import."""
+        wanted = set(version_ids)
+        if len(wanted) != len(version_ids):
+            raise ValueError("duplicate content version in import")
+        with self.state.connect() as connection:
+            rows = connection.execute(
+                "SELECT record_json FROM zhihu_content_version WHERE version_id IN "
+                "(SELECT value FROM json_each(?)) AND source_id=? AND content_completeness=? "
+                "ORDER BY content_type,content_id,version_id",
+                (
+                    json.dumps(version_ids), source_id,
+                    ZhihuContentCompleteness.DETAIL_VERIFIED.value,
+                ),
+            )
+            records = [ZhihuContentRecord.model_validate_json(row["record_json"]) for row in rows]
+        if {record.version_id for record in records} != wanted or any(
+            record.author_source_id != source_id
+            or record.content_completeness is not ZhihuContentCompleteness.DETAIL_VERIFIED
+            for record in records
+        ):
+            raise ValueError("unknown, unverified or foreign content version in import")
+        return records
+
     def latest_content_records(
         self,
         source_id: str,

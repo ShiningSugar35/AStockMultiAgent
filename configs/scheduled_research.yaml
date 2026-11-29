@@ -32,10 +32,10 @@ no_change_notification: false
 economic_write_count_limit: 0
 
 windows:
-  - {window: PRE_OPEN, local_time: "09:10:00", timezone: Asia/Shanghai, trading_days_only: true, max_delay_minutes: 20, enabled: true}
-  - {window: OPEN_CONFIRM, local_time: "09:45:00", timezone: Asia/Shanghai, trading_days_only: true, max_delay_minutes: 25, enabled: true}
-  - {window: INTRADAY_AM, local_time: "10:45:00", timezone: Asia/Shanghai, trading_days_only: true, max_delay_minutes: 30, enabled: true}
-  - {window: INTRADAY_PM, local_time: "14:15:00", timezone: Asia/Shanghai, trading_days_only: true, max_delay_minutes: 30, enabled: true}
+  - {window: PRE_OPEN, local_time: "08:40:00", timezone: Asia/Shanghai, trading_days_only: true, max_delay_minutes: 20, enabled: true}
+  - {window: OPEN_CONFIRM, local_time: "09:45:00", timezone: Asia/Shanghai, trading_days_only: true, max_delay_minutes: 25, enabled: false}
+  - {window: INTRADAY_AM, local_time: "10:45:00", timezone: Asia/Shanghai, trading_days_only: true, max_delay_minutes: 30, enabled: false}
+  - {window: INTRADAY_PM, local_time: "14:15:00", timezone: Asia/Shanghai, trading_days_only: true, max_delay_minutes: 30, enabled: false}
   - {window: POST_CLOSE, local_time: "15:30:00", timezone: Asia/Shanghai, trading_days_only: true, max_delay_minutes: 60, enabled: true}
 
 domain_policies:

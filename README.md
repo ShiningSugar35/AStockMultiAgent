@@ -15,12 +15,12 @@ AStockMultiAgent 是本地优先的 A 股研究、证据与模拟交易系统。
 | 领域 | 入口与边界 |
 |---|---|
 | 公司研究 | 当前获取/续接、财务完整性、政策兑现与行业传导、独立多空与投委会；角色上下文按需展开原证据，正式结论须通过同请求发布门 |
-| 全市场与组合 | Universe/候选、blind cohort、研究优先级、组合构建/迁移/风险；初筛和量化排序不自动取得推荐权威 |
+| 全市场与组合 | Universe/候选、blind cohort、研究优先级、动态本金与整手组合构建/迁移/风险；合格供给不足留现金，初筛和量化排序不自动取得推荐权威 |
 | 数据补证 | 宿主 Web 能力优先，已有正文复用；明确能力缺口才走配置备用，搜索/Markdown 不升级为正式 PDF |
 | 结构化补充 | Tushare 基础、行情、财报、宏观查询受统一配置与限额约束；三表已接入 financial_sources 优先链，正式 release 仍须通过官方原件认证 |
 | 分钟行情 | Mootdx 使用隔离工具环境与有界 worker，为 raw 60m/5m 提供配置化备用；不能冒充财报或复权价格源 |
-| 账户与持续观察 | append-only 外部账户、模拟订单/成交/T+1、持久监控任务、增量复核；排队任务不等于已完成分析 |
-| 知识 | 批准的本地 PDF/DOCX 与存量证据审核；线上社区作者采集已退役，运行只消费 audited active registry |
+| 账户与持续观察 | append-only 外部账户、有界活跃持仓投影、模拟订单/成交/T+1、逐维增量复核、日线与60m摘要；排队任务不等于已完成分析 |
+| 知识 | 批准的本地 PDF/DOCX/Markdown 与存量证据审核；线上社区作者采集已退役，运行只消费 audited active registry |
 | 验证与准入 | 历史研究、shadow/prospective、真实选择尝试、来源资格与自然样本分别记录；流动性比较保持研究用途，软件存在不等于生产资格已获准 |
 
 字段、路由、限额和当前可用状态以 Schema、配置、CLI、测试与运行事实为准；验证范围见最近的[进度验收](进度验收.md)。
@@ -45,7 +45,7 @@ uv run astock continuous-monitor-status
 uv run astock tushare-schema --endpoint income
 ```
 
-可选凭据从项目 `.env` 或进程环境读取，环境变量优先；复制 `.env.example` 后按需填写，再用 `provider-credentials-status` 核验是否识别，不回显密钥。`.env`、用户持仓和私有原文不进 Git。
+可选凭据从项目 `.env` 或进程环境读取，环境变量优先；按所用提供方的现行配置填写，再用 `provider-credentials-status` 核验是否识别，不回显密钥。`.env`、用户持仓和私有原文不进 Git。
 
 ## 单一事实源
 

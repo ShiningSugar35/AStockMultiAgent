@@ -17,7 +17,7 @@ from astock.investor_orchestration.store import InvestorOrchestrationStore
 from astock.investor_orchestration.utils import content_hash
 
 NOW = datetime(2026, 9, 15, 1, tzinfo=UTC)
-DEFAULTS = {"capital_rmb": 100000, "target_annual_return": 1}
+DEFAULTS = {"capital_rmb": 100000, "target_annual_return": None}
 
 
 def _request(text: str, identity: str, *, account: str | None = None,
@@ -89,11 +89,11 @@ def test_prior_request_is_recoverable_even_without_a_finished_recommendation(sto
         "本金18万元，年化目标35%，推荐股票", "prior", at=NOW-timedelta(days=1)))
     result = _resolve(state=state, objects=objects)
     assert result.capital_rmb == Decimal("180000")
-    assert result.target_annual_return == Decimal("0.35")
+    assert result.target_annual_return is None
     assert result.capital_source.value == "RECENT_HISTORY"
 
 
-def test_recent_omission_does_not_erase_an_older_explicit_goal(stores) -> None:
+def test_current_principal_never_imports_an_older_goal(stores) -> None:
     state, objects = stores
     _register_request(state, objects, _request(
         "本金18万元，年化目标35%，推荐股票", "prior", at=NOW-timedelta(days=2)))
@@ -101,7 +101,7 @@ def test_recent_omission_does_not_erase_an_older_explicit_goal(stores) -> None:
         "推荐公司", "newer", at=NOW-timedelta(days=1)))
     result = _resolve("本金30万元，推荐股票", state=state, objects=objects)
     assert result.capital_rmb == Decimal("300000")
-    assert result.target_annual_return == Decimal("0.35")
+    assert result.target_annual_return is None
 
 
 def test_account_history_does_not_cross_account_boundaries(stores) -> None:
@@ -111,7 +111,7 @@ def test_account_history_does_not_cross_account_boundaries(stores) -> None:
     _register_request(state, objects, _request(
         "本金90万元，年化目标90%，推荐股票", "b", account="account-b", at=NOW-timedelta(days=1)))
     result = _resolve(state=state, objects=objects, account="account-a")
-    assert (result.capital_rmb, result.target_annual_return) == (Decimal("180000"), Decimal("0.35"))
+    assert (result.capital_rmb, result.target_annual_return) == (Decimal("180000"), None)
 
 
 def test_later_history_is_not_used_for_an_earlier_request(stores) -> None:
@@ -119,14 +119,14 @@ def test_later_history_is_not_used_for_an_earlier_request(stores) -> None:
     _register_request(state, objects, _request(
         "本金90万元，年化目标90%，推荐股票", "future", at=NOW+timedelta(days=1)))
     result = _resolve(state=state, objects=objects)
-    assert (result.capital_rmb, result.target_annual_return) == (Decimal("100000"), Decimal("1"))
+    assert (result.capital_rmb, result.target_annual_return) == (Decimal("100000"), None)
 
 
 def test_missing_history_db_falls_back_without_creating_an_account(tmp_path: Path) -> None:
     path = tmp_path / "never-created.sqlite"
     result = _resolve(state=StateStore(path), objects=ObjectStore(tmp_path / "objects"))
     assert result.capital_rmb == Decimal("100000")
-    assert result.target_annual_return == Decimal("1")
+    assert result.target_annual_return is None
     assert not path.exists(), "read-only preference lookup must not create a database"
 
 

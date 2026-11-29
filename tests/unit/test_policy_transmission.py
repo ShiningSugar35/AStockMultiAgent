@@ -34,6 +34,7 @@ from astock.schemas.policy_transmission import (
     contains_complete_statement,
 )
 from astock.schemas.research_team import (
+    FullResearchInputReadinessRequest,
     PolicyRegimeProfile,
     ResearchRoleOutput,
     ResearchRoleResult,
@@ -49,6 +50,103 @@ from tests.unit.test_research_team import (
     _service,
     _typed_role_evidence,
 )
+
+
+@pytest.mark.parametrize("reload_frozen_plan", [False, True])
+def test_empty_policy_labels_require_typed_members_and_allow_repair(tmp_path, reload_frozen_plan):
+    team, state, objects = _service(tmp_path)
+    plan = team.create_full_market_plan(as_of=NOW)
+    if reload_frozen_plan:
+        # The stored pre-existing plan keeps its original empty policy label set.
+        loaded = team.get_plan(plan.plan_id)
+        assert loaded is not None
+        plan = loaded
+    task = next(item for item in plan.tasks if item.task_id == "policy-regime")
+    assert task.readiness_checks == []
+    evidence_id = _typed_role_evidence(state, objects, suffix="policy effect remains uncertain")
+    _register_output(state, objects, "untyped-market-policy")
+    output = ResearchRoleOutput(
+        plan_id=plan.plan_id, task_id=task.task_id, output_contract=task.output_contract,
+        member_artifact_ids=["untyped-market-policy"], evidence_ids=[evidence_id],
+        readiness_check_results={}, summary="Policy effect remains uncertain.",
+    )
+    with pytest.raises(ValueError, match="typed PolicyRegimeProfile"):
+        team.register_role_output(output)
+    profile = PolicyRegimeProfile(
+        as_of=NOW, summary="Effect is unknown; no company receipt has been observed.",
+        evidence_ids=[evidence_id],
+    )
+    _register_typed_component(state, objects, artifact_id="typed-market-policy", component=profile)
+    repaired = output.model_copy(update={"member_artifact_ids": ["typed-market-policy"]})
+    assert team.register_role_output(repaired)["status"] == "REGISTERED"
+    assert team.get_plan(plan.plan_id) == plan
+    assert team.status(plan.plan_id)["full_research_input_ready"] is False
+
+
+def test_old_untyped_market_result_must_be_repaired_before_completion_or_replay(
+    tmp_path, monkeypatch,
+):
+    team, state, objects = _service(tmp_path)
+    plan = team.create_full_market_plan(as_of=NOW)
+    _complete_task(team, state, objects, plan_id=plan.plan_id, task_id="cio-intent")
+    _register_output(state, objects, "historical-notes")
+    evidence = _typed_role_evidence(state, objects, suffix="old policy notes")
+    output = ResearchRoleOutput(
+        plan_id=plan.plan_id, task_id="policy-regime", output_contract="PolicyRegimeProfile",
+        member_artifact_ids=["historical-notes"], evidence_ids=[evidence],
+        readiness_check_results={}, summary="Frozen before typed policies were required.",
+    )
+    # Persist the historical contract through the normal CAS, registry and checkpoint writers.
+    with monkeypatch.context() as old:
+        old.setattr(team, "_policy_role_checks", lambda *_: {})
+        previous_output = team.register_role_output(output)
+    result = ResearchRoleResult(
+        plan_id=plan.plan_id, task_id="policy-regime", state=ResearchTeamTaskState.COMPLETE,
+        independent_context_id="legacy-policy",
+        output_artifact_ids=[str(previous_output["artifact_id"])],
+        evidence_ids=[evidence],
+    )
+    with pytest.raises(ValueError, match="typed PolicyRegimeProfile"):
+        team.register_role_result(result)
+
+    with monkeypatch.context() as old:
+        old.setattr(team, "_policy_role_checks", lambda *_: {})
+        previous_result = team.register_role_result(result)
+        for task in plan.tasks:
+            if task.task_id not in {"cio-intent", "policy-regime", "recommendation-gate"}:
+                _complete_task(team, state, objects, plan_id=plan.plan_id, task_id=task.task_id)
+
+    original_hashes = {}
+    for original in (previous_output, previous_result):
+        artifact_id = str(original["artifact_id"])
+        record = state.artifact_record(artifact_id)
+        assert record is not None and objects.verify(record["object_hash"])
+        original_hashes[artifact_id] = record["object_hash"]
+
+    read = FullResearchInputReadinessRequest(plan_id=plan.plan_id)
+    assert "policy-regime" in team.status(plan.plan_id)["ready_tasks"]
+    assert "TEAM_DAG_COMPLETE" in team.evaluate_readiness(read).missing_or_failed_checks
+    _complete_task(team, state, objects, plan_id=plan.plan_id, task_id="policy-regime")
+    assert "TEAM_DAG_COMPLETE" in team.evaluate_readiness(read).passed_checks
+    for artifact_id, original_hash in original_hashes.items():
+        record = state.artifact_record(artifact_id)
+        assert record is not None and record["object_hash"] == original_hash
+        assert objects.verify(original_hash)
+
+
+def test_company_policy_explicit_false_preserves_partial_work(tmp_path):
+    team, state, objects = _service(tmp_path)
+    report, _ = _register_acquisition_report(state, objects, ready=True)
+    plan = team.create_company_plan(company_id="600000", acquisition_report_artifact_id=report)
+    evidence_id = _typed_role_evidence(state, objects, suffix="partial policy investigation")
+    _register_output(state, objects, "partial-policy-notes")
+    output = ResearchRoleOutput(
+        plan_id=plan.plan_id, task_id="policy-regime", output_contract="PolicyRegimeProfile",
+        member_artifact_ids=["partial-policy-notes"], evidence_ids=[evidence_id],
+        readiness_check_results={"POLICY_REGIME": False}, summary="Partial investigation.",
+    )
+    assert team.register_role_output(output)["status"] == "REGISTERED"
+    assert team.status(plan.plan_id)["full_research_input_ready"] is False
 
 
 def test_market_wide_policy_completes_without_a_fabricated_company(tmp_path):
@@ -367,6 +465,84 @@ def test_business_mix_unknown_lag_and_attributed_forecast_remain_separate(tmp_pa
         TransmissionLink.model_validate({**observed.model_dump(), "lag": {"maximum_days": 30}})
     with pytest.raises(ValidationError, match="counterevidence"):
         TransmissionLink.model_validate({**observed.model_dump(), "counterevidence": []})
+
+
+def test_official_subsidy_vintages_preserve_qualification_and_known_dates():
+    """Recorded MOF excerpts; schema replay is not a live company-receipt claim."""
+    from datetime import UTC, datetime
+
+    # MOF 财金〔2024〕54号, support-scope paragraph:
+    # https://www.mof.gov.cn/jrttts/202406/t20240626_3937996.htm
+    older = EvidenceQuote(
+        evidence_id="recorded:mof-2024-54",
+        excerpt="且银行向其发放的贷款获得中国人民银行设备更新相关再贷款支持的",
+    )
+    # MOF 财金〔2026〕2号, paragraph four; posted January 20, signed January 19.
+    # https://jrs.mof.gov.cn/zhengcefabu/phjr/202601/t20260119_3982162.htm
+    newer = EvidenceQuote(
+        evidence_id="recorded:mof-2026-2",
+        excerpt="财政贴息不再以贷款获得再贷款支持为前提。",
+    )
+    old = PolicyMeasure(
+        measure="2024 equipment loan subsidy", issuer="MOF and co-issuing authorities",
+        executor="eligible lenders and fiscal departments", applies_to=older.excerpt,
+        instrument="FISCAL", tool="interest subsidy", funding_source="central budget",
+        stage="ANNOUNCED", events=(PolicyEvent(
+            event="PUBLISHED", occurred_on=date(2024, 6, 25), source=older,
+        ),), invalidation_condition="loan or eligible project conditions fail",
+    )
+    new = old.model_copy(update={
+        "measure": "2026 equipment loan subsidy",
+        "applies_to": "eligible equipment fixed-asset loans; reloan support no longer prerequisite",
+        "events": (
+            PolicyEvent(event="SIGNED", occurred_on=date(2026, 1, 19), source=newer),
+            PolicyEvent(event="PUBLISHED", occurred_on=date(2026, 1, 20), source=newer),
+            PolicyEvent(event="EFFECTIVE", occurred_on=date(2026, 1, 1), source=newer),
+        ),
+    })
+    profile = PolicyRegimeProfile(
+        as_of=datetime(2026, 1, 20, tzinfo=UTC), measures=(old, new),
+        evidence_ids=[older.evidence_id, newer.evidence_id],
+        summary="Qualification changed; neither policy proves a company's cash receipt.",
+    )
+    assert profile.measures[0].applies_to != profile.measures[1].applies_to
+    assert all(item.stage == "ANNOUNCED" for item in profile.measures)
+    with pytest.raises(ValidationError, match="future event"):
+        PolicyRegimeProfile.model_validate({
+            **profile.model_dump(), "as_of": datetime(2026, 1, 10, tzinfo=UTC),
+        })
+    # Legal retroactivity does not make the later publication visible on January 10.
+
+
+def test_operating_and_asset_pricing_channels_can_diverge_without_forced_lag():
+    quote = EvidenceQuote(evidence_id="frozen:policy", excerpt="Recorded policy shock.")
+    channels = (
+        TransmissionLink(
+            driver="restricted supply", outcome="PRICE", business_scope="domestic producers",
+            condition="demand persists and imported substitutes remain scarce",
+            observation="pricing may improve", status="INFERENCE", sources=(quote,),
+        ),
+        TransmissionLink(
+            driver="higher risk premium", outcome="DISCOUNT_RATE", business_scope="same producers",
+            condition="required equity returns increase",
+            observation="valuation multiple may fall", status="INFERENCE", sources=(quote,),
+        ),
+        TransmissionLink(
+            driver="loan subsidy", outcome="FINANCING_COST", business_scope="eligible borrowers",
+            condition="eligible loan drawn and bank applies subsidy",
+            observation="financing cost may fall; FCFF excludes financing interest",
+            status="INFERENCE", sources=(quote,),
+        ),
+        TransmissionLink(
+            driver="exchange rate", outcome="EXCHANGE_RATE", business_scope="imported equipment",
+            condition="invoice currency and hedges are verified",
+            observation="direction is unresolved", status="UNKNOWN",
+        ),
+    )
+    assert all(item.lag is None for item in channels)
+    assert {item.status for item in channels} == {"INFERENCE", "UNKNOWN"}
+    with pytest.raises(ValidationError, match="quote the observation"):
+        TransmissionLink.model_validate({**channels[1].model_dump(), "status": "OBSERVED"})
 
 
 def test_dso_uses_opening_closing_balances_and_actual_leap_year_days():

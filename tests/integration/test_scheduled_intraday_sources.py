@@ -38,6 +38,10 @@ class CaptureClock(datetime):
 @pytest.fixture(params=[Frequency.M5, Frequency.H1])
 def captured(tmp_path: Path, request: pytest.FixtureRequest):
     frequency = request.param
+    return _capture_http(tmp_path, frequency)
+
+
+def _capture_http(tmp_path, frequency, *, primary_available=True, include_prior_session=False):
     store = InvestorOrchestrationStore(tmp_path / "state.sqlite")
     store.initialize()
     state = StateStore(store.path)
@@ -48,6 +52,8 @@ def captured(tmp_path: Path, request: pytest.FixtureRequest):
         datetime(2026, 7, 22, 9, 30, tzinfo=shanghai),
         datetime(2026, 7, 22, 13, 0, tzinfo=shanghai),
     ]
+    if include_prior_session:
+        starts = [start - timedelta(days=1) for start in starts] + starts
     minutes = 5 if frequency is Frequency.M5 else 60
     labels = [
         start + timedelta(minutes=minutes * index)
@@ -79,7 +85,9 @@ def captured(tmp_path: Path, request: pytest.FixtureRequest):
         requested_start=starts[0],
         requested_end=AT,
     )
-    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=east))) as e:
+    status = 200 if primary_available else 503
+    east_transport = httpx.MockTransport(lambda _: httpx.Response(status, json=east))
+    with httpx.Client(transport=east_transport) as e:
         with httpx.Client(
             transport=httpx.MockTransport(lambda _: httpx.Response(200, json=sina))
         ) as s:
@@ -93,7 +101,10 @@ def captured(tmp_path: Path, request: pytest.FixtureRequest):
                     ParquetMarketStore(tmp_path / "data/parquet", "market_observation"),
                     market,
                 ).sync_intraday(bar_request)
-    assert sync.canonical_report.quality_status.value == "PASS"
+    if primary_available:
+        assert sync.canonical_report.quality_status.value == "PASS"
+    else:
+        assert sync.canonical_updated and EastMoney5mProvider.provider_id in sync.failures
     bar = market.read_bars(bar_request)[-1]
     locator = (
         f"intraday-observation:XSHG:600519:{frequency.value}:"
@@ -236,29 +247,40 @@ def test_intraday_source_single_provider_cannot_keep_a_rehashed_pass(captured):
     assert audit.build(request).checks[0].status == "INVALID"
 
 
-def test_intraday_source_forming_bar_does_not_become_closed_when_read_later(captured, monkeypatch):
+@pytest.mark.parametrize("frequency", [Frequency.M5, Frequency.H1])
+def test_intraday_source_forming_bar_does_not_become_closed_when_read_later(
+    tmp_path, frequency, monkeypatch,
+):
     from astock.investor_orchestration.scheduled_market_views import ScheduledIntradayViews
 
-    audit, request, _market, _bar_request = captured
+    # Retain enough closed observations for independent cross-validation after dropping the tail.
+    audit, request, market, bar_request = _capture_http(
+        tmp_path, frequency, include_prior_session=True,
+    )
+    views = ScheduledIntradayViews(audit.state, audit.objects)
+    target, = request.market_references
+    previous_bar = market.read_bars(bar_request)[-2]
+    previous = f"{target.rsplit(':', 1)[0]}:{previous_bar.observation_id}"
+    capture_time = AT - timedelta(seconds=20)
+    assert capture_time < views.load_many((target,), as_of=AT)[target].observed_at <= AT
     original = audit.state.get_snapshot
 
     def earlier_capture(identity):
         value = original(identity)
         if value is not None:
             return value.model_copy(
-                update={
-                    "fetched_at": AT - timedelta(seconds=20),
-                    "available_to_system_at": AT - timedelta(seconds=20),
-                }
+                update={"fetched_at": capture_time, "available_to_system_at": capture_time}
             )
         return value
 
     monkeypatch.setattr(audit.state, "get_snapshot", earlier_capture)
-    with pytest.raises(ValueError, match="target bar lacks two"):
-        ScheduledIntradayViews(audit.state, audit.objects).load_many(
-            request.market_references,
-            as_of=AT,
-        )
+    prior = views.load_many((previous,), as_of=AT)[previous]
+    assert prior.observed_at <= capture_time == prior.available_at
+    with pytest.raises(
+        ValueError, match="^intraday canonical bar lacks its captured primary source$",
+    ):
+        views.load_many((target,), as_of=AT)
+    assert audit.build(request).checks[0].status == "INVALID"
 
 
 @pytest.mark.parametrize("late_minutes,exit_code", [(0, 0), (11, 3)])
@@ -379,3 +401,26 @@ def test_intraday_cli_missing_database_does_not_create_a_directory(tmp_path):
     )
     assert result.exit_code != 0
     assert not database.parent.exists()
+
+
+@pytest.mark.parametrize("primary_available", [True, False])
+def test_hourly_review_survives_primary_failure_and_corrupt_daily(tmp_path, primary_available):
+    audit, request, _market, _ = _capture_http(
+        tmp_path, Frequency.H1, primary_available=primary_available,
+    )
+    technical_request = request.model_copy(update={
+        "technical_review": True,
+        "market_references": (
+            "reference-observation:unknown:observation", *request.market_references,
+        ),
+    })
+    check = audit.build(technical_request).checks[0]
+    assert check.status == "CHECKED" and check.technicals["1d"]["status"] == "INVALID"
+    assert check.technicals["1d"]["reason"]
+    if not primary_available:
+        assert audit.build(request).checks[0].status == "INVALID"
+        assert check.technicals["60m"]["source"] == Sina5mProvider.provider_id
+    hourly = check.technicals["60m"]
+    assert hourly["bar_count"] == 4 and hourly["return_over_window"] == 0
+    assert float(hourly["support"]) == 9.99 and float(hourly["resistance"]) == 10.01
+    assert hourly["volume_ratio"] == 1 and hourly["return_volatility_per_bar"] == 0

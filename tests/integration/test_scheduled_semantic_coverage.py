@@ -44,6 +44,7 @@ from astock.investor_orchestration.scheduled import (
 from astock.investor_orchestration.scheduled_input_coverage import (
     ScheduledInputAuditRequest,
     ScheduledInputCoverageService,
+    ScheduledInputFamily,
     ScheduledSourceScope,
     load_input_audit_policy,
 )
@@ -59,6 +60,7 @@ from astock.monitoring.news import GdeltNewsLeadProvider
 from astock.monitoring.repository import ContinuousMonitorRepository
 from astock.paper_trading import LedgerService, PaperOperationService, load_fee_schedule
 from astock.paper_trading.operation import PaperInstrumentTradingFacts
+from astock.portfolio.decision import PortfolioDecisionService
 from astock.schemas import DisclosureExchange, DisclosureSearchRequest
 from astock.schemas.continuous_monitoring import (
     MonitorEvent,
@@ -135,27 +137,29 @@ def _controlled_module() -> ModuleType:
 
 
 def _seed_material_monitor_event(
-    bank: RecordedBank,
+    bank: RecordedBank | PortfolioDecisionService,
     *,
     run_id: str,
     available_at: datetime,
+    symbol: str = COMPANY,
+    summary: str = "公司公告出现重大变化，需要复核原投资逻辑。",
 ) -> None:
     repository = ContinuousMonitorRepository(bank.state, bank.objects)
     target = repository.enroll(
         MonitorTargetEnrollRequest(
-            symbol=COMPANY,
+            symbol=symbol,
             market=Market.XSHG,
-            company_id=COMPANY,
+            company_id=symbol,
             display_name="recorded controlled target",
             reason=MonitorTargetReason.MANUAL,
             created_at=available_at - timedelta(minutes=1),
         )
     )
-    payload: dict[str, object] = {"summary": "公司公告出现重大变化，需要复核原投资逻辑。"}
+    payload: dict[str, object] = {"summary": summary}
     event = MonitorEvent(
         event_id=f"monitor-event:{run_id}",
         target_id=target.target_id,
-        company_id=COMPANY,
+        company_id=symbol,
         event_type=MonitorEventType.OFFICIAL_DISCLOSURE,
         severity=MonitorSeverity.MATERIAL,
         observed_at=available_at - timedelta(seconds=1),
@@ -290,7 +294,7 @@ def _five_family_source_report(
     bank: RecordedBank,
     *,
     run_id: str,
-    market_artifact_id: str,
+    market_artifact_id: str | None,
     symbol: str = COMPANY,
 ):
     interval_end = datetime.now(UTC) - timedelta(seconds=2)
@@ -393,7 +397,11 @@ def _five_family_source_report(
         interval_start=interval_start,
         interval_end=interval_end,
         as_of=requested_at,
-        market_references=(market_artifact_id,),
+        selected_families=(
+            tuple(f for f in ScheduledInputFamily if f is not ScheduledInputFamily.MARKET)
+            if market_artifact_id is None else None
+        ),
+        market_references=(market_artifact_id,) if market_artifact_id else (),
         company_news_snapshot_ids=(company.snapshot_id,),
         industry_news_snapshot_ids=(industry.snapshot_id,),
         disclosure_batch_artifact_ids=tuple(disclosure_ids),
@@ -401,9 +409,8 @@ def _five_family_source_report(
     )
     report_id = audit.register(request)
     report = audit.verify_registered(report_id)
-    assert report.all_families_checked, [
-        check.model_dump(mode="json") for check in report.checks
-    ]
+    assert report.selected_scope_checked, [check.model_dump(mode="json") for check in report.checks]
+    assert report.all_families_checked == bool(market_artifact_id)
     return audit, request, report_id
 
 
@@ -908,13 +915,14 @@ def test_ordinary_schedule_run_recovers_staged_source_and_semantic_inputs(
     assert economics() == before
 
 
+@pytest.mark.parametrize("price_review,material", [(True, True), (False, True), (False, False)])
 def test_semantic_worker_lease_claim_submit_and_final_run_are_single_owner(
-    tmp_path: Path,
+    tmp_path: Path, price_review: bool, material: bool, monkeypatch,
 ) -> None:
     bank = _build_recorded_bank(tmp_path)
     run_id = "semantic-worker-single-owner"
-    market_artifact_id = _canonical_market_anchor(bank)
-    _audit, source_request, report_id = _five_family_source_report(
+    market_artifact_id = _canonical_market_anchor(bank) if price_review else None
+    audit, source_request, report_id = _five_family_source_report(
         bank,
         run_id=run_id,
         market_artifact_id=market_artifact_id,
@@ -926,6 +934,21 @@ def test_semantic_worker_lease_claim_submit_and_final_run_are_single_owner(
         available_at=source_request.interval_start,
         idempotency_key=f"watchlist:{run_id}",
     )
+    source_ids = [report_id]
+    if not price_review:
+        missing = "XSHE:000001"
+        ResearchSubjectRegistryService(bank.store).add_watchlist(
+            missing, reason="独立验证无来源证券",
+            available_at=source_request.interval_start, idempotency_key=f"missing:{run_id}",
+        )
+        missing_request = source_request.model_copy(update={
+            "scope": source_request.scope.model_copy(update={"instrument_id": missing}),
+            "selected_families": (ScheduledInputFamily.DISCLOSURES,),
+            "disclosure_batch_artifact_ids": (),
+        })
+        missing_report_id = audit.register(missing_request)
+        assert not audit.verify_registered(missing_report_id).reviewable
+        source_ids.append(missing_report_id)
     config = yaml.safe_load(
         (PROJECT_ROOT / "configs" / "scheduled_investor_tracking_v1.yaml").read_text(
             encoding="utf-8"
@@ -957,10 +980,10 @@ def test_semantic_worker_lease_claim_submit_and_final_run_are_single_owner(
         window=source_request.window,
         domains=(ScheduledDomain.WATCHLIST,),
         requested_at=source_request.as_of,
-        source_revision_set={report_id: scheduled_content_hash(report_id)},
+        source_revision_set={ref: scheduled_content_hash(ref) for ref in source_ids},
         policy_hash=policy.policy_hash,
         idempotency_key=f"semantic-worker:{run_id}",
-        source_coverage_artifact_ids=(report_id,),
+        source_coverage_artifact_ids=tuple(sorted(source_ids)),
         source_interval_start=source_request.interval_start,
         source_interval_end=source_request.interval_end,
     )
@@ -989,10 +1012,12 @@ def test_semantic_worker_lease_claim_submit_and_final_run_are_single_owner(
         )
 
     event_artifact_id = _handler_artifact(bank, "EVENT_RESEARCH", work.investor_request)
-    capability_artifacts = {
-        "CURRENT_MARKET": (market_artifact_id,),
-        "EVENT_RESEARCH": (event_artifact_id,),
-    }
+    capability_artifacts = {"EVENT_RESEARCH": (event_artifact_id,)}
+    if market_artifact_id:
+        capability_artifacts["CURRENT_MARKET"] = (market_artifact_id,)
+    else:
+        assert work.investor_request.metadata["monitor_price_review"] is False
+        assert "MARKET" not in work.subjects[0].checked_families
     digest_body = {
         "run_id": run_id,
         "domain": ScheduledDomain.WATCHLIST,
@@ -1017,8 +1042,8 @@ def test_semantic_worker_lease_claim_submit_and_final_run_are_single_owner(
         "domain": ScheduledDomain.WATCHLIST,
         "instrument_id": instrument_id,
         "as_of": source_request.as_of,
-        "material_change": True,
-        "digest_artifact_id": digest_artifact_id,
+        "material_change": material,
+        "digest_artifact_id": digest_artifact_id if material else None,
         "evidence_artifact_ids": (report_id,),
         "actual_execution_allowed": False,
     }
@@ -1037,7 +1062,7 @@ def test_semantic_worker_lease_claim_submit_and_final_run_are_single_owner(
         owner_id="semantic-worker-b",
         capability_artifacts=capability_artifacts,
         results=(semantic_result,),
-        digests=(digest,),
+        digests=(digest,) if material else (),
     )
     with pytest.raises(ScheduledSemanticWorkInProgress, match="current lease"):
         worker.submit(binding.binding_id, bucket, wrong_owner)
@@ -1069,11 +1094,43 @@ def test_semantic_worker_lease_claim_submit_and_final_run_are_single_owner(
         bank.store,
         InvestorSessionPreflightService(bank.store),
     ).run(staged)
-    assert receipt.outcome.value == "MATERIAL_CHANGE"
-    assert receipt.source_coverage_complete
-    assert receipt.degradation_reasons == ()
-    assert len(receipt.digest_ids) == 1
-    assert len(receipt.watchlist_revision_ids) == 1
+    assert receipt.outcome.value == ("MATERIAL_CHANGE" if material else "DEGRADED")
+    assert receipt.source_coverage_complete == price_review
+    if price_review:
+        assert receipt.degradation_reasons == ()
+    else:
+        missing_reason = "SOURCE_CHECK_MISSING:WATCHLIST:XSHE:000001:DISCLOSURES"
+        assert missing_reason in receipt.degradation_reasons
+        assert receipt.next_watermark is None
+    assert len(receipt.digest_ids) == len(receipt.watchlist_revision_ids) == int(material)
+    if not material:
+        from astock.investor_orchestration.scheduled_preparation import (
+            ScheduledSourcePreparationService,
+        )
+
+        with bank.store.connect() as conn:
+            assert conn.execute(
+                "SELECT count(*) FROM scheduled_research_runs WHERE run_id=?", (run_id,),
+            ).fetchone()[0] == 0
+            assert conn.execute(
+                "SELECT count(*) FROM scheduled_research_attempts WHERE run_id=?", (run_id,),
+            ).fetchone()[0] == 1
+        family = ScheduledInputFamily.DISCLOSURES
+        source = ScheduledSourcePreparationService(bank.store)
+        starts, _ = source._source_intervals(
+            binding.binding_id, (instrument_id, "XSHE:000001"), (family,), receipt.completed_at,
+        )
+        assert starts[instrument_id][family] == source_request.interval_end
+        fallback = source_request.interval_start
+        assert starts["XSHE:000001"][family] == fallback
+        from astock.investor_orchestration.output_validation import RegisteredOutputVerifier
+
+        with monkeypatch.context() as invalid:
+            invalid.setattr(RegisteredOutputVerifier, "authenticated_coverage", lambda *_: False)
+            unverified, _ = source._source_intervals(
+                binding.binding_id, (instrument_id,), (family,), receipt.completed_at,
+            )
+            assert unverified[instrument_id][family] == fallback
     assert receipt.economic_write_count == 0
     assert economics() == before
     assert scheduler.run(staged) == receipt
@@ -1333,3 +1390,121 @@ def test_three_domain_scheduled_run_keeps_actual_advisory_and_replays_only_confi
     assert repeated == receipt
     assert len(replay_engine.calls) == 1
     assert economics() == before
+
+
+def _seed_notification_account(decisions, account, at, quantities):
+    repo = ExternalAccountRepository(decisions.state, decisions.objects)
+    repo.create_account(account_id=account, display_name=account, created_at=at)
+    common = dict(account_id=account, occurred_at=at, available_to_system_at=at, created_at=at)
+    repo.append_drafts([
+        ExternalAccountEventDraft(
+            **common, event_type=ExternalAccountEventType.CASH_DEPOSIT, sequence_no=0,
+            amount_cny=Decimal("200000"), idempotency_key=f"{account}:deposit",
+        ),
+        *(ExternalAccountEventDraft(
+            **common, event_type=ExternalAccountEventType.TRADE, sequence_no=sequence,
+            market=Market.XSHG, symbol=symbol, side="BUY", quantity=quantity,
+            price_cny=Decimal("10"), idempotency_key=f"{account}:buy:{symbol}",
+        ) for sequence, (symbol, quantity) in enumerate(quantities.items(), start=1)),
+    ])
+
+
+@pytest.mark.parametrize("case", ["single", "two_accounts", "same_day"])
+def test_notification_uses_transition_share_delta_and_rejects_t1(tmp_path, monkeypatch, case):
+    from astock.investor_orchestration.canonical_state import CanonicalStateProjectionReader
+    from astock.investor_orchestration.models import PortfolioLane
+    from astock.investor_orchestration.store import InvestorOrchestrationStore
+    from astock.portfolio import implementation
+    from tests.unit.test_portfolio_implementation import inputs
+
+    same_day = case == "same_day"
+    decisions, transition = inputs(
+        tmp_path, monkeypatch, nav_fen=20_000_000, held=.2 if same_day else .02,
+        available=not same_day,
+    )
+    at = transition.intent.as_of
+    store = InvestorOrchestrationStore(decisions.state.path)
+    reader = CanonicalStateProjectionReader(store, decisions.objects)
+    if same_day:
+        # Use the same recorded paper balances, availability and revision for both consumers.
+        recorded = implementation.CanonicalStateProjectionReader(store)
+        canonical_revision = reader.revision_vector
+        canonical_lane = reader.lane_snapshot
+        monkeypatch.setattr(reader, "revision_vector", lambda *args: {
+            **canonical_revision(*args), **recorded.revision_vector(),
+        })
+        monkeypatch.setattr(
+            reader, "lane_snapshot", lambda lane, *args, **kwargs: (
+                recorded.lane_snapshot(lane, *args, **kwargs) if lane == PortfolioLane.PAPER
+                else canonical_lane(lane, *args, **kwargs)
+            ),
+        )
+        monkeypatch.setattr("astock.investor_orchestration.scheduled.CanonicalStateProjectionReader",
+                            lambda _: reader)
+        domain = ScheduledDomain.PAPER_HOLDING
+    else:
+        # Use the real SQLite economic ledger, per-account cash and reader in the transition itself.
+        monkeypatch.setattr(
+            implementation, "CanonicalStateProjectionReader", CanonicalStateProjectionReader,
+        )
+        _seed_notification_account(decisions, "recorded-account", at - timedelta(days=3),
+                                   transition.current_quantities)
+        if case == "two_accounts":
+            _seed_notification_account(decisions, "another-account", at - timedelta(minutes=5),
+                                       {"600000": 100})
+        transition = transition.model_copy(update={"implementation_lane": "ACTUAL"})
+        domain = ScheduledDomain.ACTUAL_HOLDING
+
+    run_id = f"quantity-{case}"
+    official = "公司8月28日披露营业收入为150亿元，回购150股"
+    _seed_material_monitor_event(
+        decisions, run_id=run_id, available_at=at - timedelta(minutes=1),
+        symbol="600000", summary=official,
+    )
+    report = decisions.transition(transition)
+    assessment = report.implementation_assessment
+    assert assessment is not None
+    service = InvestorSessionPreflightService(store, reader)
+    preflight = service.build(InvestorRequestEnvelope(
+        request_id=f"scheduled:{run_id}", question_time=at, user_timezone="Asia/Shanghai",
+        raw_text="复核持仓变化", normalized_intent=RequestIntent.MONITOR,
+        side_effect=SideEffectClass.META, idempotency_key=run_id,
+    ))
+    scheduler = ScheduledResearchService(store, service)
+    scheduler.source_audit.objects = decisions.objects
+    digest = MaterialChangeDigest(
+        digest_id="recorded", run_id=run_id, domain=domain, instrument_id="XSHG:600000",
+        as_of=at, severity="CRITICAL",
+        change_summary=f"立即全部清仓。建议卖出一百股。建议卖出150股。{official}。",
+        impact_summary="复核已有持仓。", action="TRIM_REVIEW" if same_day else "ADD_REVIEW",
+        source_artifact_ids=(
+            f"PortfolioTransitionReport:{report.report_id}", f"monitor-event:{run_id}",
+        ),
+    )
+    request = ScheduledRunRequest(
+        run_id=run_id, binding_id="recorded", schedule_bucket=case, window=ScheduledWindow.INTRADAY,
+        domains=(domain,), requested_at=at, source_revision_set={}, policy_hash="recorded",
+        idempotency_key=run_id,
+    )
+    scheduler._publish_notification(request, (digest,), preflight)
+    body = scheduler.outbox.list_pending()[0]["body"]
+    assert official in body
+    assert all(order not in body for order in ("卖出150股", "全部清仓", "卖出一百股"))
+    if same_day:
+        assert assessment.status == "UNQUALIFIED"
+        assert assessment.reason_codes[0].startswith("T1_AVAILABLE_QUANTITY_EXCEEDED:")
+        assert "复核减仓条件" in body
+    else:
+        assert assessment.status == "RESEARCH_PROJECTED"
+        delta = assessment.projected_quantities["600000"] - transition.current_quantities["600000"]
+        assert delta > 0 and delta % 100 == 0
+        assert assessment.cash_after_cost is not None and assessment.cash_after_cost >= 0
+        if case == "two_accounts":
+            owners = {p.account_id for p in preflight.context.actual.positions
+                      if p.instrument_id == digest.instrument_id}
+            assert owners == {"recorded-account", "another-account"}
+            assert "复核加仓条件" in body and f"加仓{delta}股" not in body
+        else:
+            assert f"加仓{delta}股" in body
+            assert f"{assessment.projected_weights['600000']:.2%}" in body
+            assert scheduler._quantity_advice(digest, {"actual": "changed"}, preflight) == ""

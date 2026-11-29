@@ -2,14 +2,14 @@
 
 > 状态：CURRENT
 > 是否已经实现：是
-> 更新日期：2026-09-10
+> 更新日期：2026-11-29
 > 活动注册表：`configs/research_skills.yaml` / `research-skills-v4`
 
 ## 1. 定位
 
 Serenity 是 AStockMultiAgent 的证据约束型 Specialist 方法层，不是独立交易系统、第二套估值系统或额外投委会。项目不 vendoring、也不在正常运行时执行两个上游仓库源码；只把冻结并审计过的方法映射成本地 typed contracts，再由现有 Research Runtime、Evidence/PIT、Committee 与 Portfolio 链消费。
 
-当前上游为 `muxuuu/serenity-skill` 与 `haskaomni/serenity-skill`。活动上游审计为 v5，二者共享 `third_party/audits/serenity/local-adaptation-release-v1.json` 证明本地适配文件身份；历史 v4 manifest 保留用于 provenance，不作为当前活动注册表。
+当前上游为 `muxuuu/serenity-skill` 与 `haskaomni/serenity-skill`。活动上游审计由 `configs/research_skills.yaml` 指定，二者共享 `third_party/audits/serenity/local-adaptation-release-v2.json` 证明本地适配文件身份。上游审计冻结不随本地改动重写；已审查的本地实现变化在共享 release 中同步文件和集合哈希，历史 manifest 仅供来源追溯。
 
 ## 2. 当前机器合同
 
@@ -37,7 +37,7 @@ Serenity 是 AStockMultiAgent 的证据约束型 Specialist 方法层，不是�
 
 ## 5. 开源治理
 
-活动 v5 upstream manifest 负责冻结 repository、commit、MIT license、reviewed files、local mappings 与 adaptation decision；共享 `LocalAdaptationRelease` 单独冻结当前本地实现文件 hash。这样一次本地安全重构只需更新一个共享 release，而不会在两个 upstream manifest 中重复维护同一套本地 hash。
+活动 upstream manifest 负责冻结 repository、commit、MIT license、reviewed files、local mappings 与 adaptation decision；共享 `LocalAdaptationRelease` 单独冻结当前本地实现文件 hash。这样一次本地安全重构只需更新一个共享 release，而不会在两个 upstream manifest 中重复维护同一套本地 hash。
 
 `open-source-audit-status` 是当前离线审计入口。正常 runtime 保持 `normal_runtime_network_required=false`、`source_vendored=false`；上游 commit 变化只能触发开发审计/升级决策，不能自动下载、替换 contract、改变权重或取得生产权限。
 
@@ -51,8 +51,8 @@ Forecast/Valuation 的唯一数值账本仍是 Phase 9 Python deterministic arti
 
 路由集合规模很小，family/group 冲突检查为小常数 O(n²)，不值得引入额外图基础设施。日均线 compiler 单证券扫描 O(n)，只读取已有 canonical bars，不复制全市场事实；正常路径不增加上游网络 I/O。
 
-回滚时可关闭 compiler/autoresolve 并继续接受旧单 Serenity frozen input；v5 活动审计可切回仍保留的 v4 历史 manifest。回滚不得删除历史 artifact、原始 Evidence 或 ObjectStore 内容。
+回滚时可关闭 compiler/autoresolve 并继续接受旧单 Serenity frozen input；回滚对应的活动审计必须与恢复的本地实现一致。回滚不得删除历史 artifact、原始 Evidence 或 ObjectStore 内容。
 
 ## 8. 验收入口
 
-核心回归覆盖 `tests/unit/test_open_source_audits.py`、`tests/integration/test_research_core.py`、`tests/integration/test_research_diagnostics.py`、`tests/integration/test_research_runtime_complete.py`。发布级验收仍服从 `AGENTS.md` 的 L3 工作流：专项测试之后必须在最终冻结树执行 Ruff、Pyright、文档合同、全仓 pytest、`git diff --check` 与 defect-first Review。
+核心回归覆盖 `tests/unit/test_open_source_audits.py`、`tests/integration/test_research_core.py`、`tests/integration/test_research_diagnostics.py`、`tests/integration/test_research_runtime_complete.py`。验收服从 `AGENTS.md` 的影响分级：在冻结输入上完成实际受影响专业测试、Ruff、Pyright、文档合同、差异卫生与独立缺陷审查；只有共享基础、迁移/依赖或未解释跨域影响等条件才扩大至全仓测试。

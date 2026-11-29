@@ -849,6 +849,8 @@ def test_daily_tracking_schedule_uses_injected_trading_calendar() -> None:
     config = yaml.safe_load(
         (PROJECT_ROOT / "configs/scheduled_investor_tracking_v1.yaml").read_text(encoding="utf-8")
     )
+    assert config["windows"]["INTRADAY"]["local_times"] == []
+    config["windows"]["INTRADAY"]["local_times"] = ["10:30"]
     schedule = DailyTrackingSchedule.from_config(
         config,
         is_trading_day=lambda day: day == _now().date(),
@@ -856,13 +858,18 @@ def test_daily_tracking_schedule_uses_injected_trading_calendar() -> None:
     assert schedule.due(datetime(2026, 9, 7, 10, 35, tzinfo=ZoneInfo("Asia/Shanghai"))) == (
         (ScheduledWindow.INTRADAY, "2026-09-07:INTRADAY:10:30"),
     )
-    assert schedule.due(datetime(2026, 9, 8, 10, 35, tzinfo=ZoneInfo("Asia/Shanghai"))) == ()
+    closed_at = datetime(2026, 9, 8, 10, 35, tzinfo=ZoneInfo("Asia/Shanghai"))
+    assert schedule.due(closed_at) == ()
+    host = schedule.plan(closed_at, include_closed=True, max_catch_up_buckets=0)
+    assert not host.trading_day
+    assert host.due == ((ScheduledWindow.INTRADAY, "2026-09-08:INTRADAY:10:30"),)
 
 
 def test_daily_tracking_schedule_has_bounded_catch_up_and_expiry() -> None:
     config = yaml.safe_load(
         (PROJECT_ROOT / "configs/scheduled_investor_tracking_v1.yaml").read_text(encoding="utf-8")
     )
+    config["windows"]["INTRADAY"]["local_times"] = ["10:30", "14:00"]
     schedule = DailyTrackingSchedule.from_config(config, is_trading_day=lambda _: True)
     catch_up = schedule.plan(
         datetime(2026, 9, 7, 11, 0, tzinfo=ZoneInfo("Asia/Shanghai")),
@@ -870,7 +877,7 @@ def test_daily_tracking_schedule_has_bounded_catch_up_and_expiry() -> None:
         catch_up_minutes=180,
         max_catch_up_buckets=1,
     )
-    assert catch_up.due == ((ScheduledWindow.PRE_OPEN, "2026-09-07:PRE_OPEN:09:10"),)
+    assert catch_up.due == ((ScheduledWindow.PRE_OPEN, "2026-09-07:PRE_OPEN:08:40"),)
     assert catch_up.expired == ()
 
     post_lunch = schedule.plan(
@@ -881,17 +888,25 @@ def test_daily_tracking_schedule_has_bounded_catch_up_and_expiry() -> None:
     )
     assert post_lunch.due == ((ScheduledWindow.INTRADAY, "2026-09-07:INTRADAY:14:00"),)
     assert post_lunch.expired == (
-        (ScheduledWindow.PRE_OPEN, "2026-09-07:PRE_OPEN:09:10"),
+        (ScheduledWindow.PRE_OPEN, "2026-09-07:PRE_OPEN:08:40"),
         (ScheduledWindow.INTRADAY, "2026-09-07:INTRADAY:10:30"),
     )
 
 
+@pytest.mark.parametrize("legacy_order", [False, True])
 def test_schedule_tick_cli_runs_due_bucket_and_is_idempotent(
-    store: InvestorOrchestrationStore,
+    store: InvestorOrchestrationStore, legacy_order: bool,
 ) -> None:
     _seed_existing_state(store)
     service = ScheduledResearchService(store, InvestorSessionPreflightService(store))
-    policy = _scheduled_policy()
+    config = yaml.safe_load(
+        (PROJECT_ROOT / "configs/scheduled_investor_tracking_v1.yaml").read_text(encoding="utf-8")
+    )
+    if legacy_order:
+        for section_name in ("domains", "windows"):
+            names = list(config[section_name])
+            config[section_name] = {k: config[section_name][k] for k in (*names[1:], names[0])}
+    policy = policy_from_config(config)
     service.register_policy(policy)
     service.register_binding(
         ScheduledTaskBinding(
@@ -907,10 +922,13 @@ def test_schedule_tick_cli_runs_due_bucket_and_is_idempotent(
             consent_hash=content_hash("tick-consent"),
         )
     )
+    config["windows"]["INTRADAY"]["local_times"] = ["10:30"]
+    host_config = store.path.parent / "host_schedule.yaml"
     command = [
         "investor",
         "schedule-tick",
         "tick-three-domain",
+        "--config-path", str(host_config),
         "--at",
         "2026-09-07T10:35:00",
         "--catch-up-minutes",
@@ -918,12 +936,34 @@ def test_schedule_tick_cli_runs_due_bucket_and_is_idempotent(
         "--database",
         str(store.path),
     ]
+    if legacy_order:
+        from copy import deepcopy
+
+        for keys, value in (
+            (("domains", "PAPER_HOLDING", "action_policy"), "PROPOSE_ONLY"),
+            (("domains", "PAPER_HOLDING", "allow_confirmed_order_replay"), False),
+            (("domains", "WATCHLIST"), None),
+            (("windows", "POST_CLOSE"), None),
+            (("max_subjects_per_run",), policy.max_subjects_per_run + 1),
+        ):
+            changed = deepcopy(config)
+            section = changed
+            for key in keys[:-1]:
+                section = section[key]
+            if value is None:
+                del section[keys[-1]]
+            else:
+                section[keys[-1]] = value
+            host_config.write_text(yaml.safe_dump(changed), encoding="utf-8")
+            denied = CliRunner().invoke(root_cli_app, command)
+            assert denied.exit_code == 2 and "config policy hash" in denied.output, keys
+    host_config.write_text(yaml.safe_dump(config), encoding="utf-8")
     first = CliRunner().invoke(root_cli_app, command)
     assert first.exit_code == 3, first.output
     first_payload = yaml.safe_load(first.output)
     assert first_payload["status"] == "DEGRADED"
     assert first_payload["due_buckets"] == ["2026-09-07:INTRADAY:10:30"]
-    assert first_payload["expired_buckets"] == ["2026-09-07:PRE_OPEN:09:10"]
+    assert first_payload["expired_buckets"] == ["2026-09-07:PRE_OPEN:08:40"]
     assert all(item["economic_write_count"] == 0 for item in first_payload["receipts"])
     assert all(item["outcome"] == "DEGRADED" for item in first_payload["receipts"])
 
@@ -940,9 +980,60 @@ def test_schedule_tick_cli_runs_due_bucket_and_is_idempotent(
             connection.execute("SELECT COUNT(*) FROM scheduled_research_attempts").fetchone()[0]
             == 1
         )
-    assert store.completed_schedule_buckets("tick-three-domain") == {"2026-09-07:PRE_OPEN:09:10"}
+    assert store.completed_schedule_buckets("tick-three-domain") == {"2026-09-07:PRE_OPEN:08:40"}
     checkpoint = store.get_scheduled_checkpoint("tick-three-domain", "2026-09-07:INTRADAY:10:30")
     assert checkpoint is not None and checkpoint["status"] == "PENDING_INPUTS"
+
+    # Two overdue windows at the same instant compete for the one catch-up slot.
+    # Tick must use the binding order even when the host serializer sorts its mappings.
+    config["windows"]["INTRADAY"]["local_times"] = ["08:40"]
+    host_config.write_text(yaml.safe_dump(config), encoding="utf-8")
+    command[command.index("--at") + 1] = "2026-09-08T10:00:00"
+    command[command.index("--catch-up-minutes") + 1] = "180"
+    tied = CliRunner().invoke(root_cli_app, [*command, "--max-catch-up-buckets", "1"])
+    assert tied.exit_code == 3, tied.output
+    bucket_window = "INTRADAY" if legacy_order else "PRE_OPEN"
+    assert yaml.safe_load(tied.output)["due_buckets"] == [f"2026-09-08:{bucket_window}:08:40"]
+
+
+def test_schedule_tick_rejects_added_members_before_running_subset_binding(
+    store: InvestorOrchestrationStore, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = yaml.safe_load(
+        (PROJECT_ROOT / "configs/scheduled_investor_tracking_v1.yaml").read_text(encoding="utf-8")
+    )
+    config = {
+        **original,
+        "domains": {"PAPER_HOLDING": original["domains"]["PAPER_HOLDING"]},
+        "windows": {"INTRADAY": {**original["windows"]["INTRADAY"], "local_times": ["10:30"]}},
+    }
+    path = store.path.parent / "host_schedule.yaml"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    runner = CliRunner()
+    db = ["--database", str(store.path)]
+    initialized = runner.invoke(
+        root_cli_app, ["investor", "schedule-policy-init", "--config-path", str(path), *db],
+    )
+    assert initialized.exit_code == 0, initialized.output
+    bound = runner.invoke(
+        root_cli_app, ["investor", "schedule-bind", "subset", "host",
+                       "--consent-hash", content_hash("subset-consent"), *db],
+    )
+    assert bound.exit_code == 0, bound.output
+
+    def forbidden_run(*args, **kwargs):
+        pytest.fail("an unbound member must be refused before scheduling any research")
+
+    monkeypatch.setattr(ScheduledResearchService, "run", forbidden_run)
+    for section, name in (("domains", "WATCHLIST"), ("windows", "POST_CLOSE")):
+        host = {**config, section: {**config[section], name: original[section][name]}}
+        path.write_text(yaml.safe_dump(host), encoding="utf-8")
+        denied = runner.invoke(
+            root_cli_app, ["investor", "schedule-tick", "subset", "--config-path", str(path),
+                           "--at", "2026-09-07T10:35:00", *db],
+        )
+        assert denied.exit_code == 2 and "config policy hash" in denied.output, name
+        assert store.get_scheduled_checkpoint("subset", "2026-09-07:INTRADAY:10:30") is None
 
 
 def test_three_domain_scheduled_tracking_is_idempotent_and_advisory(
@@ -1519,6 +1610,6 @@ def test_preflight_projects_lightweight_position_documents_idempotently(
     assert monitor.exists()
     monitor_text = monitor.read_text(encoding="utf-8")
     assert "不得下真实交易指令" in monitor_text
-    assert "PRE_OPEN@09:10" in monitor_text and "POST_CLOSE@15:30" in monitor_text
+    assert "PRE_OPEN@08:40" in monitor_text and "POST_CLOSE@15:30" in monitor_text
     service.build(_request(request_id="position-doc-two"))
     assert state.stat().st_mtime_ns == first_mtime

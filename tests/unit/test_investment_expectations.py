@@ -19,7 +19,7 @@ from astock.schemas.full_research import (
 
 DEFAULTS = {
     "capital_rmb": 100000,
-    "target_annual_return": 1.0,
+    "target_annual_return": None,
 }
 
 
@@ -56,7 +56,7 @@ def _record_receipt(
     )
 
 
-def test_expectation_defaults_to_100k_and_100_percent_without_history() -> None:
+def test_expectation_defaults_to_100k_without_a_return_target() -> None:
     resolved = resolve_investment_expectation(
         raw_text="推荐明天可以买的投资组合",
         supplied_assumptions=None,
@@ -66,9 +66,9 @@ def test_expectation_defaults_to_100k_and_100_percent_without_history() -> None:
     )
 
     assert resolved.capital_rmb == Decimal("100000")
-    assert resolved.target_annual_return == Decimal("1")
+    assert resolved.target_annual_return is None
     assert resolved.capital_source is InvestmentExpectationValueSource.DEFAULT
-    assert resolved.target_annual_return_source is InvestmentExpectationValueSource.DEFAULT
+    assert resolved.target_annual_return_source is None
 
 
 def test_expectation_reads_explicit_chinese_principal_and_annual_target() -> None:
@@ -140,7 +140,7 @@ def test_expectation_inherits_missing_fields_independently_from_recent_history(
     assert resolved.target_annual_return_source is InvestmentExpectationValueSource.CURRENT_USER
 
 
-def test_newer_model_default_cannot_hide_older_user_preference(
+def test_only_the_recent_explicit_principal_carries_forward(
     tmp_path: Path,
 ) -> None:
     state, objects = _stores(tmp_path)
@@ -176,9 +176,9 @@ def test_newer_model_default_cannot_hide_older_user_preference(
     )
 
     assert resolved.capital_rmb == Decimal("240000")
-    assert resolved.target_annual_return == Decimal("0.35")
+    assert resolved.target_annual_return is None
     assert resolved.capital_source is InvestmentExpectationValueSource.RECENT_HISTORY
-    assert resolved.target_annual_return_source is InvestmentExpectationValueSource.RECENT_HISTORY
+    assert resolved.target_annual_return_source is None
 
 
 def test_old_receipt_only_counts_capital_when_user_constraints_recorded_it(tmp_path: Path) -> None:
@@ -236,7 +236,7 @@ def test_corrupt_recent_history_falls_through_without_blocking(tmp_path: Path) -
     )
 
     assert resolved.capital_rmb == Decimal("180000")
-    assert resolved.target_annual_return == Decimal("0.25")
+    assert resolved.target_annual_return is None
 
 
 def test_recent_artifact_records_is_bounded(tmp_path: Path) -> None:

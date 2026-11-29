@@ -85,8 +85,15 @@ class SemanticFunnelService:
             "input_manifest_sha256": content_hash(manifest),
         }
 
-    def run(self, author_source_id: str) -> SemanticFunnelExecution:
-        records, _ = self._eligible_records(author_source_id)
+    def run(
+        self, author_source_id: str, *, version_ids: tuple[str, ...] | None = None,
+    ) -> SemanticFunnelExecution:
+        if version_ids is None:
+            records, _ = self._eligible_records(author_source_id)
+        else:
+            records = self.knowledge_repository.verified_content_versions(
+                author_source_id, version_ids
+            )
         if not records:
             raise ValueError(
                 f"no DETAIL_VERIFIED answers, articles or thoughts for {author_source_id}"

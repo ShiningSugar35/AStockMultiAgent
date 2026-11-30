@@ -201,7 +201,8 @@ class EnterpriseIntelligenceService:
             "POSITIVE", "NEGATIVE", "MIXED", "NEUTRAL", "UNKNOWN"
         ] = "UNKNOWN",
         impact_horizon: str = "90D",
-        already_priced_probability: Decimal = Decimal("0.5"),
+        already_priced_probability: Decimal | None = None,
+        pricing_basis: str | None = None,
     ) -> NewsEvent:
         resolution_artifact_id = (
             f"EnterpriseIntelligenceResolution:{resolution.resolution_id}"
@@ -264,6 +265,13 @@ class EnterpriseIntelligenceService:
             expected_direction=expected_direction,
             impact_horizon=impact_horizon,
             already_priced_probability=already_priced_probability,
+            pricing_basis=(
+                pricing_basis if already_priced_probability is not None or pricing_basis is not None
+                else (
+                    "Enterprise observations establish the event, "
+                    "but do not measure market pricing."
+                )
+            ),
             summary=preferred.summary,
             created_at=resolution.resolved_at,
         )

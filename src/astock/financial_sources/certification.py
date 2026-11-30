@@ -6,6 +6,8 @@ import re
 from datetime import date
 from decimal import Decimal, InvalidOperation
 
+import fitz
+
 from astock.core.hashing import content_hash
 from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore
@@ -47,19 +49,22 @@ _UNIT_MULTIPLIERS = {
     FinancialUnit.MILLION_CNY: Decimal("1000000"),
     FinancialUnit.HUNDRED_MILLION_CNY: Decimal("100000000"),
 }
+_STATEMENT_NUMBER_PREFIX = (
+    r"(?:(?:\d+\s*[、.．]|[（(]\s*[一二三四五六七八九十百零〇\d]+\s*[）)])\s*)?"
+)
 _TABLE_HEADING_RE = re.compile(
-    r"(?m)^[ \t]*(?:\d+\s*[、.．]\s*)?(?P<title>(?:合并|母公司|公司)?"
+    rf"(?m)^[ \t]*{_STATEMENT_NUMBER_PREFIX}(?P<title>(?:合并|母公司|公司)?"
     r"(?:年\s*初\s*到\s*报\s*告\s*期\s*末)?"
     r"(?:资产负债表|利润表|现金流量表))[ \t]*$"
 )
 _YTD_HEADING_RE = re.compile(
-    r"(?m)^[ \t]*(?:\d+\s*[、.．]\s*)?合并年\s*初\s*到\s*报\s*告\s*期\s*末"
+    rf"(?m)^[ \t]*{_STATEMENT_NUMBER_PREFIX}合并年\s*初\s*到\s*报\s*告\s*期\s*末"
     r"(?:利润表|现金流量表)[ \t]*$"
 )
 _YTD_COLUMNS_RE = re.compile(r"本\s*期\s*发\s*生\s*额[\s\S]{0,120}?上\s*期\s*发\s*生\s*额")
 _CURRENCY_TOKEN_RE = re.compile(r"币种\s*[:：]\s*人民币")
 _CURRENCY_DECLARATION_RE = re.compile(r"币种\s*[:：]\s*(?P<currency>[^\s，,；;]+)")
-_UNIT_TOKEN_RE = re.compile(r"单位\s*[:：]\s*(百万元|万元|千元|亿元|元)")
+_UNIT_TOKEN_RE = re.compile(r"单位\s*[:：]\s*(?:人民币\s*)?(百万元|万元|千元|亿元|元)")
 _BALANCE_RELATIVE_PERIOD_RE = re.compile(
     r"期\s*末\s*余\s*额[\s\S]{0,120}?期\s*初\s*余\s*额"
 )
@@ -72,7 +77,7 @@ _GENERIC_PERIOD_TOKEN_RE = re.compile(
     r"\d{4}\s*年\s*(?:"
     r"\d{1,2}\s*月\s*\d{1,2}\s*日|"
     r"度|半\s*年\s*度|(?:(?:第|前)\s*)?[一三123]\s*季\s*度|"
-    r"1\s*[-－—至]\s*(?:3|6|9|12)\s*月"
+    r"(?:1[0-2]|[1-9])\s*[-－—至]\s*(?:1[0-2]|[1-9])\s*月"
     r")"
 )
 _NUMBER_TOKEN_RE = re.compile(
@@ -106,6 +111,7 @@ def _unmatched_value_code(mapping: FinancialFieldMapping, match_count: int) -> s
 class FinancialPdfCertifier:
     def __init__(self, state: StateStore, objects: ObjectStore) -> None:
         self.objects = objects
+        self._sparse_cells: dict[tuple[str, int], list[list[str | None]]] = {}
         self.pages = DocumentPageRepository(state)
         self.evidence = ClaimEvidenceService(
             objects,
@@ -240,6 +246,21 @@ class FinancialPdfCertifier:
             )
         return facts, list(dict.fromkeys(reasons))
 
+    def _cash_flow_cells(
+        self, report: OfficialFinancialReport, page_number: int,
+    ) -> list[list[str | None]]:
+        """Preserve empty comparative cells when the text layer omits them."""
+        key = (report.snapshot.object_sha256, page_number)
+        if key not in self._sparse_cells:
+            with fitz.open(stream=self.objects.get_bytes(key[0]), filetype="pdf") as document:
+                page = document[page_number - 1]
+                tables = page.find_tables()
+                self._sparse_cells[key] = (
+                    [row for table in tables.tables for row in table.extract()]
+                    if tables is not None else []
+                )
+        return self._sparse_cells[key]
+
     def _exact_matches(
         self,
         report: OfficialFinancialReport,
@@ -261,9 +282,17 @@ class FinancialPdfCertifier:
         # Some exchange PDFs split a consolidated heading and its unit across pages.
         # Stay inside the same bounded statement segment, never an adjacent table.
         header_parts: list[str] = []
-        for _page_id, text, start, end in segments:
-            header_parts.append(text[start:end])
-            if _UNIT_TOKEN_RE.search("\n".join(header_parts)):
+        for _page_id, text, start, end in segments[:2]:
+            part = text[start:end]
+            if header_parts:
+                part = part[:500]
+                # A repeated issuer/report masthead is not a statement date column.
+                part = re.sub(
+                    r"(?m)^[^\n]{0,100}\d{4}\s*年\s*第[一二三四1234]季度报告[ \t]*$",
+                    "", part, count=1,
+                )
+            header_parts.append(part)
+            if _UNIT_TOKEN_RE.search(part) and "项目" in part:
                 break
         header_text = "\n".join(header_parts)[:_HEADER_SCAN_CHARS]
         header = _statement_header_identity(
@@ -278,7 +307,7 @@ class FinancialPdfCertifier:
             _cash_dividend_header_is_explicit(header_text, period_end, period_type)
         ):
             return []
-        statement_unit, period_column_count = header
+        statement_unit, period_column_count, target_column = header
         field_unit = (
             FinancialUnit.SHARES
             if mapping.unit is FinancialUnit.SHARES
@@ -291,8 +320,20 @@ class FinancialPdfCertifier:
             rows = (
                 _cash_dividend_rows(segment_text, mapping.official_label, period_column_count)
                 if mapping.field_code is FinancialFieldCode.CASH_DIVIDENDS_PAID
-                else _logical_row_values(segment_text, label_re, period_column_count)
+                else _logical_row_values(segment_text, label_re, period_column_count, target_column)
             )
+            if (
+                not rows and period_column_count == 2
+                and mapping.statement_type is FinancialStatementType.CASH_FLOW_STATEMENT
+                and mapping.field_code is not FinancialFieldCode.CASH_DIVIDENDS_PAID
+            ):
+                candidates = _logical_row_values(segment_text, label_re, 1)
+                if candidates:
+                    page = next(item for item in report.pages if item.page_id == page_id)
+                    cells = self._cash_flow_cells(report, page.page_number)
+                    rows = [
+                        row for row in candidates if _current_cell_matches(cells, label_re, row[2])
+                    ]
             for row_start, row_end, value in rows:
                 absolute_start = segment_start + row_start
                 absolute_end = segment_start + row_end
@@ -388,7 +429,13 @@ def _statement_segments(
         if page.extraction_method is not PageExtractionMethod.NATIVE_TEXT or page.ocr_applied:
             continue
         text = objects.get_bytes(page.text_object_sha256).decode("utf-8")
-        headings = list(_TABLE_HEADING_RE.finditer(text))
+        # Management variance tables may wrap the column name “合并资产负债表项目”
+        # after “表”. The explicit variance/explanation header distinguishes them
+        # from consolidated statements, including when both appear in one report.
+        headings = [
+            item for item in _TABLE_HEADING_RE.finditer(text)
+            if not re.search(r"变动幅度[^\n]{0,60}变动说明", text[item.end():item.end() + 160])
+        ]
         native.append((page, text, headings))
         for match in headings:
             normalized = re.sub(
@@ -423,7 +470,7 @@ def _statement_header_identity(
     period_end: date,
     period_type: FinancialPeriodType,
     statement_type: FinancialStatementType,
-) -> tuple[FinancialUnit, int] | None:
+) -> tuple[FinancialUnit, int, int] | None:
     currency = list(_CURRENCY_TOKEN_RE.finditer(header_text))
     currency_declarations = list(_CURRENCY_DECLARATION_RE.finditer(header_text))
     units = list(_UNIT_TOKEN_RE.finditer(header_text))
@@ -450,24 +497,52 @@ def _statement_header_identity(
         ):
             # The exact official Q3 report supplies year/quarter; its consolidated
             # cumulative table identifies current/prior YTD columns explicitly.
-            return _UNITS[units[0].group(1)], 2
+            return _UNITS[units[0].group(1)], 2, 0
         if statement_type is not FinancialStatementType.BALANCE_SHEET:
             return None
         if _GENERIC_PERIOD_TOKEN_RE.search(header_text) is not None:
             return None
         if _BALANCE_RELATIVE_PERIOD_RE.search(header_text) is None:
             return None
-        return _UNITS[units[0].group(1)], 2
+        return _UNITS[units[0].group(1)], 2, 0
     period_column_count = (
         2 if statement_type is FinancialStatementType.BALANCE_SHEET
         and _BALANCE_RELATIVE_PERIOD_RE.search(header_text) else 1
     )
+    bound_column: int | None = None
     for target in target_matches:
         line_start = header_text.rfind("\n", 0, target.start()) + 1
         line_end = header_text.find("\n", target.end())
         if line_end < 0:
             line_end = len(header_text)
         line = header_text[line_start:line_end]
+        columns = list(_GENERIC_PERIOD_TOKEN_RE.finditer(line))
+        if len(columns) > 1:
+            offset = target.start() - line_start
+            selected = [i for i, column in enumerate(columns) if column.start() == offset]
+            if len(selected) != 1:
+                return None
+            index = selected[0]
+            if index:
+                # A quarter and year-to-date amount can share one expressly labelled
+                # income row. Accept only the complete current/prior-period quartet.
+                periods = {
+                    re.sub(r"[－—至]", "-", re.sub(r"\s+", "", column.group()))
+                    for column in columns
+                }
+                quarter_start = period_end.month - 2
+                expected = {
+                    f"{year}年{start}-{period_end.month}月"
+                    for year in (period_end.year, period_end.year - 1)
+                    for start in (1, quarter_start)
+                }
+                if (statement_type is not FinancialStatementType.INCOME_STATEMENT
+                        or period_type is not FinancialPeriodType.QUARTERLY
+                        or len(columns) != 4 or len(expected) != 4 or periods != expected):
+                    return None
+            if bound_column is not None and index != bound_column:
+                return None
+            bound_column = index
         period_column_count = max(
             period_column_count,
             len(_GENERIC_PERIOD_TOKEN_RE.findall(line)),
@@ -480,7 +555,7 @@ def _statement_header_identity(
         max((len(_GENERIC_PERIOD_TOKEN_RE.findall(line))
              for line in column_header_lines), default=1),
     )
-    return _UNITS[units[0].group(1)], period_column_count
+    return _UNITS[units[0].group(1)], period_column_count, bound_column or 0
 
 
 def _official_period_semantics(
@@ -620,10 +695,21 @@ def _cash_dividend_rows(
     return matches
 
 
+def _current_cell_matches(
+    cells: list[list[str | None]], label: re.Pattern[str], value: Decimal,
+) -> bool:
+    matches = [row for row in cells if len(row) in {3, 4} and label.search(row[0] or "")]
+    if len(matches) != 1:
+        return False
+    current = (matches[0][-2] or "").strip()
+    return bool(_NUMBER_TOKEN_RE.fullmatch(current)) and _parse_decimal(current) == value
+
+
 def _logical_row_values(
     segment_text: str,
     label_re: re.Pattern[str],
     period_column_count: int,
+    target_column: int = 0,
 ) -> list[tuple[int, int, Decimal]]:
     lines = list(re.finditer(r"(?m)^.*(?:\n|$)", segment_text))
     result: list[tuple[int, int, Decimal]] = []
@@ -642,11 +728,26 @@ def _logical_row_values(
             first_relative_end = first_line_end - row_start
             if label_match.start() >= first_relative_end:
                 continue
+            if re.search(r"[一-鿿]", window[label_match.end():].partition("\n")[2]):
+                break
+            if target_column:
+                # A missing cell or document note must not shift a later YTD value.
+                amounts = window[label_match.end():].strip().split()
+                if len(amounts) != period_column_count or not all(
+                    _NUMBER_TOKEN_RE.fullmatch(token) for token in amounts
+                ):
+                    break
+                value = _parse_decimal(amounts[target_column])
+                if value is not None:
+                    result.append((row_start, row_end, value))
+                break
             numeric = [
                 parsed
                 for token in _NUMBER_TOKEN_RE.findall(window)
                 if (parsed := _parse_decimal(token)) is not None
             ]
+            if period_column_count == 1 and len(numeric) > 1:
+                break
             if len(numeric) < period_column_count:
                 continue
             result.append((row_start, row_end, numeric[-period_column_count]))

@@ -86,9 +86,21 @@ class OfficialFinancialReportService:
         as_of: datetime,
         live: bool,
         allow_network: bool = True,
+        visible_captures_only: bool = False,
     ) -> OfficialFinancialReport | None:
+        if visible_captures_only and allow_network:
+            raise ValueError("historical capture selection requires the offline capture lane")
         if not allow_network:
-            candidates = self._captured_candidates(company_id, period_end, period_type)
+            candidates = self._captured_candidates(
+                company_id, period_end, period_type, defer_pdf_check=visible_captures_only,
+            )
+            if visible_captures_only:
+                candidates = [
+                    item for item in candidates if max(
+                        item.document.published_at, item.snapshot.available_to_system_at,
+                        item.index_snapshot.available_to_system_at,
+                    ) <= as_of
+                ]
         elif live:
             local_candidates = self._captured_candidates(company_id, period_end, period_type)
             try:
@@ -105,15 +117,19 @@ class OfficialFinancialReportService:
             candidates = _deduplicate_candidates([*local_candidates, *remote_candidates])
         else:
             candidates = self._recorded_candidates(company_id, period_end, period_type)
-        eligible = candidates
-        if not eligible:
+        if not candidates:
             return None
+        eligible = sorted(
+            candidates, key=lambda item: (item.document.published_at, item.document.document_id),
+        )
         previous_source: str | None = None
+        if visible_captures_only:
+            chosen, previous_source = _latest_visible_capture(eligible)
+            eligible = [chosen]
+            if not self.objects.verify(eligible[0].snapshot.object_sha256):
+                raise ValueError("selected official capture PDF integrity check failed")
         reports: list[OfficialFinancialReport] = []
-        for candidate in sorted(
-            eligible,
-            key=lambda item: (item.document.published_at, item.document.document_id),
-        ):
+        for candidate in eligible:
             document = candidate.document
             snapshot = candidate.snapshot
             index_snapshot = candidate.index_snapshot
@@ -151,12 +167,20 @@ class OfficialFinancialReportService:
         company_id: str,
         period_end: date,
         period_type: FinancialPeriodType,
+        *, defer_pdf_check: bool = False,
     ) -> list[_OfficialFinancialCandidate]:
         with self.state.connect() as connection:
             rows = connection.execute(
                 "SELECT artifact_id,schema_version,object_hash,input_hashes_json "
                 "FROM artifact_registry WHERE type='OfficialWebDocumentCapture' "
-                "ORDER BY created_at,artifact_id"
+                "AND json_extract(input_hashes_json,'$[0]') IN ("
+                "SELECT i.object_hash FROM source_document d "
+                "JOIN document_snapshot ds ON ds.document_id=d.document_id "
+                "JOIN source_snapshot_index i ON i.snapshot_id=ds.snapshot_id "
+                "WHERE d.document_type=? AND EXISTS ("
+                "SELECT 1 FROM json_each(d.company_ids_json) WHERE value=?)) "
+                "ORDER BY created_at,artifact_id",
+                (_document_type(period_type).value, company_id),
             ).fetchall()
         result: list[_OfficialFinancialCandidate] = []
         for row in rows:
@@ -189,14 +213,17 @@ class OfficialFinancialReportService:
             ):
                 continue
             document = self.documents.get_model(capture.document_id)
+            if (document is None or company_id not in document.company_ids
+                    or document.document_type is not _document_type(period_type)
+                    or not _exact_report_title(document.title, period_end, period_type)):
+                continue
             snapshot = self.documents.snapshot(capture.snapshot_id)
             admission_snapshot = self.state.get_snapshot(capture.admission_snapshot_id)
             if (
-                document is None
-                or snapshot is None
+                snapshot is None
                 or admission_snapshot is None
                 or snapshot.object_sha256 != capture.object_sha256
-                or not self.objects.verify(snapshot.object_sha256)
+                or (not defer_pdf_check and not self.objects.verify(snapshot.object_sha256))
                 or not self.objects.verify(admission_snapshot.object_sha256)
                 or input_hashes
                 != [snapshot.object_sha256, admission_snapshot.object_sha256]
@@ -235,9 +262,6 @@ class OfficialFinancialReportService:
                 or document.publisher != capture.source_id
                 or snapshot.source_id != capture.source_id
                 or admission_snapshot.source_id != f"{capture.source_id}:admission"
-                or company_id not in document.company_ids
-                or document.document_type is not _document_type(period_type)
-                or not _exact_report_title(document.title, period_end, period_type)
                 or document.source_url != str(capture.source_url)
                 or snapshot.source_url != document.source_url
                 or admission_snapshot.source_url != document.source_url
@@ -429,6 +453,36 @@ class OfficialFinancialReportService:
             )
             previous = downloaded.document.document_id
         return result
+
+
+def _latest_visible_capture(
+    candidates: list[_OfficialFinancialCandidate],
+) -> tuple[_OfficialFinancialCandidate, str | None]:
+    """Resolve publication-time ties using admitted revision evidence, never fetch order."""
+    latest_time = max(item.document.published_at for item in candidates)
+    latest = [item for item in candidates if item.document.published_at == latest_time]
+    superseded = {item.declared_supersedes for item in latest if item.declared_supersedes}
+    heads = [item for item in latest if item.document.document_id not in superseded]
+    amended = [
+        item for item in heads if re.search(r"[（(](?:更正|修订)(?:后)?[）)]$", item.document.title)
+    ]
+    versions = amended or heads
+    if len({item.snapshot.object_sha256 for item in versions}) != 1:
+        raise ValueError(
+            "conflicting official captures share a publication time without a unique revision"
+        )
+    # Identical content may have multiple valid observations. Prefer its earliest visible binding.
+    chosen = min(versions, key=lambda item: (
+        max(item.snapshot.available_to_system_at, item.index_snapshot.available_to_system_at),
+        item.snapshot.snapshot_id,
+    ))
+    older = [item for item in candidates if item.document.document_id != chosen.document.document_id
+             and item.snapshot.object_sha256 != chosen.snapshot.object_sha256]
+    prior_time = max((item.document.published_at for item in older), default=None)
+    prior_ids = {
+        item.document.document_id for item in older if item.document.published_at == prior_time
+    }
+    return chosen, chosen.declared_supersedes or (prior_ids.pop() if len(prior_ids) == 1 else None)
 
 
 def _deduplicate_candidates(

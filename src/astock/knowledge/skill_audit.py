@@ -52,6 +52,38 @@ _SPECIFIC_LEVEL_RE = re.compile(
 )
 
 
+_HISTORICAL_REGISTRY_SCHEMAS = {
+    "KnowledgeSkillCompositeRegistryRelease": "knowledge-skill-composite-registry-release-v2",
+    "AuditedKnowledgeSkillRegistryRelease": "audited-knowledge-skill-registry-v1",
+    "SemanticAdmissionRelease": "semantic-admission-registry-release-v1",
+}
+
+
+def historical_method_registries(
+    connection: sqlite3.Connection, objects: ObjectStore, *, object_hash: str | None = None,
+) -> list[tuple[str, dict[str, Any]]]:
+    """Read immutable pre-absorption releases whose sealed identities match registration."""
+    types = tuple(_HISTORICAL_REGISTRY_SCHEMAS)
+    restriction = " AND object_hash=?" if object_hash is not None else ""
+    rows = connection.execute(
+        "SELECT type,schema_version,artifact_id,object_hash FROM artifact_registry "
+        "WHERE type IN (?,?,?)" + restriction,
+        (*types, object_hash) if object_hash is not None else types,
+    )
+    releases = []
+    for kind, schema, artifact_id, digest in rows:
+        if schema != _HISTORICAL_REGISTRY_SCHEMAS[kind]:
+            continue
+        payload = json.loads(objects.get_bytes(digest))
+        if (isinstance(payload, dict) and payload.get("schema_version") == schema
+                and payload.get("release_artifact_id") == artifact_id
+                and isinstance(payload.get("release_id"), str) and payload["release_id"]
+                and payload.get("formal_committee_weight_allowed") is False
+                and not payload.get("self_contained")):
+            releases.append((digest, payload))
+    return releases
+
+
 class KnowledgeSkillAuditRepository:
     """Read/write index around immutable audit/release objects."""
 
@@ -86,14 +118,16 @@ class KnowledgeSkillAuditRepository:
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def latest_release(self, source_run_id: str) -> dict[str, Any] | None:
+    def latest_release(self, source_run_id: str | None = None) -> dict[str, Any] | None:
+        query = "SELECT * FROM knowledge_skill_audited_registry_release"
+        params: tuple[str, ...] = ()
+        if source_run_id is not None:
+            query += " WHERE source_run_id=?"
+            params = (source_run_id,)
+        query += " ORDER BY rowid DESC LIMIT 1"
         try:
             with closing(self.state.connect()) as connection:
-                row = connection.execute(
-                    "SELECT * FROM knowledge_skill_audited_registry_release "
-                    "WHERE source_run_id=? ORDER BY rowid DESC LIMIT 1",
-                    (source_run_id,),
-                ).fetchone()
+                row = connection.execute(query, params).fetchone()
         except sqlite3.OperationalError as exc:
             if "no such table" in str(exc).casefold():
                 return None
@@ -125,6 +159,19 @@ class KnowledgeSkillAuditRepository:
                 raise ValueError("audited registry selection row is not an object")
             result.append({str(key): value for key, value in payload.items()})
         return result
+
+    def release_artifact_bindings(self, release_id: str) -> dict[str, str | None]:
+        """Resolve every member binding in one indexed query, not one connection per Skill."""
+        with closing(self.state.connect()) as connection:
+            rows = connection.execute(
+                "SELECT m.effective_skill_artifact_id,r.object_hash "
+                "FROM knowledge_skill_audited_registry_member m "
+                "LEFT JOIN artifact_registry r ON r.artifact_id=m.effective_skill_artifact_id "
+                "WHERE m.release_id=?", (release_id,),
+            ).fetchall()
+        return {
+            str(row[0]): str(row[1]) if row[1] is not None else None for row in rows
+        }
 
     def retired_tombstone(self, source_skill_id: str) -> dict[str, Any] | None:
         try:
@@ -168,6 +215,8 @@ class KnowledgeSkillAuditRepository:
                 )
             }
         release = self.latest_release(str(row["source_run_id"]))
+        if release and json.loads(str(release["release_json"])).get("self_contained") is True:
+            counts = {"READY": int(release["active_skill_count"])}
         return {
             "audit_run_id": str(row["audit_run_id"]),
             "status": str(row["status"]),

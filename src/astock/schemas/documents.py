@@ -14,6 +14,7 @@ from astock.schemas.evidence import SourceSnapshot
 class DisclosureExchange(StrEnum):
     SZSE = "SZSE"
     SSE = "SSE"
+    BSE = "BSE"
 
 
 class DisclosureCategory(StrEnum):

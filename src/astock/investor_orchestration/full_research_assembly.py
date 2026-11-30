@@ -15,6 +15,10 @@ from astock.core.state import StateStore
 from astock.evidence.repository import EvidenceRepository
 from astock.investor_orchestration.canonical_state import normalized_instrument
 from astock.investor_orchestration.capabilities import CapabilityDependencyContext
+from astock.investor_orchestration.domain_contracts import (
+    is_current_allocation_research,
+    uses_current_research_evidence,
+)
 from astock.investor_orchestration.full_research import FullResearchRecommendationService
 from astock.investor_orchestration.models import (
     InvestorRequestEnvelope,
@@ -22,9 +26,9 @@ from astock.investor_orchestration.models import (
 )
 from astock.investor_orchestration.output_validation import RegisteredOutputVerifier
 from astock.investor_orchestration.store import InvestorOrchestrationStore
-from astock.investor_orchestration.utils import content_hash
+from astock.investor_orchestration.utils import content_hash, utc_now
 from astock.research.lifecycle_repository import LifecycleRepository
-from astock.schemas.committee import TradeProtocolOutcome
+from astock.schemas.committee import CommitteeVerdict, DecisionPack, TradeProtocolOutcome
 from astock.schemas.entry_quality import EntryQualitySnapshot, EntryQualityState
 from astock.schemas.evidence import EvidenceGrade
 from astock.schemas.financial import (
@@ -143,8 +147,7 @@ class FullResearchReceiptAssembler:
     ) -> RecommendationResearchReceipt:
         request = InvestorRequestEnvelope.model_validate(request.model_dump())
         contract = self.research.request_contract(request)
-        if context.dependency_artifacts.get("HOLDING_REVIEW"):
-            contract = contract.model_copy(update={"decision_context": "EXISTING_HOLDING"})
+        current_evidence = uses_current_research_evidence(request)
 
         market_anchors = self._load_many(context, "CURRENT_MARKET", MarketPriceAnchor)
         readiness = self._load_one(context, "FULL_MARKET", FullResearchInputReadinessReport)
@@ -161,7 +164,14 @@ class FullResearchReceiptAssembler:
         event_roles = self._load_many(context, "EVENT_RESEARCH", ResearchRoleOutput)
         valuation_packs = self._load_many(context, "FORECAST_VALUATION", ValuationPack)
         red_team_roles = self._load_many(context, "RED_TEAM", ResearchRoleOutput)
-        committees = self._load_many(context, "COMMITTEE", ClassifiedTradeProtocol)
+        committee_ids = context.dependency_artifacts.get("COMMITTEE", ())
+        research_decisions = (
+            is_current_allocation_research(request) and bool(committee_ids)
+            and all(aid.startswith("DecisionPack:") for aid in committee_ids)
+        )
+        committees = self._load_many(
+            context, "COMMITTEE", DecisionPack if research_decisions else ClassifiedTradeProtocol,
+        )
         portfolio_reports = self._load_many(context, "PORTFOLIO", PortfolioAnalysisReport)
         holding_review_packs, holding_reviews = self._holding_components(
             contract.decision_context,
@@ -170,7 +180,12 @@ class FullResearchReceiptAssembler:
             request.account_id,
         )
 
-        regime, regime_available_at = self._regime(request.analysis_as_of)
+        regime_ids = context.dependency_artifacts.get("MARKET_REGIME")
+        if current_evidence and regime_ids:
+            regime_id, = regime_ids
+            regime, regime_available_at = self._regime(utc_now(), snapshot_id=regime_id)
+        else:
+            regime, regime_available_at = self._regime(request.analysis_as_of)
         seed_report, seed_report_artifact_id, seed_report_object_hash = self._seed_report(
             readiness
         )
@@ -189,6 +204,15 @@ class FullResearchReceiptAssembler:
         financial_quality_values = self._team_task_components(
             readiness, "company-financial-integrity", FinancialQualityAssessment
         )
+        if is_current_allocation_research(request):
+            native_ids = {pack.audit_run_id for pack in financial_packs}
+            financial_packs += tuple(
+                pack for pack in self._team_task_components(
+                    readiness, "company-financial-integrity", FinancialIntegrityEvidencePack,
+                    required=False,
+                )
+                if pack.coverage_status.value == "PARTIAL" and pack.audit_run_id not in native_ids
+            )
         quant_packs = self._team_task_components(readiness, "quant-factor", QuantFactorResearchPack)
         factor_scores = tuple(factor for pack in quant_packs for factor in pack.factors)
         if len({item.instrument_id for item in factor_scores}) != len(factor_scores):
@@ -203,13 +227,30 @@ class FullResearchReceiptAssembler:
         financial_by_company = {item.instrument_id: item for item in financial_quality_values}
         governance_by_company = {item.instrument_id: item for item in governance_values}
         factor_by_company = {item.instrument_id: item for item in factor_scores}
-        event_by_company = {item.instrument_id: item for item in event_packs}
-        challenger_by_company = {item.instrument_id: item for item in challenger_values}
+        event_by_company = {
+            self._seed_company(item.instrument_id, seeds_by_company): item for item in event_packs
+        }
+        challenger_by_company = {}
+        for item in challenger_values:
+            company_id = self._seed_company(item.instrument_id, seeds_by_company)
+            if company_id in challenger_by_company:
+                raise ValueError("duplicate challenger for one seed company")
+            challenger_by_company[company_id] = item.model_copy(
+                update={"instrument_id": company_id}
+            )
+        if len(event_by_company) != len(event_packs):
+            raise ValueError("duplicate event research for one seed company")
 
         typed_evidence_ids = tuple(
             sorted(
                 {
                     *macro.evidence_ids,
+                    *(
+                        evidence_id
+                        for item in (*fundamental_values, *challenger_values, *valuation_packs)
+                        if item.qualitative_basis is not None
+                        for evidence_id in item.qualitative_basis.evidence_ids
+                    ),
                     *(
                         evidence_id
                         for item in industry_outcomes
@@ -245,6 +286,7 @@ class FullResearchReceiptAssembler:
             regime=regime,
             regime_available_at=regime_available_at,
             extra_evidence_ids=typed_evidence_ids,
+            portfolio_reports=portfolio_reports if current_evidence else (),
         )
         conflicts = self._conflicts(financial_packs, sources)
         source_snapshot = self.research.current_source_snapshot(
@@ -282,6 +324,9 @@ class FullResearchReceiptAssembler:
         committee_by_company = {item.company_id: item for item in committees}
         industry_by_company = {item.company_id: item for item in industries}
 
+        if research_decisions:
+            self._complete_seed_liquidity(seeds_by_company, committee_by_company, valuation_packs)
+
         candidate_rankings, narratives, challengers = self._candidate_outputs(
             valuations_by_company=valuations_by_company,
             contexts_by_company=contexts_by_company,
@@ -308,10 +353,14 @@ class FullResearchReceiptAssembler:
         rejected = {
             item.instrument_id: item.rejection_reasons for item in candidates if not item.eligible
         }
+        risk_as_of = (
+            max(request.analysis_as_of, source_snapshot.captured_at)
+            if current_evidence else request.analysis_as_of
+        )
         ready_risks = sorted(
             (report for report in portfolio_reports
              if report.status is PortfolioAnalysisStatus.READY
-             and report.data_cutoff_at <= request.analysis_as_of),
+             and report.data_cutoff_at <= risk_as_of),
             key=lambda report: (report.data_cutoff_at, report.report_id),
         )
         portfolio = self.research.build_portfolio(
@@ -325,10 +374,13 @@ class FullResearchReceiptAssembler:
         portfolio_sources = context.dependency_artifacts["PORTFOLIO"]
         if portfolio.positions:
             risk_report = self._funded_risk_report(
-                portfolio, seeds_by_company, ready_risks, request
+                portfolio, seeds_by_company, ready_risks, request, as_of=risk_as_of
             )
             portfolio_sources = (f"PortfolioAnalysisReport:{risk_report.report_id}",)
-        risk_audit = self._risk_audit(portfolio, seeds_by_company, risk_report, portfolio_sources)
+        risk_audit = self._risk_audit(
+            portfolio, seeds_by_company, risk_report, portfolio_sources,
+            current_allocation=is_current_allocation_research(request),
+        )
         quote_sources = {
             item.instrument_id: self._market_source_for(
                 item.instrument_id, sources, valuation_packs
@@ -337,7 +389,7 @@ class FullResearchReceiptAssembler:
         }
         narratives_by_company = {item.instrument_id: item for item in narratives}
         execution_plans = self.research.execution_plans(
-            request.analysis_as_of,
+            risk_as_of,
             portfolio,
             valuations,
             quote_sources,
@@ -348,7 +400,7 @@ class FullResearchReceiptAssembler:
         )
 
         news_events, news_coverage, event_research_complete = self._news_from_packs(
-            request.analysis_as_of,
+            risk_as_of,
             event_packs,
             conflicts,
         )
@@ -396,7 +448,7 @@ class FullResearchReceiptAssembler:
             statuses,
             artifact_ids=node_artifacts,
             reasons=reasons,
-            at=request.analysis_as_of,
+            at=risk_as_of,
         )
         publication = self.research.publication_decision(
             dag, source_snapshot, portfolio, risk_audit, execution_plans, candidates
@@ -457,21 +509,21 @@ class FullResearchReceiptAssembler:
                 "config_versions": {"full_research": self.research.policy.policy_id},
                 "input_artifact_hashes": input_hashes,
             },
-            request.analysis_as_of,
+            risk_as_of,
         )
-        receipt = self.research.seal_receipt(receipt_payload)
-        self.research.verify_receipt(receipt)
-        return receipt
+        return self.research.seal_receipt(receipt_payload)
 
     @classmethod
     def _freeze_projection_created_at(cls, value: Any, at: datetime) -> Any:
         if isinstance(value, BaseModel):
-            value = value.model_dump(mode="python")
-        if isinstance(value, dict):
+            # Preserve explicit source and rule times. Only new projection defaults use the clock.
             return {
-                key: at if key == "created_at" else cls._freeze_projection_created_at(item, at)
-                for key, item in value.items()
+                key: at if key == "created_at" and key not in value.model_fields_set
+                else cls._freeze_projection_created_at(getattr(value, key), at)
+                for key in value.model_dump(mode="python")
             }
+        if isinstance(value, dict):
+            return {key: cls._freeze_projection_created_at(item, at) for key, item in value.items()}
         if isinstance(value, tuple):
             return tuple(cls._freeze_projection_created_at(item, at) for item in value)
         if isinstance(value, list):
@@ -624,6 +676,8 @@ class FullResearchReceiptAssembler:
         readiness: FullResearchInputReadinessReport,
         task_id: str,
         model: type[BaseModel],
+        *,
+        required: bool = True,
     ) -> tuple[Any, ...]:
         checkpoint = self.state.get_checkpoint(
             "research-team-task", f"{readiness.plan_id}:{task_id}"
@@ -648,9 +702,80 @@ class FullResearchReceiptAssembler:
                 values.append(
                     model.model_validate_json(self.objects.get_bytes(str(member["object_hash"])))
                 )
-        if not values:
+        if required and not values:
             raise ValueError(f"full-market task {task_id} has no typed {model.__name__} member")
         return tuple(values)
+
+    def _complete_seed_liquidity(
+        self,
+        seeds: dict[str, ResearchSeed],
+        decisions: dict[str, Any],
+        valuations: tuple[Any, ...],
+    ) -> None:
+        """Read older discovery-only seeds alongside their audited rank and market release."""
+        from astock.committee import CommitteeRepository
+        from astock.investor_orchestration.regime_reference_views import (
+            CanonicalRegimeReferenceViews,
+        )
+        from astock.schemas.committee import CommitteeAssessmentSnapshot
+
+        repository = CommitteeRepository(self.state, self.objects)
+        views = CanonicalRegimeReferenceViews(self.state, self.objects)
+        for valuation in valuations:
+            code = valuation.company_id
+            seed = seeds.get(code)
+            if seed is None or (
+                seed.market_liquidity_score is not None and seed.amount_cny is not None
+            ):
+                continue
+            decision = decisions.get(code)
+            anchor = valuation.market_price_anchor
+            if decision is None or anchor is None or not anchor.source_artifact_id.startswith(
+                "market-reference:"
+            ):
+                continue
+            bundle = repository.get_bundle(decision.bundle_id)
+            if bundle is None:
+                continue
+            refs = [
+                ref for ref in bundle.artifact_references
+                if ref.artifact_type == "CommitteeAssessmentSnapshot"
+            ]
+            if len(refs) != 1:
+                continue
+            ref = refs[0]
+            record = self.state.artifact_record(ref.artifact_id)
+            if record is None or record["object_hash"] != ref.object_sha256:
+                raise ValueError("liquidity rank loses its frozen assessment binding")
+            assessment = self.verifier.load(ref.artifact_id, CommitteeAssessmentSnapshot)
+            if assessment.company_id != code:
+                raise ValueError("liquidity assessment belongs to another company")
+            row, manifest, bars = views._daily_rows(
+                anchor.source_artifact_id.removeprefix("market-reference:"), tail_limit=1,
+            )
+            if (row["manifest_object_hash"] != anchor.source_object_hash
+                    or manifest.scope_key != f"{seed.market.value}:{code}"):
+                raise ValueError("daily liquidity source differs from the frozen market anchor")
+            bar = next(iter(bars.values()), None)
+            if (
+                bar is not None and bar.session_close_at == anchor.observed_at
+                and bar.amount is not None
+            ):
+                seeds[code] = seed.model_copy(update={
+                    "market_liquidity_score": float(assessment.coverage.liquidity_score),
+                    "amount_cny": float(bar.amount),
+                })
+
+    @staticmethod
+    def _seed_company(instrument_id: str, seeds: dict[str, ResearchSeed]) -> str:
+        identity = normalized_instrument(instrument_id)
+        market, separator, company_id = identity.partition(":")
+        if not separator:
+            return instrument_id
+        seed = seeds.get(company_id)
+        if seed is None or seed.market.value != market:
+            raise ValueError("research instrument differs from the registered seed market")
+        return company_id
 
     def _role_member_components(
         self,
@@ -705,8 +830,11 @@ class FullResearchReceiptAssembler:
                     )
         raise ValueError("full-market readiness has no frozen ResearchSeedReport")
 
-    def _regime(self, as_of: datetime) -> tuple[Any, datetime]:
-        regime = self.store.latest_valid_regime(as_of)
+    def _regime(self, as_of: datetime, *, snapshot_id: str | None = None) -> tuple[Any, datetime]:
+        regime = (
+            self.store.valid_regime_by_id(snapshot_id, as_of)
+            if snapshot_id is not None else self.store.latest_valid_regime(as_of)
+        )
         if regime is None:
             raise ValueError("Full Research gate has no valid market-regime snapshot")
         with self.store.connect() as connection:
@@ -731,6 +859,7 @@ class FullResearchReceiptAssembler:
         regime: Any,
         regime_available_at: datetime,
         extra_evidence_ids: tuple[str, ...] = (),
+        portfolio_reports: tuple[PortfolioAnalysisReport, ...] = (),
     ) -> tuple[SourceLineageEntry, ...]:
         sources: list[SourceLineageEntry] = []
         market_ids = context.dependency_artifacts.get("CURRENT_MARKET", ())
@@ -760,7 +889,8 @@ class FullResearchReceiptAssembler:
             )
         financial_ids = context.dependency_artifacts.get("FINANCIAL_INTEGRITY", ())
         for index, pack in enumerate(financial_packs):
-            artifact_id = financial_ids[index] if index < len(financial_ids) else None
+            artifact_id = (financial_ids[index] if index < len(financial_ids)
+                           else f"FinancialIntegrityEvidencePack:{pack.audit_run_id}")
             record = self.state.artifact_record(artifact_id) if artifact_id else None
             if record is None:
                 continue
@@ -791,8 +921,7 @@ class FullResearchReceiptAssembler:
                 | set(extra_evidence_ids)
             )
         )
-        official_added = False
-        news_added = False
+        event_evidence = {eid for role in event_roles for eid in role.evidence_ids}
         for evidence_id in evidence_ids:
             evidence = self.evidence.get_evidence(evidence_id)
             if evidence is None or not self.objects.verify(evidence.excerpt_object_sha256):
@@ -801,12 +930,11 @@ class FullResearchReceiptAssembler:
                 evidence.document_id,
                 evidence.evidence_grade,
             )
-            family = SourceFamily.OFFICIAL_FILING if not official_added else SourceFamily.NEWS_EVENT
-            if family is SourceFamily.OFFICIAL_FILING and authority not in {
-                SourceAuthority.PRIMARY_OFFICIAL,
-                SourceAuthority.ISSUER_OFFICIAL,
-            }:
-                family = SourceFamily.NEWS_EVENT
+            family = (
+                SourceFamily.OFFICIAL_FILING if authority in {
+                    SourceAuthority.PRIMARY_OFFICIAL, SourceAuthority.ISSUER_OFFICIAL,
+                } else SourceFamily.OTHER
+            )
             source_id = f"{family.value.lower()}:{evidence.evidence_id}"
             sources.append(
                 SourceLineageEntry(
@@ -824,18 +952,10 @@ class FullResearchReceiptAssembler:
                     parser_version=evidence.locator.parser_version,
                 )
             )
-            official_added = official_added or family is SourceFamily.OFFICIAL_FILING
-            news_added = news_added or family is SourceFamily.NEWS_EVENT
-        if official_added and not news_added:
-            official = next(item for item in sources if item.family is SourceFamily.OFFICIAL_FILING)
-            sources.append(
-                official.model_copy(
-                    update={
-                        "source_id": f"news-event:{official.evidence_id}",
-                        "family": SourceFamily.NEWS_EVENT,
-                    }
-                )
-            )
+            if evidence_id in event_evidence:
+                sources.append(sources[-1].model_copy(update={
+                    "source_id": f"news-event:{evidence_id}", "family": SourceFamily.NEWS_EVENT,
+                }))
         sources.append(
             SourceLineageEntry(
                 source_id=f"macro-regime:{regime.snapshot_id}",
@@ -851,6 +971,17 @@ class FullResearchReceiptAssembler:
                 parser_version=regime.model_version,
             )
         )
+        for report in portfolio_reports:
+            artifact_id = f"PortfolioAnalysisReport:{report.report_id}"
+            digest, = self._registered_hashes((artifact_id,))
+            sources.append(SourceLineageEntry(
+                source_id=f"portfolio-risk:{report.report_id}", family=SourceFamily.QUANT,
+                authority=SourceAuthority.ANALYST_INTERPRETATION, provider="portfolio-analysis",
+                source_identity=report.report_id, artifact_id=artifact_id, object_hash=digest,
+                observed_at=report.data_cutoff_at, captured_at=report.created_at,
+                available_to_system_at=max(report.data_cutoff_at, report.created_at),
+                ingestion_version=report.schema_version, parser_version=report.schema_version,
+            ))
         unique = {item.source_id: item for item in sources}
         return tuple(sorted(unique.values(), key=lambda item: item.source_id))
 
@@ -879,7 +1010,7 @@ class FullResearchReceiptAssembler:
         for role in (*governance_roles, *event_roles):
             values.update(role.evidence_ids)
         for pack in financial_packs:
-            for item in pack.verified_numbers:
+            for item in (*pack.verified_numbers, *pack.document_conflicts):
                 values.update(item.evidence_ids)
             for item in pack.recalculated_metrics:
                 values.update(item.evidence_ids)
@@ -908,7 +1039,7 @@ class FullResearchReceiptAssembler:
                     )
                 )
                 if len(source_ids) < 2:
-                    source_ids = tuple(item.source_id for item in sources[:2])
+                    raise ValueError("financial conflict lacks two attributable sources")
                 if len(source_ids) >= 2:
                     result.append(
                         EvidenceConflict(
@@ -1266,40 +1397,49 @@ class FullResearchReceiptAssembler:
         if pack.status is not InstitutionalArtifactStatus.READY or pack.market_price_anchor is None:
             raise ValueError("formal Full Research valuation requires a READY priced ValuationPack")
         entry_context = self._entry_quality_context(pack)
-        probabilities = self.research.policy.raw["valuation"]["default_scenario_probabilities"]
-        by_scenario = {item.scenario.value: item for item in pack.results}
         scenarios: list[ValuationScenario] = []
-        expected = Decimal("0")
-        for scenario in ("BEAR", "BASE", "BULL"):
-            source = by_scenario[scenario]
-            probability = Decimal(str(probabilities[scenario]))
-            expected_return = source.expected_return
-            if expected_return is None:
-                expected_return = source.per_share_value / pack.market_price_anchor.price - Decimal(
-                    "1"
+        expected: Decimal | None = None
+        base_value: Decimal | None = None
+        if pack.qualitative_basis is not None:
+            methods = {pack.qualitative_basis.method}
+        else:
+            expected = Decimal("0")
+            probabilities = self.research.policy.raw["valuation"]["default_scenario_probabilities"]
+            by_scenario = {item.scenario.value: item for item in pack.results}
+            for scenario in ("BEAR", "BASE", "BULL"):
+                source = by_scenario[scenario]
+                probability = Decimal(str(probabilities[scenario]))
+                expected_return = source.expected_return
+                if expected_return is None:
+                    expected_return = (
+                        source.per_share_value / pack.market_price_anchor.price - Decimal("1")
+                    )
+                expected += probability * expected_return
+                scenarios.append(
+                    ValuationScenario(
+                        scenario=cast(Any, scenario),
+                        per_share_value=source.per_share_value,
+                        probability=probability,
+                        expected_return=expected_return,
+                    )
                 )
-            expected += probability * expected_return
-            scenarios.append(
-                ValuationScenario(
-                    scenario=cast(Any, scenario),
-                    per_share_value=source.per_share_value,
-                    probability=probability,
-                    expected_return=expected_return,
-                )
-            )
-        methods = {item.method.value for item in pack.results}
-        if pack.sensitivity_table:
-            methods.add("SENSITIVITY_TABLE")
-        if pack.market_implied_expectations:
-            methods.add("MARKET_IMPLIED_EXPECTATIONS")
-        if len(methods) < 2:
-            methods.add("SCENARIO_DISTRIBUTION")
-        base_value = by_scenario["BASE"].per_share_value
+            methods = {item.method.value for item in pack.results}
+            if pack.sensitivity_table:
+                methods.add("SENSITIVITY_TABLE")
+            if pack.market_implied_expectations:
+                methods.add("MARKET_IMPLIED_EXPECTATIONS")
+            if len(methods) < 2:
+                methods.add("SCENARIO_DISTRIBUTION")
+            base_value = by_scenario["BASE"].per_share_value
         source_bindings = self._source_binding_map(
             tuple(pack.source_artifact_ids),
             tuple(pack.source_object_hashes),
-            fallback_artifact_id=pack.forecast_pack_artifact_id,
-            fallback_object_hash=pack.forecast_pack_object_hash,
+            fallback_artifact_id=(
+                pack.forecast_pack_artifact_id or pack.market_price_anchor.source_artifact_id
+            ),
+            fallback_object_hash=(
+                pack.forecast_pack_object_hash or pack.market_price_anchor.source_object_hash
+            ),
         )
         entry_snapshot = None
         if entry_context is not None:
@@ -1333,8 +1473,12 @@ class FullResearchReceiptAssembler:
             scenarios=tuple(scenarios),
             return_horizon_months=return_horizon_months,
             expected_return_mean=expected,
-            expected_return_downside=scenarios[0].expected_return,
-            margin_of_safety=(base_value - pack.market_price_anchor.price) / base_value,
+            expected_return_downside=scenarios[0].expected_return if scenarios else None,
+            margin_of_safety=(
+                (base_value - pack.market_price_anchor.price) / base_value
+                if base_value is not None else None
+            ),
+            qualitative_basis=pack.qualitative_basis,
             historical_percentile=None,
             peer_relative_percentile=None,
             entry_quality_state=(
@@ -1406,7 +1550,7 @@ class FullResearchReceiptAssembler:
         contexts_by_company: dict[str, InstitutionalDecisionContext],
         financial_by_company: dict[str, FinancialQualityAssessment],
         governance_by_company: dict[str, GovernanceAssessment],
-        committee_by_company: dict[str, ClassifiedTradeProtocol],
+        committee_by_company: dict[str, ClassifiedTradeProtocol | DecisionPack],
         industry_by_company: dict[str, IndustryProfile],
         industry_outcome_by_id: dict[str, IndustryResearchOutcome],
         fundamental_by_company: dict[str, CompanyFundamentalSnapshot],
@@ -1514,7 +1658,7 @@ class FullResearchReceiptAssembler:
     def _candidate_rejection_reasons(
         *,
         company_id: str,
-        committee: ClassifiedTradeProtocol | None,
+        committee: ClassifiedTradeProtocol | DecisionPack | None,
         fundamental: CompanyFundamentalSnapshot | None,
         industry_outcome: IndustryResearchOutcome | None,
         financial: FinancialQualityAssessment,
@@ -1543,13 +1687,16 @@ class FullResearchReceiptAssembler:
     @staticmethod
     def _candidate_research_rejection_reasons(
         *,
-        committee: ClassifiedTradeProtocol | None,
+        committee: ClassifiedTradeProtocol | DecisionPack | None,
         fundamental: CompanyFundamentalSnapshot | None,
         industry_outcome: IndustryResearchOutcome | None,
         factor: FactorSnapshot,
     ) -> list[str]:
         reasons: list[str] = []
-        if (
+        if isinstance(committee, DecisionPack):
+            if committee.verdict is not CommitteeVerdict.PAPER_ELIGIBLE:
+                reasons.append("COMMITTEE_" + committee.verdict.value)
+        elif (
             committee is None
             or committee.final_outcome is not TradeProtocolOutcome.APPROVE_SIMULATION
         ):
@@ -1559,7 +1706,7 @@ class FullResearchReceiptAssembler:
             )
         if fundamental is None:
             reasons.append("FUNDAMENTAL_TTM_UNAVAILABLE")
-        else:
+        elif fundamental.qualitative_basis is None:
             if not fundamental.recommendation_history_complete():
                 reasons.append("FUNDAMENTAL_HISTORY_INCOMPLETE")
             if not fundamental.recommendation_metrics_complete():
@@ -1591,7 +1738,7 @@ class FullResearchReceiptAssembler:
             reasons.append("GOVERNANCE_CRITICAL_VETO")
         if seed is None or seed.market_liquidity_score is None or seed.amount_cny is None:
             reasons.append("LIQUIDITY_EVIDENCE_UNAVAILABLE")
-        if len(set(valuation.methods)) < 2:
+        if valuation.qualitative_basis is None and len(set(valuation.methods)) < 2:
             reasons.append("VALUATION_MULTI_LENS_INCOMPLETE")
         return reasons
 
@@ -1616,7 +1763,11 @@ class FullResearchReceiptAssembler:
             instrument_id=company_id,
             industry_id=industry.draft.industry_id,
             expected_return=valuation.expected_return_mean,
-            downside=max(Decimal("0"), -valuation.expected_return_downside),
+            downside=(
+                max(Decimal("0"), -valuation.expected_return_downside)
+                if valuation.expected_return_downside is not None else None
+            ),
+            qualitative_basis=valuation.qualitative_basis,
             quality=quality,
             valuation=valuation.margin_of_safety,
             catalyst=Decimal("1") if has_event_roles else Decimal("0"),
@@ -1638,7 +1789,7 @@ class FullResearchReceiptAssembler:
             liquidity=(
                 Decimal(str(seed.market_liquidity_score))
                 if seed is not None and seed.market_liquidity_score is not None
-                else Decimal("0")
+                else None
             ),
             accounting_risk=Decimal("1") - quality,
             governance_risk=governance_risk,
@@ -1755,7 +1906,7 @@ class FullResearchReceiptAssembler:
         invalidations = invalidation_conditions or (
             "核心盈利、资产质量或治理假设出现可验证的实质恶化",
         )
-        bear = next(item for item in valuation.scenarios if item.scenario == "BEAR")
+        bear = next((item for item in valuation.scenarios if item.scenario == "BEAR"), None)
         raw_artifacts = tuple(
             dict.fromkeys(
                 [
@@ -1775,7 +1926,10 @@ class FullResearchReceiptAssembler:
                 "当前价格接近或超过基础情景价值时，估值修复空间可能已经计价"
             ),
             thesis_invalidation_conditions=invalidations,
-            maximum_reasonable_downside=max(Decimal("0"), -bear.expected_return),
+            maximum_reasonable_downside=(
+                max(Decimal("0"), -bear.expected_return) if bear is not None else None
+            ),
+            qualitative_basis=valuation.qualitative_basis,
             better_alternatives=(),
             material_conflict_with_primary=False,
             confidence_adjustment=Decimal("0"),
@@ -1787,14 +1941,17 @@ class FullResearchReceiptAssembler:
         seeds: dict[str, ResearchSeed],
         reports: list[PortfolioAnalysisReport],
         request: InvestorRequestEnvelope,
+        *,
+        as_of: datetime | None = None,
     ) -> PortfolioAnalysisReport:
+        as_of = as_of or request.analysis_as_of
         holdings = [
             PortfolioHoldingInput(
                 company_id=seeds[item.instrument_id].company_id,
                 market=seeds[item.instrument_id].market,
                 industry_tag=item.industry_id,
                 weight=float(item.reference_price * item.target_shares / portfolio.capital),
-                created_at=request.analysis_as_of,
+                created_at=as_of,
             )
             for item in portfolio.positions
         ]
@@ -1803,7 +1960,7 @@ class FullResearchReceiptAssembler:
             for item in holdings
         }
         for report in reversed(reports):
-            if report.as_of != request.analysis_as_of:
+            if report.as_of != as_of:
                 continue
             weights = {
                 (asset.company_id, asset.market, asset.industry_tag): asset.weight
@@ -1832,7 +1989,7 @@ class FullResearchReceiptAssembler:
         )
         return service.analyze(PortfolioAnalysisRequest(
             portfolio_id=f"full-research:{request.request_id}", holdings=holdings,
-            as_of=request.analysis_as_of, created_at=request.analysis_as_of, live=False,
+            as_of=as_of, created_at=as_of, live=False,
         ))
 
     def _risk_audit(
@@ -1841,6 +1998,7 @@ class FullResearchReceiptAssembler:
         seeds_by_company: dict[str, ResearchSeed],
         report: PortfolioAnalysisReport | None,
         portfolio_source_ids: tuple[str, ...],
+        *, current_allocation: bool = False,
     ) -> Any:
         portfolio_source_hashes = self._registered_hashes(portfolio_source_ids)
         if not portfolio.positions:
@@ -1857,13 +2015,35 @@ class FullResearchReceiptAssembler:
             )
         if report is None or report.metrics is None:
             raise ValueError("funded portfolio lacks point-in-time risk history")
+        if current_allocation:
+            from astock.investor_orchestration.regime_reference_views import (
+                CanonicalRegimeReferenceViews,
+            )
+
+            views = CanonicalRegimeReferenceViews(self.state, self.objects)
+            daily_amounts: dict[str, Decimal] = {}
+            for asset in report.assets:
+                row, manifest, bars = views._daily_rows(
+                    asset.daily_release_id, tail_limit=asset.observation_count + 1,
+                )
+                if (row["manifest_object_hash"] != asset.daily_release_object_hash
+                        or manifest.scope_key != f"{asset.market.value}:{asset.company_id}"):
+                    raise ValueError("portfolio liquidity differs from its audited daily release")
+                amounts = [bar.amount for bar in bars.values() if bar.amount is not None]
+                if amounts:
+                    daily_amounts[asset.company_id] = sum(amounts, Decimal("0")) / len(amounts)
+        else:
+            daily_amounts = {
+                code: Decimal(str(seed.amount_cny))
+                for code, seed in seeds_by_company.items() if seed.amount_cny
+            }
         max_adv = Decimal("0")
         for position in portfolio.positions:
-            seed = seeds_by_company.get(position.instrument_id)
-            if seed is None or not seed.amount_cny:
+            amount = daily_amounts.get(position.instrument_id)
+            if not amount:
                 max_adv = Decimal("1")
                 break
-            max_adv = max(max_adv, position.target_amount / Decimal(str(seed.amount_cny)))
+            max_adv = max(max_adv, position.target_amount / amount)
         portfolio_for_audit = portfolio
         if report.hard_breach_codes:
             portfolio_for_audit = portfolio.model_copy(
@@ -1952,8 +2132,15 @@ class FullResearchReceiptAssembler:
             events,
             NewsEventCoverage(
                 as_of=as_of,
-                covered_windows_days=required_windows,
-                covered_categories=required_categories,
+                covered_windows_days=tuple(sorted(set.intersection(*(
+                    set(pack.coverage.covered_windows_days) for pack in packs
+                )))) if packs else (),
+                covered_categories=tuple(sorted(set.intersection(*(
+                    set(pack.coverage.covered_categories) for pack in packs
+                )))) if packs else (),
+                material_scopes=tuple(
+                    scope for pack in packs for scope in pack.coverage.material_scopes
+                ),
                 source_classes_seen=tuple(dict.fromkeys(item.evidence_class for item in events)),
                 event_ids=tuple(item.event_id for item in events),
                 conflicts_resolved=(

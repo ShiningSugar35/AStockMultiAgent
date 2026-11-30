@@ -90,7 +90,7 @@ def test_source_identity_anchor_requires_registered_parent_lineage(context):
     assert _market_check(context, identity).status == "INVALID"
 
 
-def test_source_identity_previous_close_cannot_certify_current_intraday(context):
+def test_source_identity_latest_completed_daily_close_remains_current_intraday(context):
     from astock.investor_orchestration.models import ScheduledWindow
     from astock.investor_orchestration.scheduled_input_coverage import (
         ScheduledInputCoverageService,
@@ -104,8 +104,10 @@ def test_source_identity_previous_close_cannot_certify_current_intraday(context)
         "window": ScheduledWindow.INTRADAY, "market_references": (identity,),
     })
     check = audit.build(selected).checks[0]
-    assert check.status == "STALE"
-    assert check.reason == "MARKET_OBSERVATION_EXPIRED"
+    assert check.status == "CHECKED"
+    assert check.reason is None
+    assert check.dataset_assessment is not None
+    assert check.dataset_assessment.reason == "LATEST_COMPLETED_EXCHANGE_SESSION"
 
 
 def test_source_identity_parent_is_replayed_once_per_audit_not_cached_between_audits(

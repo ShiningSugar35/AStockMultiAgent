@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import time
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -107,6 +108,30 @@ def test_snapshot_budget_reports_incomplete_and_rename_changes_fingerprint(tmp_p
     assert before.file_count == after.file_count
     assert before.latest_mtime_ns == after.latest_mtime_ns
     assert before.fingerprint != after.fingerprint
+
+
+def test_wide_directory_reads_only_remaining_budget_plus_one(tmp_path: Path, monkeypatch) -> None:
+    for index in range(32):
+        write(tmp_path / str(index), b"x")
+    real_scandir = os.scandir
+    visited = []
+
+    @contextmanager
+    def counting_scandir(path):
+        def observe(entry):
+            visited.append(entry.name)
+            return entry
+
+        with real_scandir(path) as entries:
+            yield map(observe, entries)
+
+    monkeypatch.setattr("astock.storage_retention.os.scandir", counting_scandir)
+    partial = snapshot_tree(tmp_path, max_entries=3)
+    assert not partial.complete and partial.file_count == 3 and len(visited) == 4
+    visited.clear()
+    complete = snapshot_tree(tmp_path, max_entries=32)
+    assert complete.complete and complete.file_count == len(visited) == 32
+    assert complete.fingerprint == snapshot_tree(tmp_path, max_entries=33).fingerprint
 
 
 @pytest.mark.parametrize("identity", [
@@ -220,6 +245,33 @@ def test_new_reference_after_plan_prevents_quality_receipt_deletion(tmp_path: Pa
     assert any(reason.startswith("BECAME_REFERENCED_QUALITY_RUN") for reason in run.skip_reasons)
 
 
+def test_durable_completed_step_evidence_does_not_pin_replaced_review_input(tmp_path: Path) -> None:
+    service = service_at(tmp_path)
+    protected = "user_state/knowledge_reviews/current"
+    retired = "user_state/knowledge_reviews/absorbed"
+    durable = tmp_path / ".ai-bridge" / "long-runs" / "run.json"
+    for relative in (retired, protected):
+        review_marker(service, tmp_path / relative)
+    write(durable, {
+        "status": "in_progress",
+        "steps": [
+            {"status": "done", "notes": [retired], "evidence": [retired]},
+            {"id": "s2", "status": "in_progress", "notes": [protected]},
+        ],
+        "checkpoints": [
+            {"type": "progress", "stepId": "s2", "message": retired},
+            {"type": "progress", "stepId": "s2", "message": protected},
+            {"type": "progress", "stepId": "s2", "message": "Reserved durable background task X"},
+        ],
+    })
+    refs, complete = service._retention_references()
+    assert complete and not service._reference_mentions(tmp_path / retired, refs)
+    assert service._reference_mentions(tmp_path / protected, refs)
+    write(durable, {"status": "in_progress", "steps": [{"status": "unknown", "notes": [retired]}]})
+    refs, complete = service._retention_references()
+    assert complete and service._reference_mentions(tmp_path / retired, refs)
+
+
 def test_reviewed_scratch_immediate_cleanup_and_empty_directory_accounting(tmp_path: Path) -> None:
     service = service_at(tmp_path)
     target = tmp_path / "scratch" / "reviewed"
@@ -238,6 +290,169 @@ def test_reviewed_scratch_immediate_cleanup_and_empty_directory_accounting(tmp_p
     assert not target.exists() and not any(path.exists() for path in empty_roots)
     assert (tmp_path / "scratch" / "unknown" / "source.py").is_file()
     assert run.deleted_directory_count == 4
+
+
+def test_reviewed_tool_cache_and_bridge_history_require_structured_disposal(tmp_path: Path) -> None:
+    service = service_at(tmp_path)
+    cache = tmp_path / ".import_linter_cache"
+    history = tmp_path / ".ai-bridge" / "wp67"
+    unknown = tmp_path / ".ai-bridge" / "unknown"
+    protected = tmp_path / ".ai-bridge" / ".takeover-session"
+    for path in (cache, history, unknown, protected):
+        write(path / "data", b"temporary")
+        review_marker(service, path)
+    plan = service.automatic_plan()
+    paths = {c.relative_path for c in plan.candidates if c.eligible}
+    assert paths == {".import_linter_cache", ".ai-bridge/wp67"}
+    write(tmp_path / "README.md", b"Retain .ai-bridge/wp67/data")
+    run = service.run(plan, confirm=True)
+    assert not cache.exists() and history.exists() and unknown.exists() and protected.exists()
+    assert "BECAME_REFERENCED_SCRATCH:.ai-bridge/wp67" in run.skip_reasons
+    (tmp_path / "README.md").unlink()
+    write(history / ".cleanup-ready", b"old text marker")
+    age(history, 1000)
+    assert not any(c.eligible for c in service.automatic_plan().candidates)
+
+
+def test_nested_owner_and_workspace_controls_apply_to_other_tree_categories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = service_at(tmp_path)
+    task = tmp_path / ".scratchpad" / "marked-parent"
+    review_marker(service, task)
+    write(task / "workers" / "owner.json", {
+        "schema_version": "astock-owned-run-v1", "owner_pid": 123, "owner_create_time": 123.0,
+    })
+    history = tmp_path / ".ai-bridge" / "tmp-old"
+    write(history / "nested" / ".git" / "HEAD", b"keep")
+    age(task, 1000)
+    age(history, 1000)
+    monkeypatch.setattr(
+        "astock.operations.process_identity", lambda _: ProcessIdentity("ALIVE", 123.0),
+    )
+    plan = service.automatic_plan()
+    by_path = {c.relative_path: c for c in plan.candidates}
+    assert by_path[".scratchpad/marked-parent"].reason == "ACTIVE_OWNER_PROTECTED"
+    assert by_path[".ai-bridge/tmp-old"].reason == "NESTED_CONTROL_STATE"
+    assert not any(c.eligible for c in by_path.values())
+    service.run(plan, confirm=True)
+    assert (task / "workers" / "owner.json").is_file() and (history / "nested/.git/HEAD").is_file()
+
+
+def test_terminal_quality_database_fixture_is_disposable(tmp_path: Path) -> None:
+    service = service_at(tmp_path)
+    run = tmp_path / ".ai-bridge" / "quality-runs" / "20260101T010000Z-11111111"
+    write(run / "result.json", {"child_exit_code": 0})
+    fixture = run / "tmp" / "example" / "state.sqlite"
+    write(fixture, b"temporary database fixture")
+    age(run, 1000)
+    plan = service.automatic_plan()
+    assert any(c.category == "QUALITY_RUN_TMP" and c.eligible for c in plan.candidates)
+    service.run(plan, confirm=True)
+    assert not fixture.exists() and (run / "result.json").is_file()
+
+
+@pytest.mark.parametrize("storage", ["objects", "manifests", "data/parquet"])
+def test_reviewed_legacy_fixture_keeps_runtime_storage(tmp_path: Path, storage: str) -> None:
+    service = service_at(tmp_path)
+    target = tmp_path / "runtime" / "longrun" / "wp-test" / "pytest-tmp"
+    payload = target / "runtime" / storage / "payload.bin"
+    write(payload, b"preserved runtime evidence")
+    review_marker(service, target)
+    age(target, 1000)
+    plan = service.automatic_plan()
+    item = next(
+        c for c in plan.candidates
+        if c.relative_path == target.relative_to(tmp_path).as_posix()
+    )
+    assert not item.eligible and item.reason == "NESTED_CONTROL_STATE"
+    service.run(plan, confirm=True)
+    assert payload.read_bytes() == b"preserved runtime evidence"
+
+
+@pytest.mark.parametrize(("source", "mention", "retained"), [
+    ("README.md", "工具会产生 .pytest_cache 缓存", False),
+    ("README.md", "见 .pytest_cache/v/cache/lastfailed", True),
+    ("README.md", "[任务样本](.pytest_cache)", True),
+    (".ai-bridge/current-plan.md", "本轮保留 .pytest_cache", True),
+    (".ai-bridge/codex-status.md", "本轮保留 .pytest_cache", True),
+])
+def test_root_cache_reference_context(tmp_path: Path, source, mention, retained) -> None:
+    service = service_at(tmp_path)
+    target = tmp_path / ".pytest_cache"
+    review_marker(service, target)
+    write(tmp_path / source, mention.encode())
+    item = next(c for c in service.automatic_plan().candidates if c.relative_path == target.name)
+    assert item.eligible is not retained
+
+
+@pytest.mark.parametrize(("mention", "retained"), [
+    ("保留 `.ai-bridge/wp55-runtime/result.json` 与 .ai-bridge/wp550", False),
+    ("保留 `.ai-bridge/wp55/result.json`", True),
+    ("保留 D:/AStockMultiAgent/.ai-bridge/wp55/result.json", True),
+])
+def test_reference_paths_do_not_retain_prefix_siblings(tmp_path: Path, mention, retained) -> None:
+    service = service_at(tmp_path)
+    target = tmp_path / ".ai-bridge" / "wp55"
+    write(target / "temporary", b"reproducible")
+    review_marker(service, target)
+    write(tmp_path / ".ai-bridge" / "current-plan.md", mention.encode())
+    plan = service.automatic_plan()
+    item = next(c for c in plan.candidates if c.relative_path == ".ai-bridge/wp55")
+    assert item.eligible is not retained
+    service.run(plan, confirm=True)
+    assert target.exists() is retained
+
+
+def test_replaced_root_preserves_identical_contents(tmp_path: Path) -> None:
+    service = service_at(tmp_path)
+    target = tmp_path / ".ruff_cache"
+    review_marker(service, target)
+    plan = service.automatic_plan()
+    original = target.stat()
+    backup = tmp_path / "original-root"
+    target.rename(backup)
+    target.mkdir()
+    for child in backup.iterdir():
+        child.rename(target / child.name)
+    os.utime(target, ns=(original.st_atime_ns, original.st_mtime_ns))
+    run = service.run(plan, confirm=True)
+    assert target.exists() and "CHANGED_SINCE_PLAN:.ruff_cache" in run.skip_reasons
+
+
+def test_changed_structured_review_preserves_cache_even_with_same_stat(tmp_path: Path) -> None:
+    service = service_at(tmp_path)
+    target = tmp_path / ".ruff_cache"
+    review_marker(service, target)
+    plan = service.automatic_plan()
+    marker = target / ".cleanup-ready"
+    stat = marker.stat()
+    marker.write_bytes(marker.read_bytes().replace(b"review-fixture", b"review-altered"))
+    os.utime(marker, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    run = service.run(plan, confirm=True)
+    assert target.exists() and "CHANGED_REVIEW_MARKER:.ruff_cache" in run.skip_reasons
+
+
+def test_marked_history_protects_nested_owner_and_control_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = service_at(tmp_path)
+    history = tmp_path / ".ai-bridge" / "wp67"
+    review_marker(service, history)
+    owner = history / "worker" / "owner.json"
+    write(owner, {"schema_version": "astock-owned-run-v1", "owner_pid": 123,
+                  "owner_create_time": 1000.0})
+    monkeypatch.setattr("astock.operations.process_identity", lambda _: ProcessIdentity("DEAD"))
+    plan = service.automatic_plan()
+    assert any(c.eligible and c.relative_path == ".ai-bridge/wp67" for c in plan.candidates)
+    monkeypatch.setattr(
+        "astock.operations.process_identity", lambda _: ProcessIdentity("ALIVE", 1000.0),
+    )
+    run = service.run(plan, confirm=True)
+    assert owner.exists() and "ACTIVE_OWNER_PROTECTED:.ai-bridge/wp67" in run.skip_reasons
+    owner.unlink()
+    write(history / "nested" / "state.sqlite", b"unknown state")
+    assert not any(c.eligible for c in service.automatic_plan().candidates)
 
 
 def test_misbound_marker_and_incomplete_snapshot_are_not_disposable(
@@ -479,3 +694,35 @@ def test_unreadable_git_worktree_registry_cannot_delete_unique_source(
     with pytest.raises(ValueError, match="Git worktree inventory is incomplete"):
         service.run(plan, confirm=True)
     assert (source / "unfinished.py").read_bytes() == b"unique uncommitted source"
+
+
+@pytest.mark.parametrize("relative", [
+    "runtime/data/parquet/knowledge_comments",
+    "runtime/data/parquet/knowledge_content",
+    "runtime/data/parquet/knowledge_semantic",
+    "user_state/knowledge_reviews/absorbed",
+    "runtime/knowledge_semantic_packets",
+    "runtime/knowledge_semantic_reviews",
+])
+def test_retired_knowledge_sidecars_require_explicit_disposal_review(
+    tmp_path: Path, relative: str,
+) -> None:
+    service = service_at(tmp_path)
+    target = tmp_path / relative
+    financial = tmp_path / "runtime/data/parquet/fundamentals"
+    write(target / "old-input", b"absorbed raw mirror")
+    write(financial / "current-fact", b"live financial source")
+    assert not any(c.eligible for c in service.automatic_plan().candidates)
+    write(target / ".cleanup-ready", b"old plain marker")
+    assert not service._task_scratchpad_terminal(target)
+    review_marker(service, target)
+    review_marker(service, financial)
+    plan = service.automatic_plan()
+    assert {c.relative_path for c in plan.candidates if c.eligible} == {relative}
+    write(tmp_path / "docs" / "live.md", relative.encode())
+    assert service.run(plan, confirm=True).deleted_file_count == 0
+    assert (target / "old-input").is_file()
+    write(tmp_path / "docs" / "live.md", b"review completed")
+    service.run(plan, confirm=True)
+    assert not target.exists()
+    assert (financial / "current-fact").read_bytes() == b"live financial source"

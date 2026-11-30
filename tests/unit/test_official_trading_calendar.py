@@ -16,7 +16,7 @@ from astock.market_data.official_calendar import (
 from astock.market_data.reference import MarketReferenceService
 from astock.market_data.reference_config import ReferenceRouteStep
 from astock.market_data.reference_storage import ReferenceParquetStore
-from astock.schemas import Market, ReferenceDatasetKind, TradingSession
+from astock.schemas import DailyBarObservation, Market, ReferenceDatasetKind, TradingSession
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 CONFIG = PROJECT_ROOT / "configs" / "official_trading_calendar.yaml"
@@ -28,6 +28,28 @@ def _state(tmp_path: Path) -> StateStore:
     state = StateStore(tmp_path / "state.sqlite", PROJECT_ROOT / "migrations")
     state.migrate()
     return state
+
+
+def test_index_calendar_requires_explicit_quotation_exchange_and_exact_sessions() -> None:
+    config = load_official_trading_calendar(CONFIG)
+    start, end = date(2026, 8, 3), date(2026, 11, 30)
+    assert config.quote_exchange(Market.INDEX, "000300") is Market.XSHG
+    assert config.quote_exchange(Market.INDEX, "399300") is Market.XSHE
+    assert config.quote_exchange(Market.XSHE, "000300") is Market.XSHE
+    assert config.quote_exchange(Market.INDEX, "999999") is Market.INDEX
+    assert config.open_dates(Market.INDEX, start, end) is None
+    sessions = config.open_dates(Market.XSHG, start, end)
+    assert sessions is not None and len(sessions) == 80
+    assert date(2026, 10, 1) not in sessions
+    service = MarketReferenceService.__new__(MarketReferenceService)
+    service.official_calendar = SimpleNamespace(config=config)  # type: ignore[assignment]
+    rows = [
+        DailyBarObservation.model_construct(symbol="000300", session_date=day) for day in sessions
+    ]
+    assert service._daily_window_complete(rows, Market.INDEX, start, end)
+    assert not service._daily_window_complete(rows[1:], Market.INDEX, start, end)
+    rows[0] = rows[0].model_copy(update={"symbol": "999999"})
+    assert not service._daily_window_complete(rows, Market.INDEX, start, end)
 
 
 def test_official_calendar_config_cites_all_three_exchanges() -> None:

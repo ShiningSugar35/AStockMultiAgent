@@ -144,6 +144,54 @@ def pipeline(tmp_path_factory: pytest.TempPathFactory):
     return projector, inputs, artifacts, environment, result
 
 
+def test_current_allocation_evidence_clock_comes_from_sealed_sources(pipeline) -> None:
+    from astock.investor_orchestration.full_research import FullResearchRecommendationService
+    from tests.unit.test_full_research_recommendation import _build_receipt, _request
+
+    projector, inputs, _, _, _ = pipeline
+    request = _request("本轮按8万元推荐股票并给出组合仓位")
+    receipt = _build_receipt(FullResearchRecommendationService(), request, all_ineligible=True)
+    capture = receipt.source_snapshot.captured_at
+    question = capture - timedelta(hours=1)
+    current = replace(
+        inputs,
+        preflight=inputs.preflight.model_copy(update={"as_of": question}),
+        request=request.model_copy(update={"question_time": question}),
+        outputs={"FULL_RESEARCH_GATE": (receipt,)},
+    )
+    assert projector._derive(current).evidence_as_of == capture
+    historical = replace(
+        current,
+        request=current.request.model_copy(
+            update={"research_mode": "HISTORICAL", "decision_time": question}
+        ),
+    )
+    assert projector._derive(historical).evidence_as_of == question
+
+
+def test_post_close_allocation_shows_final_budget_without_immediate_orders(pipeline) -> None:
+    from astock.investor_orchestration.answer_projection import _decimal
+    from astock.investor_orchestration.full_research import FullResearchRecommendationService
+    from tests.unit.test_full_research_recommendation import _build_receipt, _request
+
+    projector, inputs, _, _, _ = pipeline
+    request = _request("本金8万元，请推荐股票并给出组合仓位")
+    receipt = _build_receipt(FullResearchRecommendationService(), request, stale_quote=True)
+    position, = receipt.portfolio.positions
+    cost = position.estimated_cost + position.estimated_slippage
+    funded = position.reference_price * position.target_shares + cost
+    weight = funded / receipt.portfolio.capital * 100
+    draft = projector._derive(
+        replace(inputs, request=request, outputs={"FULL_RESEARCH_GATE": (receipt,)})
+    )
+    assert any(
+        f"最终研究配置{_decimal(funded)}元，占本金{_decimal(weight)}%，"
+        f"已含估算费用和滑点{_decimal(cost)}元" in reason for reason in draft.reasons
+    )
+    assert not receipt.publication.instant_trade_parameters_allowed
+    assert all("首仓" not in action for action in draft.actions)
+
+
 def test_company_research_keeps_evidence_bound_thesis_and_opposing_case(pipeline) -> None:
     projector, inputs, _, _, _ = pipeline
     output = projector._research(inputs)
@@ -151,6 +199,35 @@ def test_company_research_keeps_evidence_bound_thesis_and_opposing_case(pipeline
     assert any("现金流" in reason for reason in output["reasons"])
     assert any("回款放缓" in risk for risk in output["risks"])
     assert output["actions"] == ()
+
+
+@pytest.mark.parametrize("intent", [RequestIntent.RESEARCH, RequestIntent.MONITOR])
+def test_public_research_reports_the_latest_referenced_fact_time(pipeline, intent) -> None:
+    from astock.evidence.repository import EvidenceRepository
+
+    projector, inputs, _, _, _ = pipeline
+    context = inputs.outputs["COMPANY_RESEARCH"][0]
+    assert isinstance(context, InstitutionalDecisionContext)
+    repository = EvidenceRepository(projector.verifier.state)
+    facts = [repository.get_evidence(identifier) for identifier in context.evidence_ids]
+    assert facts and all(fact is not None for fact in facts)
+    observed = max(fact.available_to_system_at for fact in facts if fact is not None)
+    outputs = inputs.outputs
+    if intent is RequestIntent.MONITOR:
+        role = ResearchRoleOutput(
+            plan_id="event-plan", task_id="event-review", output_contract="CATALYST_RISK",
+            summary="已披露的经营变化需要与后续执行进度一起核验。",
+            evidence_ids=context.evidence_ids,
+        )
+        outputs = {"EVENT_RESEARCH": (role,)}
+    request = inputs.request.model_copy(update={
+        "question_time": observed - timedelta(hours=1), "normalized_intent": intent,
+    })
+    preflight = inputs.preflight.model_copy(update={"as_of": request.question_time})
+    draft = projector._derive(
+        replace(inputs, request=request, preflight=preflight, outputs=outputs)
+    )
+    assert draft.evidence_as_of == observed > request.question_time
 
 
 def test_company_research_without_an_opposing_case_does_not_invent_one(pipeline) -> None:

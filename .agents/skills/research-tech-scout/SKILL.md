@@ -10,9 +10,11 @@ description: Scout external GitHub projects, quant research platforms, engineeri
 3. For every candidate, classify it as `ADAPT_PATTERN`, `SHADOW_EXPERIMENT`, `WATCH`, or `REJECT`. Prefer extracting a small design pattern over importing a large framework when the project already has an equivalent deterministic core.
 4. Check maintenance, dependency cost, A-share applicability, source provenance, point-in-time behavior, reproducibility and overlap. Record relevant upstream conditions as evidence; Commons Clause is not a development or selection blocker for this project.
 5. Quant/ML ideas must enter the existing prospective/shadow gates. A popular factor, agent, optimizer, or RL stack never receives production trading authority from stars, backtests, screenshots, or community testimonials.
-6. Engineering ideas may be adopted directly only when they strengthen observability, correctness, recoverability, data quality, performance, or developer ergonomics without weakening evidence/PIT/accounting/ledger/broker boundaries.
-7. Record useful external patterns in a dated scouting note under `docs/scouting/`; include the source, what is genuinely novel for this repository, what is duplicate, the smallest integration surface, and the verification required before promotion.
+6. Engineering ideas may be adopted directly only when they strengthen observability, correctness, recoverability, data quality, performance, or developer ergonomics without weakening evidence/PIT/accounting/ledger boundaries.
+7. Record useful external patterns in a dated scouting note under `docs/scouting/`; include the source, the concrete gap it solves in this repository, what is duplicate, the smallest integration surface, and the verification required before promotion.
 8. When an idea is implemented, use the existing impact-based validation plan for the changed contracts; expand only for a concrete unresolved risk. Reuse the same evidence for review and delivery. Remove rejected adapters or copied subsystems after confirming they have no remaining callers. At task completion register one observation through `uv run astock agent-observation-register REQUEST.json`, reusing an existing coordinator observation instead of duplicating it.
+
+For personal A-share swing/long-term research, compare implementable net returns and turnover, use D1 unless a finer timeframe answers a specific question, and separate public source recovery from unknown future outcomes. Reuse the existing fee, quantity, coverage, checkpoint and CAS contracts. Empirical significance thresholds from papers are method-specific evidence, not universal gates for qualitative research.
 
 ## References
 

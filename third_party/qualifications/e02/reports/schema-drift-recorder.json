@@ -21,16 +21,15 @@
   "completeness_ceiling": "NOT_APPLICABLE",
   "controlled_live_validation": "FAIL",
   "evidence_object_hashes": [
-    "fa55b7b430c8ce35dbbb12a08c5a5521ea117844f9b52cfdb4fedf572264a567"
+    "d313101e76966e335717ca8c0e04a247435686df250dca13c5ef521bdef87881"
   ],
   "expires_at": "2026-12-20T10:48:00Z",
   "reason_codes": [
     "END_TO_END_CONTROLLED_LIVE_DRIFT_CAPTURE_NOT_RUN"
   ],
   "recorded_validation": "PASS",
-  "report_id": "00d1bb2bf3967181a709e42459cc5c915d0378140f6462ddf857000890aa5d27",
+  "report_id": "9046a8c1eb364bf621fdac679161c6459ef971d35e9ae5ddb785b9d9f12a309f",
   "requested_stage": "SHADOW",
-  "schema_version": "capability-qualification-report-v1",
   "source_class_ceiling": "UNKNOWN",
-  "valid_from": "2026-11-21T14:23:52Z"
+  "valid_from": "2026-11-30T07:07:41Z"
 }

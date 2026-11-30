@@ -706,6 +706,25 @@ class InvestorOrchestrationStore:
             ignore_conflict=True,
         )
 
+    def valid_regime_by_id(
+        self, snapshot_id: str, as_of: datetime,
+    ) -> MarketRegimeSnapshotV2 | None:
+        with self.connect() as connection:
+            row = connection.execute(
+                "SELECT payload_json FROM market_regime_snapshots_v2 WHERE snapshot_id=? "
+                "AND julianday(created_at)<=julianday(?)",
+                (snapshot_id, as_of.isoformat()),
+            ).fetchone()
+        if row is None:
+            return None
+        snapshot = MarketRegimeSnapshotV2.model_validate_json(row[0])
+        if (
+            snapshot.snapshot_id == snapshot_id
+            and snapshot.valid_from <= as_of < snapshot.expires_at
+        ):
+            return snapshot
+        return None
+
     def latest_valid_regime(self, as_of: datetime) -> MarketRegimeSnapshotV2 | None:
         with self.connect() as connection:
             row = connection.execute(

@@ -214,11 +214,13 @@ def test_partial_financial_coverage_cannot_hide_behind_succeeded_status(computed
 
     store, state, objects, _, _ = computed_pipeline
     identifier = "FinancialIntegrityEvidencePack:partial-domain-test"
-    _register_financial_pack(state, objects, artifact_id=identifier, complete=False)
+    _register_financial_pack(
+        state, objects, artifact_id=identifier, complete=False, company_id="600001",
+    )
     verifier = RegisteredOutputVerifier(store, objects)
     partial = verifier.load(identifier, FinancialIntegrityEvidencePack)
     assert isinstance(partial, FinancialIntegrityEvidencePack)
-    invalid = partial.model_copy(update={"status": RunStatus.SUCCEEDED, "company_id": "600001"})
+    invalid = partial.model_copy(update={"status": RunStatus.SUCCEEDED})
     ref = objects.put_json(invalid.model_dump(mode="json"))
     invalid_id = "FinancialIntegrityEvidencePack:misleading-success-domain-test"
     state.register_artifact(

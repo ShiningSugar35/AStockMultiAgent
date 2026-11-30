@@ -157,7 +157,13 @@ def test_canonical_intraday_source_is_verified_without_network_or_economic_write
     ):
         check = audit.build(request).checks[0]
     assert check.status == "CHECKED"
-    assert check.checked_through == AT - timedelta(seconds=10)
+    assert check.checked_through is None and check.reason == "INTRADAY_CONTEXT_ONLY"
+    observed_period = check.dataset_assessment.observed_period
+    assert observed_period is not None
+    assert datetime.fromisoformat(observed_period) == AT - timedelta(seconds=10)
+    report = audit.build(request)
+    assert report.reviewable and not report.selected_scope_checked
+    assert "MARKET" not in report.checked_families
     assert request.market_references[0] in check.source_revisions
     assert durable_rows() == before
 
@@ -404,7 +410,9 @@ def test_intraday_cli_missing_database_does_not_create_a_directory(tmp_path):
 
 
 @pytest.mark.parametrize("primary_available", [True, False])
-def test_hourly_review_survives_primary_failure_and_corrupt_daily(tmp_path, primary_available):
+def test_hourly_context_survives_primary_failure_but_cannot_replace_daily(
+    tmp_path, primary_available,
+):
     audit, request, _market, _ = _capture_http(
         tmp_path, Frequency.H1, primary_available=primary_available,
     )
@@ -415,7 +423,8 @@ def test_hourly_review_survives_primary_failure_and_corrupt_daily(tmp_path, prim
         ),
     })
     check = audit.build(technical_request).checks[0]
-    assert check.status == "CHECKED" and check.technicals["1d"]["status"] == "INVALID"
+    assert check.status == "MISSING" and check.technicals["1d"]["status"] == "INVALID"
+    assert check.checked_through is None
     assert check.technicals["1d"]["reason"]
     if not primary_available:
         assert audit.build(request).checks[0].status == "INVALID"

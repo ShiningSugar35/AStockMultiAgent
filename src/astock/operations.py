@@ -11,6 +11,7 @@ import shutil
 import sqlite3
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
+from itertools import islice
 from pathlib import Path
 from typing import Literal
 
@@ -22,6 +23,7 @@ from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore
 from astock.settings import ProjectPaths
 from astock.storage_retention import (
+    TreeSnapshot,
     active_linked_worktree_roots,
     iter_matching_tree_roots,
     path_has_redirect,
@@ -57,13 +59,29 @@ _AUTO_TREE_CATEGORIES = {
     "QUALITY_RUN_EVIDENCE",
     "REVIEWED_SCRATCH",
 }
+_KNOWLEDGE_REVIEW_ROOTS = (
+    "runtime/archive/knowledge-history",
+    "runtime/data/parquet/knowledge_comments", "runtime/data/parquet/knowledge_content",
+    "runtime/data/parquet/knowledge_semantic", "user_state/knowledge_reviews",
+    "runtime/knowledge_semantic_packets", "runtime/knowledge_semantic_reviews",
+)
 _REVIEWED_SCRATCH_ROOTS = (
     "scratch", ".scratchpad", ".ai-bridge/reviews", "runtime/longrun",
     "runtime/acceptance", "runtime/baseline-gate-check", "runtime/validation",
     "runtime/pytest", "runtime/tool-cache", "runtime/owner-override",
     "runtime/live-validation-v2", "runtime/phase6-evidence-run", "runtime/workers",
-    "runtime/tmp", "runtime/backups", "runtime/uv-cache",
+    "runtime/tmp", "runtime/backups", "runtime/uv-cache", *_KNOWLEDGE_REVIEW_ROOTS,
 )
+_ROOT_TOOL_CACHES = {".import_linter_cache", ".mypy_cache", ".pytest_cache", ".ruff_cache"}
+# Bare cache names in static documentation describe tools; qualified paths and links
+# still retain their targets. Plans, live receipts and unclassified files stay conservative.
+_BARE_DOCUMENT_CACHE = re.compile(
+    r"(?<![/(:])(?:" + "|".join(re.escape(s) for s in sorted(_ROOT_TOOL_CACHES)) + r")(?!/)",
+    re.I,
+)
+_BRIDGE_CONTROL_DIRS = {
+    "long-runs", "quality-runs", "quality-cache", "reviews", "tool-environments", "provider-sdk",
+}
 _TERMINAL_RUN_STATUSES = {"COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT", "ABORTED"}
 
 
@@ -90,6 +108,10 @@ class StorageTreePolicy(_Model):
     max_depth: int = Field(default=1, ge=1, le=8)
     keep_latest: int = Field(default=0, ge=0, le=1000)
     scan_limit: int = Field(default=10_000, ge=1, le=100_000)
+
+
+class ReviewedScratchPolicy(StorageTreePolicy):
+    bridge_history_patterns: list[str] = Field(default_factory=list)
 
 
 class StorageAutomationPolicy(_Model):
@@ -172,8 +194,8 @@ class StorageLifecyclePolicy(_Model):
             patterns=["*"], max_depth=1, keep_latest=20,
         )
     )
-    reviewed_scratch: StorageTreePolicy = Field(
-        default_factory=lambda: StorageTreePolicy(
+    reviewed_scratch: ReviewedScratchPolicy = Field(
+        default_factory=lambda: ReviewedScratchPolicy(
             retention_hours=24, patterns=["*"], max_depth=4,
         )
     )
@@ -201,6 +223,8 @@ class StorageCandidate(_Model):
     dir_count: int = Field(default=0, ge=0)
     referenced: bool = False
     tree_fingerprint: str | None = None
+    tree_root_identity: tuple[int, int] | None = Field(default=None, exclude_if=lambda v: v is None)
+    reviewed_marker_hash: str | None = Field(default=None, exclude_if=lambda v: v is None)
     scan_complete: bool = True
     eligible: bool
     reason: str = Field(min_length=1)
@@ -505,6 +529,52 @@ class StorageLifecycleService:
             watermark_status=watermark_status,
         )
 
+
+    def plan_object_disposal(
+        self, object_hashes: set[str], *, reason: str,
+    ) -> StorageLifecyclePlan:
+        """Plan explicit retired objects through the ordinary reference-aware GC."""
+        referenced = self._referenced_hashes()
+        candidates: list[StorageCandidate] = []
+        for digest in sorted(object_hashes):
+            if not _SHA256.fullmatch(digest):
+                raise ValueError("object disposal requires exact SHA-256 identities")
+            path = self.objects.path_for(digest)
+            if not path.exists():
+                continue
+            is_referenced = digest in referenced
+            candidates.append(self._candidate(
+                "OBJECT_STORE", path, path.stat(), referenced=is_referenced,
+                eligible=not is_referenced,
+                reason="REFERENCED_OBJECT_PROTECTED" if is_referenced else reason,
+            ))
+        sizes = [snapshot_tree(path) for path in (
+            self.paths.runtime, self.paths.objects, self.paths.runtime / "tmp", self.paths.reports,
+        )]
+        runtime_bytes, object_store_bytes, temp_bytes, report_bytes = (
+            value.byte_size for value in sizes
+        )
+        truncated = not all(value.complete for value in sizes)
+        free_bytes = shutil.disk_usage(self.paths.root).free
+        eligible = [item for item in candidates if item.eligible]
+        return StorageLifecyclePlan(
+            plan_id=content_hash(self._plan_identity_payload(
+                candidates, scan_truncated=truncated,
+            )),
+            generated_at=datetime.now(UTC), candidates=candidates,
+            scanned_file_count=len(candidates),
+            scanned_bytes=sum(item.byte_size for item in candidates),
+            eligible_file_count=len(eligible),
+            eligible_bytes=sum(item.byte_size for item in eligible),
+            referenced_object_count=len(candidates) - len(eligible),
+            scan_truncated=truncated, runtime_bytes=runtime_bytes,
+            object_store_bytes=object_store_bytes, temp_bytes=temp_bytes,
+            report_bytes=report_bytes, volume_free_bytes=free_bytes,
+            watermark_status=self._watermark(
+                runtime_bytes, object_store_bytes, temp_bytes, report_bytes, 0, free_bytes,
+            ),
+        )
+
     def persist_plan(self, plan: StorageLifecyclePlan) -> None:
         """Persist the exact reviewed plan so audit/run can resume across processes."""
 
@@ -618,6 +688,7 @@ class StorageLifecycleService:
             "candidates": [item.model_dump(mode="json") for item in candidates],
             "scan_truncated": scan_truncated,
         }
+
     def audit(self, plan: StorageLifecyclePlan) -> StorageLifecycleAudit:
         findings: set[str] = set()
         blocking: set[str] = set()
@@ -651,10 +722,14 @@ class StorageLifecycleService:
             eligible_bytes=plan.eligible_bytes,
         )
 
-    def run(self, plan: StorageLifecyclePlan, *, confirm: bool) -> StorageLifecycleRun:
+    def run(
+        self, plan: StorageLifecyclePlan, *, confirm: bool, record_audit: bool = False,
+    ) -> StorageLifecycleRun:
         if not confirm:
             raise ValueError("storage lifecycle deletion requires explicit confirmation")
         audit = self.audit(plan)
+        if record_audit:
+            self.record_audit(audit)
         if audit.status != "PASS":
             raise ValueError("storage lifecycle plan failed audit")
         selected = {item.category for item in plan.candidates if item.eligible}
@@ -722,22 +797,9 @@ class StorageLifecycleService:
                     ):
                         skipped.append(f"BECAME_REFERENCED_QUALITY_RUN:{item.relative_path}")
                         continue
-                current = snapshot_tree(path)
-                if (
-                    not current.complete
-                    or current.byte_size != item.byte_size
-                    or current.file_count != item.file_count
-                    or current.dir_count != item.dir_count
-                    or current.latest_mtime_ns != item.mtime_ns
-                    or (item.tree_fingerprint is not None
-                        and current.fingerprint != item.tree_fingerprint)
-                ):
-                    skipped.append(f"CHANGED_SINCE_PLAN:{item.relative_path}")
-                    continue
-                try:
-                    remove_tree(path)
-                except OSError:
-                    skipped.append(f"DELETE_FAILED:{item.relative_path}")
+                reason = self._remove_verified_tree(path, item, retention_refs, refs_complete)
+                if reason:
+                    skipped.append(f"{reason}:{item.relative_path}")
                     continue
                 deleted_count += item.file_count
                 deleted_directories += item.dir_count + 1
@@ -770,6 +832,39 @@ class StorageLifecycleService:
             skipped_file_count=len(skipped),
             skip_reasons=sorted(skipped),
         )
+
+    def _remove_verified_tree(
+        self, path: Path, item: StorageCandidate, retention_refs: str, refs_complete: bool,
+    ) -> str | None:
+        current = snapshot_tree(path)
+        if item.category == "REVIEWED_SCRATCH" and self._reviewed_extension_target(path):
+            marker = self._disposal_marker(path)
+            if marker is None or content_hash(marker) != item.reviewed_marker_hash:
+                return "CHANGED_REVIEW_MARKER"
+            if not refs_complete or self._reference_mentions(path, retention_refs):
+                return "BECAME_REFERENCED_SCRATCH"
+        reason = self._nested_tree_protection(path, item.category, current)
+        if reason:
+            return reason
+        if (
+            not current.complete or item.tree_root_identity is None
+            or current.root_identity != item.tree_root_identity
+            or current.byte_size != item.byte_size
+            or current.file_count != item.file_count
+            or current.dir_count != item.dir_count
+            or current.latest_mtime_ns != item.mtime_ns
+            or (item.tree_fingerprint is not None
+                and current.fingerprint != item.tree_fingerprint)
+        ):
+            return "CHANGED_SINCE_PLAN"
+        try:
+            root_stat = path.lstat()
+            if (root_stat.st_dev, root_stat.st_ino) != item.tree_root_identity:
+                return "CHANGED_SINCE_PLAN"
+            remove_tree(path)
+        except OSError:
+            return "DELETE_FAILED"
+        return None
 
     def record_run(self, run: StorageLifecycleRun) -> None:
         """Persist one immutable, idempotent cleanup-execution receipt."""
@@ -1021,35 +1116,71 @@ class StorageLifecycleService:
         )
 
     def _referenced_hashes(self) -> set[str]:
-        result: set[str] = set()
         with closing(self.state.connect()) as connection:
+            return self.reference_hashes(connection)
+
+    def reference_hashes(
+        self, connection: sqlite3.Connection, *,
+        excluded_rows: dict[str, str] | None = None,
+    ) -> set[str]:
+        """Collect retaining references; domain retirement supplies exact SQL row scopes."""
+        result: set[str] = set()
+        exclusions = excluded_rows or {}
+        try:
             tables = [
-                str(row[0])
-                for row in connection.execute(
+                str(row[0]) for row in connection.execute(
                     "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
                 ).fetchall()
             ]
             for table in tables:
                 columns = [
-                    str(row[1])
-                    for row in connection.execute(f'PRAGMA table_info("{table}")').fetchall()
+                    str(row[1]) for row in connection.execute(f'PRAGMA table_info("{table}")')
                 ]
+                predicate = f" AND NOT ({exclusions[table]})" if table in exclusions else ""
                 for column in columns:
-                    lower = column.lower()
-                    if "hash" not in lower:
+                    if not (
+                        "hash" in column.lower() or "sha256" in column.lower()
+                        or column.endswith("_json")
+                    ):
                         continue
-                    try:
-                        rows = connection.execute(
-                            f'SELECT DISTINCT "{column}" FROM "{table}" '
-                            f'WHERE "{column}" IS NOT NULL LIMIT {_REFERENCE_SCAN_LIMIT + 1}'
-                        ).fetchall()
-                    except sqlite3.Error as exc:
-                        raise ValueError("object reference inventory is incomplete") from exc
+                    lineage_filter = self._knowledge_lineage_filter(table, column)
+                    rows = connection.execute(
+                        f'SELECT DISTINCT "{column}" FROM "{table}" '
+                        f'WHERE "{column}" IS NOT NULL{predicate}{lineage_filter} '
+                        f'LIMIT {_REFERENCE_SCAN_LIMIT + 1}'
+                    ).fetchall()
                     if len(rows) > _REFERENCE_SCAN_LIMIT:
                         raise ValueError("object reference inventory exceeds its bounded scan")
                     for row in rows:
                         self._collect_hashes(row[0], result)
+        except sqlite3.Error as error:
+            raise ValueError("object reference inventory is incomplete") from error
         return result
+
+    @staticmethod
+    def _knowledge_lineage_filter(table: str, column: str) -> str:
+        """Source locators of self-contained methods are provenance, not live parents."""
+        if table == "knowledge_skill_audited_registry_member" and column in {
+            "source_hashes_json", "selection_row_json",
+        }:
+            return (
+                " AND release_id NOT IN (SELECT release_id "
+                "FROM knowledge_skill_audited_registry_release "
+                "WHERE json_extract(release_json,'$.self_contained')=1)"
+            )
+        if table == "knowledge_skill_audited_registry_release" and column in {
+            "source_registry_object_hash", "release_json",
+        }:
+            return " AND COALESCE(json_extract(release_json,'$.self_contained'),0)<>1"
+        if table == "knowledge_skill_audit_run" and column in {
+            "source_registry_object_hash", "run_json",
+        }:
+            return (
+                " AND audit_run_id NOT IN (SELECT audit_run_id "
+                "FROM knowledge_skill_audited_registry_release "
+                "WHERE json_extract(release_json,'$.self_contained')=1)"
+            )
+        return ""
 
     @staticmethod
     def _collect_hashes(value: object, target: set[str]) -> None:
@@ -1248,7 +1379,7 @@ class StorageLifecycleService:
                     instant,
                 )
             )
-        candidates.extend(self._reviewed_scratch_candidates(instant))
+        candidates.extend(self._reviewed_scratch_candidates(instant, retention_refs, refs_complete))
         # A disposable parent already includes its children; count and delete once.
         disposable = [
             Path(item.relative_path) for item in candidates
@@ -1400,9 +1531,56 @@ class StorageLifecycleService:
             run_id = path.name.removeprefix("quality-")
             root = self.paths.root / ".ai-bridge" / "quality-runs" / run_id
             return bool(run_id) and self._quality_run_state(root) in {"TERMINAL", "ORPHAN"}
+        if self._reviewed_extension_target(path):
+            marker = self._disposal_marker(path)
+            return bool(marker and marker.get("schema_version") == "astock-disposable-scratch-v1")
         if (path / "owner.json").exists():
             return False  # Only the quality-run owner contract is understood here.
         return self._disposal_marker(path) is not None
+
+    def _reviewed_extension_target(self, path: Path) -> bool:
+        if any(path.is_relative_to(self.paths.root / base) for base in _KNOWLEDGE_REVIEW_ROOTS):
+            return True
+        name = path.name.casefold()
+        if path.parent == self.paths.root:
+            return name in _ROOT_TOOL_CACHES
+        return (
+            path.parent == self.paths.root / ".ai-bridge"
+            and not name.startswith((".", "lr_", "tmp")) and name not in _BRIDGE_CONTROL_DIRS
+            and any(fnmatch.fnmatchcase(name, pattern.casefold())
+                    for pattern in self.policy.reviewed_scratch.bridge_history_patterns)
+        )
+
+    def _nested_tree_protection(
+        self, path: Path, category: _StorageCategory, snapshot: TreeSnapshot,
+    ) -> str | None:
+        # A terminal quality sandbox can contain disposable database fixtures.
+        quality_fixture = category in {"QUALITY_RUN_TMP", "QUALITY_RUN_EVIDENCE"} or (
+            path.parent == self.paths.root / ".scratchpad" and path.name.startswith("quality-")
+            and self._task_scratchpad_terminal(path)
+        )
+        if category in {"LONGRUN_SCRATCH", "RUNTIME_TEST_SCRATCH"}:
+            marker = self._disposal_marker(path)
+            quality_fixture = bool(
+                marker and marker.get("schema_version") == "astock-disposable-scratch-v1"
+                and not snapshot.contains_runtime_storage
+            )
+        if snapshot.contains_workspace_control or (
+            snapshot.contains_control_state and not quality_fixture
+        ):
+            return "NESTED_CONTROL_STATE"
+        if snapshot.link_count and self._reviewed_extension_target(path):
+            return "NESTED_REDIRECT"
+        for owner_path in snapshot.owner_files:
+            owner = self._read_control_json(owner_path)
+            if owner is None or owner.get("schema_version") != "astock-owned-run-v1":
+                return "OWNER_IDENTITY_UNVERIFIED"
+            state = self._owner_identity_state(owner)
+            if state == "ACTIVE":
+                return "ACTIVE_OWNER_PROTECTED"
+            if state != "DEAD":
+                return "OWNER_IDENTITY_UNVERIFIED"
+        return None
 
     def _reviewed_scratch_bases(self) -> list[Path]:
         bases = [self.paths.root / name for name in _REVIEWED_SCRATCH_ROOTS]
@@ -1421,10 +1599,21 @@ class StorageLifecycleService:
             ))
         return bases
 
-    def _reviewed_scratch_candidates(self, instant: datetime) -> list[StorageCandidate]:
+    def _reviewed_scratch_candidates(
+        self, instant: datetime, references: str, refs_complete: bool,
+    ) -> list[StorageCandidate]:
         rows: list[StorageCandidate] = []
         remaining = self.policy.reviewed_scratch.scan_limit
-        for base in self._reviewed_scratch_bases():
+        bases = [self.paths.root / name for name in sorted(_ROOT_TOOL_CACHES)]
+        bridge = self.paths.root / ".ai-bridge"
+        if bridge.is_dir() and not path_has_redirect(self.paths.root, bridge):
+            try:
+                bases.extend(child for child in islice(bridge.iterdir(), remaining)
+                             if self._reviewed_extension_target(child))
+            except OSError:
+                pass
+        bases.extend(self._reviewed_scratch_bases())
+        for base in bases:
             if not base.is_dir() or path_has_redirect(self.paths.root, base):
                 continue
             stack = [(base, 0)]
@@ -1437,9 +1626,17 @@ class StorageLifecycleService:
                 if marker is not None:
                     candidate = self._tree_candidate(
                         "REVIEWED_SCRATCH", path, self.policy.reviewed_scratch, instant,
-                        referenced=not self._task_scratchpad_terminal(path),
-                        protected_reason="SCRATCH_OWNER_UNVERIFIED",
+                        referenced=not self._task_scratchpad_terminal(path) or (
+                            self._reviewed_extension_target(path) and (
+                                not refs_complete or self._reference_mentions(path, references)
+                            )
+                        ),
+                        protected_reason="SCRATCH_REFERENCED_OR_UNVERIFIED",
                     )
+                    if self._reviewed_extension_target(path):
+                        candidate = candidate.model_copy(update={
+                            "reviewed_marker_hash": content_hash(marker),
+                        })
                     if (
                         marker.get("allow_immediate") is True and candidate.scan_complete
                         and not candidate.referenced
@@ -1449,7 +1646,12 @@ class StorageLifecycleService:
                         })
                     rows.append(candidate)
                     continue
-                if depth < self.policy.reviewed_scratch.max_depth:
+                # Bridge histories and root caches are individually reviewable roots.
+                # Archive manifests and user review packets can be reviewed per child.
+                if depth < self.policy.reviewed_scratch.max_depth and not (
+                    self._reviewed_extension_target(base)
+                    and base.parent in {bridge, self.paths.root}
+                ):
                     try:
                         stack.extend(
                             (child, depth + 1) for child in path.iterdir()
@@ -1459,6 +1661,38 @@ class StorageLifecycleService:
                         continue
         return rows
 
+    @staticmethod
+    def _active_durable_reference_text(body: str) -> str | None:
+        run = json.loads(body)
+        if not isinstance(run, dict):
+            return None
+        steps = run.get("steps")
+        if isinstance(steps, list):
+            for step in steps:
+                if isinstance(step, dict) and step.get("status") == "done":
+                    # Completed work can describe disposed inputs. Active steps,
+                    # current checkpoints and unrecognized fields retain their paths.
+                    step.pop("evidence", None)
+                    step.pop("notes", None)
+            checkpoints = run.get("checkpoints")
+            if isinstance(checkpoints, list):
+                known_steps = {s["id"] for s in steps if isinstance(s, dict)
+                               and isinstance(s.get("id"), str)}
+                latest: set[str] = set()
+                for point in reversed(checkpoints):
+                    if not isinstance(point, dict) or point.get("type") != "progress":
+                        continue
+                    step_id, message = point.get("stepId"), point.get("message")
+                    if (not isinstance(step_id, str) or step_id not in known_steps
+                            or not isinstance(message, str)
+                            or message.startswith("Reserved durable background task ")):
+                        continue
+                    if step_id in latest:
+                        point.pop("message")
+                    latest.add(step_id)
+            return json.dumps(run, ensure_ascii=False)
+        return body
+
     def _retention_references(self) -> tuple[str, bool]:
         """Keep receipts referenced by current docs or unfinished durable work."""
         files = list(self.paths.root.glob("*.md"))
@@ -1467,7 +1701,9 @@ class StorageLifecycleService:
             if base.is_dir() and not path_has_redirect(self.paths.root, base):
                 files.extend(base.rglob(pattern))
         bridge = self.paths.root / ".ai-bridge"
-        files.extend(bridge / name for name in ("current-plan.md", "agent-status.md"))
+        files.extend(bridge / name for name in (
+            "current-plan.md", "agent-status.md", "codex-status.md",
+        ))
         long_runs = bridge / "long-runs"
         if long_runs.is_dir() and not path_has_redirect(self.paths.root, long_runs):
             for path in long_runs.glob("*.json"):
@@ -1489,18 +1725,34 @@ class StorageLifecycleService:
                 size = path.stat().st_size
                 if size > min(remaining, 2 * 1024**2):
                     return "", False
-                chunks.append(path.read_text(encoding="utf-8"))
+                body = path.read_text(encoding="utf-8")
+                if path.parent == long_runs:
+                    active_text = self._active_durable_reference_text(body)
+                    if active_text is None:
+                        return "", False
+                    body = active_text
+                body = body.replace("\\\\", "/").replace("\\", "/")
+                if path.is_relative_to(self.paths.root / "docs") or path in {
+                    self.paths.root / "README.md", self.paths.root / "AGENTS.md",
+                }:
+                    body = _BARE_DOCUMENT_CACHE.sub("", body)
+                chunks.append(body)
                 remaining -= size
-            except (OSError, UnicodeError):
+            except (OSError, UnicodeError, json.JSONDecodeError):
                 return "", False
         references = "\n".join(chunks).replace("\\\\", "/").replace("\\", "/").casefold()
         return references, len(files) <= 2000
 
     def _reference_mentions(self, path: Path, references: str) -> bool:
         relative = path.relative_to(self.paths.root).as_posix().casefold()
-        return relative in references or (
-            bool(re.fullmatch(r"\d{8}T\d{6}Z-[0-9a-f]{8}", path.name))
-            and path.name.casefold() in references
+        names = [relative]
+        if re.fullmatch(r"\d{8}T\d{6}Z-[0-9a-f]{8}", path.name):
+            names.append(path.name.casefold())
+        # A sibling such as wp55-runtime does not reference wp55. Slashes remain
+        # valid boundaries so absolute paths and actual descendants still retain it.
+        return any(
+            re.search(rf"(?<![\w.-]){re.escape(name)}(?![\w.-])", references)
+            for name in names
         )
 
     @staticmethod
@@ -1530,10 +1782,14 @@ class StorageLifecycleService:
             referenced = True
             protected_reason = owner_reason
         snapshot = snapshot_tree(path)
+        reason = self._nested_tree_protection(path, category, snapshot)
+        if reason and not referenced:
+            referenced, protected_reason = True, reason
         cutoff = instant - timedelta(hours=policy.retention_hours)
         modified = datetime.fromtimestamp(snapshot.latest_mtime_ns / 1_000_000_000, UTC)
         expired = modified <= cutoff
-        eligible = expired and not referenced and snapshot.complete
+        complete = snapshot.complete and snapshot.root_identity is not None
+        eligible = expired and not referenced and complete
         relative = path.resolve().relative_to(self.paths.root.resolve()).as_posix()
         return StorageCandidate(
             category=category,
@@ -1544,12 +1800,13 @@ class StorageLifecycleService:
             file_count=snapshot.file_count,
             dir_count=snapshot.dir_count,
             tree_fingerprint=snapshot.fingerprint,
-            scan_complete=snapshot.complete,
+            tree_root_identity=snapshot.root_identity,
+            scan_complete=complete,
             referenced=referenced,
             eligible=eligible,
             reason=(
                 "TREE_SCAN_INCOMPLETE"
-                if not snapshot.complete
+                if not complete
                 else protected_reason
                 if referenced
                 else f"{category}_EXPIRED"
@@ -1792,7 +2049,7 @@ class StorageLifecycleService:
                     return not any(item.is_symlink() or item.is_junction() for item in chain)
             return False
         if category == "REVIEWED_SCRATCH":
-            return any(
+            return self._reviewed_extension_target(path) or any(
                 path == base or path.is_relative_to(base)
                 for base in self._reviewed_scratch_bases()
             )

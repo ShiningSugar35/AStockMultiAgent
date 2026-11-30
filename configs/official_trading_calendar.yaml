@@ -1,5 +1,10 @@
 schema_version: official-trading-calendar-v1
 calendar_family: CN_A_SHARE
+# Exchange identifiers published at https://www.szse.cn/aboutus/trends/news/t20110119_517266.html
+# Session convention: CSI 300 Index Methodology, section 4.3, Shanghai/Shenzhen trading hours.
+index_quote_exchanges:
+  "000300": XSHG
+  "399300": XSHE
 policy:
   runtime_priority: LOCAL_OFFICIAL_FIRST
   search_refresh_allowed: true

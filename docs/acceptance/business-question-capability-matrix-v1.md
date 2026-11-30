@@ -128,7 +128,7 @@
 |---:|---|---|---|---|
 | 41 | 当前 A 股哪些股票值得买 | `U → FM official Universe → MA recommendation budget → candidate funnel → full research each → CO → PO → SR` | `READ+META` | 默认“现在可买”的完整研究；初筛不准发布；数量由合格标的与 regime cap 共同决定，可少于预期或为 0 |
 | 42 | 全市场筛 10 只值得购买 | `U → FM → MA → 10+ deep-research funnel → CO → PO construction/transition → SR` | `READ+META` | 最终最多 10 只且每只正式准入；给权重、适用本金区间、买入/卖出条件、组合风险和候选不足说明 |
-| 43 | 构建 5 只稳健型组合 | `U → risk intent → FM/full research → PO robust allocators/stress → MA → SR` | `READ+META` | 5 只是用户目标数量，不是用不合格标的凑数的授权；合格标的不足时必须返回较少标的、现金与缺口，强调现金流、财务质量、流动性和尾部风险 |
+| 43 | 构建 5 只稳健型组合 | `U → risk intent → FM/full research → PO robust allocators/stress → MA → SR` | `READ+META` | 5 只是用户目标数量，不是用不合格标的凑数的授权；合格标的不足时返回较少标的与数量缺口，仍按全额本金目标配置；存在实际不可分配余额时说明现金及原因，强调现金流、财务质量、流动性和尾部风险 |
 | 44 | 偏成长、控制单股风险 | `U → growth intent → FM/full research/FV → PO caps/diversification → MA → SR` | `READ+META` | 成长必须有盈利/现金流/估值支撑；单股/行业 caps；高波动牛市不放大集中度 |
 | 45 | 尽量低波动组合 | `U → FM/approved candidates + optional ET → PO shrinkage/inverse-vol/HRP + stress/cost → MA` | `READ+META` | 不能用历史低波动直接保证未来；报告相关性、容量、收益牺牲与 regime 变化敏感性 |
 | 46 | 持有 3 年以上的长期公司 | `U → FM → long-horizon CR/IN/FI/GV/capital allocation/FV → RR → CO → PO → SR` | `READ+META` | 强调长期竞争力、再投资、资本配置和估值；短期催化不主导；给长期监控 KPI |

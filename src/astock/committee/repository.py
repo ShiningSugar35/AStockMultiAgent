@@ -510,8 +510,7 @@ class CommitteeRepository:
 def _assessment_evidence_ids(assessment: CommitteeAssessmentSnapshot) -> list[str]:
     return sorted(
         set(assessment.support_evidence_ids)
-        | set(assessment.expected_return_range.evidence_ids)
-        | set(assessment.downside_range.evidence_ids)
+        | assessment.return_basis_evidence_ids()
         | set(assessment.coverage.evidence_ids)
         | set(assessment.portfolio_risk.evidence_ids)
         | set(assessment.protocol.evidence_ids)

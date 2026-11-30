@@ -205,13 +205,15 @@ ChatGPT / Work / Codex Scheduled Task（语义研究/通知平面，按时唤醒
 
 `ScheduledInputCoverageService` 是对既有不可变来源的审计，不是第二套行情或研究事实库。定时价格入口接受 canonical daily locator，或从同一已认证 `DatasetReleaseManifest` 的唯一未复权行派生的 `MarketPriceAnchor`。价格锚本身没有证券身份，故必须回溯原 release、raw lineage 和 Parquet 文件，核对目标证券、原价、观察时刻、发布/系统可得时间、对象哈希及注册输入链；单独注册一个泛型 `MarketReferenceRelease`、改价后重新计算哈希或把A证券价格用于B证券都不能获得覆盖。
 
-同一次来源审计内，对共享父release的多个价格锚只复验父数据一次；缓存不跨审计调用，后续来源变化/缺失不得沿用旧成功。新鲜度继续只读取版本化 `configs/scheduled_input_audit_v1.yaml`，盘前前收盘价规则与盘中即时性规则分开；过期日线返回 `STALE`，不会通过刷新锚或报告时间变成盘中报价。盘中另提供 `ScheduledIntradayViews` 的只读 `intraday-observation:<market>:<symbol>:<5m|60m>:<manifest_hash>:<bar_id>`；它绑定当前 canonical manifest 与唯一bar，并从既有 EastMoney/Sina 原始快照通过原解析器离线重放，重新执行原双源质量门。核验捕获URL的证券/频率/未复权参数、响应正文声明的证券、raw对象与metadata、来源可得时间、闭合bar、canonical文件hash及原价一致性；重算被篡改文件和manifest的hash不能替代raw证据。旧locator在manifest变化后失效，要求重新冻结；60m仍保留原近似粒度，不冒充逐笔报价。
+同一次来源审计内，对共享父release的多个价格锚只复验父数据一次；缓存不跨审计调用，后续来源变化/缺失不得沿用旧成功。中长线日线按交易日历最近已完成收盘判定，午盘继续使用前一已收盘交易日，不套分钟报价年龄。日历范围外使用既有日线兼容时效上界，过期保留缺口。H1/5m仅为按需上下文，自己的时效读 `configs/scheduled_input_audit_v1.yaml`；H1不推进D1水位，不能刷新报告时间冒充当前日线。盘中另提供 `ScheduledIntradayViews` 的只读 `intraday-observation:<market>:<symbol>:<5m|60m>:<manifest_hash>:<bar_id>`；它绑定当前 canonical manifest 与唯一bar，并从既有 EastMoney/Sina 原始快照通过原解析器离线重放，重新执行原双源质量门。核验捕获URL的证券/频率/未复权参数、响应正文声明的证券、raw对象与metadata、来源可得时间、闭合bar、canonical文件hash及原价一致性；重算被篡改文件和manifest的hash不能替代raw证据。旧locator在manifest变化后失效，要求重新冻结；60m仍保留原近似粒度，不冒充逐笔报价。
 
 `astock investor schedule-market-locator XSHG:600519 --frequency 5m --database runtime/state.sqlite` 只读检查已存在的数据库和捕获数据，输出可供 `schedule-input-register` 使用的locator；`--at`须为带时区的ISO时间，默认当前时刻。结果区分 `MARKET_ONLY/CHECKED` 和 `STALE`，过期退出码3；缺库或来源异常失败，不创建缺失数据库目录，不发起网络请求。manifest及capture-metadata的hash是逻辑版本指纹，不冒充ObjectStore中另存的原始对象。
 
 每个父manifest的盘中复验最多读取256份raw快照、128个canonical文件、100000行，raw及canonical文件各限64MiB；校验前检查大小/行数，超界明确失败，不截断后声称完整。同批locator限同一证券，可分别核验5m/60m；定时来源审计在读取canonical文件前先拒绝目标证券错配，避免无关数据扫描。审计调用内共享父manifest重放，不跨调用缓存信任结果。这些接口不安装常驻任务、不生成语义研究、不替代三域自动采集和完整调度接线；其总体闭环仍需独立验收。
 
-五类来源检查与语义完成是两道独立门：完整来源报告不能替代同请求/时点/证券集合的已认证MONITOR能力回执；语义回执也不能弥补缺失、过期或错误来源。recorded正向夹具仅证明这些软件接口能正确组合，不是实时行情、三域完整controlled-live、自然前瞻shadow或平台原生任务创建证据。未满足这些运行/启用条件时保持降级和原启用硬门。
+来源覆盖与语义完成分别记录。已核来源可支持其范围内的研究，政策族只有部分机关成功时也保留其可研究原件；缺口不抹掉成功分支，也不能声称全族查完或无变化。完整来源不能替代同请求/时点/主体的MONITOR能力回执，语义也不把未核事实变成已核。recorded回归只证明软件接口，不冒充实时采集、模型效果或平台原生创建证据。
+
+`schedule-source-prepare --live` 默认只采D1；`--hourly-context` 仅在剩余预算足够时补小时数据。首次政策端点失败时，prepare、prepare-all及pending返回同run、同authority/release_family的去重Web请求。搜索请求按该feed配置的官方域名约束，不把内部authority标识当成唯一检索词。宿主真实搜索后，`macro-capture AUTHORITY FAMILY --live --run-id RUN --web-operation-id OP --source-url URL`核同run/族命中和官方来源；已有正文直接复用，否则获取原始响应。若本地GET仍失败，CLI返回同run的宿主FETCH动作；FETCH或现役search-content缓存中的正文以`DERIVED_RECONSTRUCTION`、原观察时间、Web结果和字节哈希保存，搜索摘要不替代正文。可直接核对的条款、机构、金额和日期可关闭对应事实缺口并参加现役解析；它不冒充原始PDF/HTML字节、完整发布族枚举或无事件证明。`schedule-source-prepare ... --live --policy-capture ID`回到同检查点。调查区间与主体身份不变，在真实的新获取cutoff重新审计已有原件，不重抓其他来源；受时点影响的语义依赖重新认领，旧报告与preflight版本保留。已正式终结的运行不改写。普通搜索命中一篇公告只证明该原件，不能冒充整发布族的枚举覆盖。
 
 ### 6.6 本地 Windows 调度安装与卸载边界
 

@@ -36,11 +36,22 @@ from astock.investor_orchestration.scheduled_input_coverage import (
     ScheduledInputAuditPolicy,
     ScheduledInputCoverageReport,
     ScheduledInputCoverageService,
+    ScheduledInputFamily,
     ScheduledRunSourceCoverage,
     load_input_audit_policy,
 )
 from astock.investor_orchestration.store import InvestorOrchestrationStore
 from astock.investor_orchestration.utils import content_hash, utc_now
+
+
+def scheduled_preflight_id(
+    store: InvestorOrchestrationStore, run_id: str, requested_at: datetime,
+) -> str:
+    base = f"scheduled:{run_id}"
+    first = store.get_preflight_for_request(base)
+    if first is None or first.as_of == requested_at:
+        return base
+    return f"{base}:{content_hash(requested_at)}"
 
 
 def build_scheduled_run_request(
@@ -414,7 +425,81 @@ class ScheduledResearchService:
         with schedule_run_ownership(self.store.path, request.binding_id, request.schedule_bucket):
             return self._stage_owned(request)
 
-    def _stage_owned(self, request: ScheduledRunRequest) -> ScheduledRunRequest:
+    @staticmethod
+    def missing_policy_families(report: ScheduledInputCoverageReport) -> set[tuple[str, str]]:
+        for check in report.checks:
+            if check.family is ScheduledInputFamily.POLICIES and check.status != "CHECKED":
+                if check.reason == "BOUNDED_POLICY_SOURCES":
+                    return set(check.missing_policy_families)
+                return set(check.missing_policy_families or report.request.scope.policy_families)
+        return set()
+
+    def _recover_policy_inputs(
+        self, request: ScheduledRunRequest, capture_ids: tuple[str, ...],
+    ) -> ScheduledRunRequest:
+        from astock.investor_orchestration.macro import OfficialMacroCaptureService
+
+        if not 1 <= len(capture_ids) <= 32 or len(set(capture_ids)) != len(capture_ids):
+            raise ValueError("policy recovery needs distinct bounded capture IDs")
+        captures = OfficialMacroCaptureService(self.store)
+        families = {}
+        for capture_id in capture_ids:
+            receipt = captures.verified_capture(capture_id, web_run_id=request.run_id)
+            if not receipt.web_result_hash:
+                raise ValueError("policy recovery requires an admitted same-run Web capture")
+            families[capture_id] = (receipt.authority, receipt.release_family)
+        reports = [
+            self.source_audit.verify_registered(key) for key in request.source_coverage_artifact_ids
+        ]
+        used = {key for report in reports for key in report.request.policy_capture_artifact_ids}
+        fresh = set(capture_ids) - used
+        if not fresh:
+            return request
+        gaps_by_report = {r.artifact_id: self.missing_policy_families(r) for r in reports}
+        if not {families[key] for key in fresh} <= set().union(*gaps_by_report.values()):
+            raise ValueError("policy capture does not repair a missing feed in this bucket")
+        cutoff = utc_now()
+        accepted_by_report = {}
+        for report in reports:
+            gaps = gaps_by_report[report.artifact_id]
+            additions = tuple(sorted(key for key in fresh if families[key] in gaps))
+            if additions:
+                check = self.source_audit._policies(report.request.model_copy(update={
+                    "as_of": cutoff, "policy_capture_artifact_ids": additions,
+                }))
+                missing = set(check.missing_policy_families)
+                accepted_by_report[report.artifact_id] = {
+                    key for key in additions
+                    if key in check.source_revisions and families[key] not in missing
+                }
+        if not any(accepted_by_report.values()):
+            return request
+        revisions = dict(request.source_revision_set)
+        reports_out = []
+        for report in reports:
+            updated = report.request.model_copy(update={
+                "as_of": cutoff, "policy_capture_artifact_ids": tuple(sorted(
+                    set(report.request.policy_capture_artifact_ids)
+                    | accepted_by_report.get(report.artifact_id, set())
+                )),
+            })
+            key = self.source_audit.register(updated)
+            verified = self.source_audit.verify_registered(key)
+            if revisions.pop(report.artifact_id, None) != report.report_hash:
+                raise ValueError(
+                    "original scheduled source revision differs from its frozen report"
+                )
+            revisions[key] = verified.report_hash
+            reports_out.append(key)
+        return request.model_copy(update={
+            "requested_at": cutoff, "source_coverage_artifact_ids": tuple(sorted(reports_out)),
+            "source_revision_set": dict(sorted(revisions.items())),
+            "semantic_capability_receipt_id": None, "semantic_result_artifact_ids": (),
+        })
+
+    def _stage_owned(
+        self, request: ScheduledRunRequest, *, policy_captures: tuple[str, ...] = (),
+    ) -> ScheduledRunRequest:
         if request.requested_at.tzinfo is None or request.requested_at > utc_now():
             raise ValueError("scheduled request time must be aware and not in the future")
         binding = self.store.get_binding(request.binding_id)
@@ -444,6 +529,8 @@ class ScheduledResearchService:
             request.binding_id, request.schedule_bucket
         )
         if final is not None:
+            if policy_captures:
+                raise ValueError("cannot repair policies after the scheduled run was finalized")
             if checkpoint is None:
                 raise ValueError("scheduled bucket already has a final receipt")
             resolved = self._merge_checkpoint_request(checkpoint, request)
@@ -455,6 +542,10 @@ class ScheduledResearchService:
         resolved = (
             request if checkpoint is None else self._merge_checkpoint_request(checkpoint, request)
         )
+        if policy_captures:
+            if not checkpoint or checkpoint["status"] in {"SUCCEEDED", "BLOCKED"}:
+                raise ValueError("policy recovery requires a staged pending run")
+            resolved = self._recover_policy_inputs(resolved, policy_captures)
         self.store.save_scheduled_checkpoint(
             resolved,
             status="READY" if self._has_prepared_inputs(resolved) else "PENDING_INPUTS",
@@ -560,7 +651,7 @@ class ScheduledResearchService:
         if not prepared_inputs:
             return self._pending_attempt(request, request_fingerprint)
         investor_request = InvestorRequestEnvelope(
-            request_id=f"scheduled:{request.run_id}",
+            request_id=scheduled_preflight_id(self.store, request.run_id, request.requested_at),
             question_time=request.requested_at,
             user_timezone=policy.market_timezone,
             market_timezone=policy.market_timezone,
@@ -791,7 +882,9 @@ class ScheduledResearchService:
         investor_request: InvestorRequestEnvelope,
         request: ScheduledRunRequest,
     ) -> Any:
-        if investor_request.request_id != f"scheduled:{request.run_id}":
+        if investor_request.request_id != scheduled_preflight_id(
+            self.store, request.run_id, request.requested_at,
+        ):
             raise ValueError("scheduled preflight request identity mismatch")
         semantic_receipt_id = request.semantic_capability_receipt_id
         if semantic_receipt_id is None:
@@ -1176,7 +1269,9 @@ class ScheduledResearchService:
                         digests.append(digest)
             if not digests:
                 raise ValueError("undelivered notification has no verified message content")
-            frozen = self.store.get_preflight_for_request(f"scheduled:{request.run_id}")
+            frozen = self.store.get_preflight_for_request(
+                scheduled_preflight_id(self.store, request.run_id, request.requested_at)
+            )
             self._publish_notification(
                 request, digests,
                 frozen if (frozen and frozen.receipt_id == receipt.preflight_receipt_id

@@ -15,7 +15,9 @@ from astock.schemas import (
     CommitteePortfolioRiskState,
     CommitteeProtocolDraft,
     CommitteeRatioRange,
+    CommitteeVerdict,
 )
+from astock.schemas.institutional_research import QualitativeResearchBasis
 
 
 def _assessment() -> CommitteeAssessment:
@@ -144,3 +146,52 @@ def test_committee_ranges_and_protocol_require_sorted_unique_evidence() -> None:
                 "requires_user_confirmation": False,
             }
         )
+
+
+def _qualitative_assessment_payload() -> dict[str, object]:
+    assessment = _assessment()
+    return {
+        **assessment.model_dump(mode="python"),
+        "expected_return_range": None,
+        "downside_range": None,
+        "qualitative_basis": QualitativeResearchBasis(
+            method="EVIDENCE_BOUND_QUALITATIVE_REVIEW",
+            rationale="Synthetic test: compare operating cash and disclosed governance risks.",
+            quantitative_limitations=("No calibrated forward return or downside range.",),
+            risks=("Operating evidence may reverse.",),
+            invalidation_conditions=("The next report contradicts the operating thesis.",),
+            evidence_ids=tuple(assessment.support_evidence_ids),
+            created_at=assessment.as_of,
+        ),
+        "qualitative_verdict": CommitteeVerdict.WATCH,
+    }
+
+
+def test_qualitative_committee_requires_null_ranges_and_an_explicit_judgment() -> None:
+    payload = _qualitative_assessment_payload()
+    assessment = CommitteeAssessment.model_validate(payload)
+    assert assessment.expected_return_range is None and assessment.downside_range is None
+    assert assessment.return_basis_evidence_ids() == set(assessment.support_evidence_ids)
+    with pytest.raises(ValidationError, match="explicit verdict"):
+        CommitteeAssessment.model_validate({**payload, "qualitative_verdict": None})
+    with pytest.raises(ValidationError, match="require a qualitative basis"):
+        CommitteeAssessment.model_validate({**payload, "qualitative_basis": None})
+    with pytest.raises(ValidationError, match="ranges must be null"):
+        CommitteeAssessment.model_validate({
+            **payload, "expected_return_range": _assessment().expected_return_range,
+        })
+
+
+def test_quantitative_committee_retains_original_serialization() -> None:
+    assessment = _assessment()
+    serialized = assessment.model_dump(mode="json")
+    assert "qualitative_basis" not in serialized and "qualitative_verdict" not in serialized
+    assert CommitteeAssessment.model_validate(serialized).model_dump(mode="json") == serialized
+
+
+def test_qualitative_trade_scenarios_do_not_generate_zero_price_targets() -> None:
+    from astock.research.trade_view import TradePlanViewService
+
+    assert TradePlanViewService._scenario_range(
+        10000, None, created_at=_assessment().as_of,
+    ) is None

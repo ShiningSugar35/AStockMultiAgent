@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from urllib.parse import urlparse
@@ -59,6 +59,13 @@ class OfficialTradingCalendarConfig:
     calendar_family: str
     policy: OfficialTradingCalendarPolicy
     years: dict[int, OfficialCalendarYear]
+
+    index_quote_exchanges: dict[str, Market] = field(default_factory=dict)
+
+    def quote_exchange(self, market: Market, symbol: str) -> Market:
+        if market is Market.INDEX:
+            return self.index_quote_exchanges.get(symbol, market)
+        return market
 
     def covers(self, exchange: Market, start: date, end: date) -> bool:
         if exchange is Market.INDEX or end < start:
@@ -288,12 +295,24 @@ def load_official_trading_calendar(path: Path) -> OfficialTradingCalendarConfig:
             closures=tuple(closures),
         )
 
+    index_exchanges = _parse_index_quote_exchanges(raw.get("index_quote_exchanges", {}))
     return OfficialTradingCalendarConfig(
         schema_version="official-trading-calendar-v1",
         calendar_family="CN_A_SHARE",
         policy=policy,
         years=years,
+        index_quote_exchanges=index_exchanges,
     )
+
+def _parse_index_quote_exchanges(index_exchanges: object) -> dict[str, Market]:
+    """Validate index quote symbols against the configured domestic exchanges."""
+    if not isinstance(index_exchanges, dict) or any(
+        not isinstance(symbol, str) or len(symbol) != 6 or not symbol.isascii()
+        or not symbol.isdigit() or exchange not in _OFFICIAL_CALENDAR_DOMAINS
+        for symbol, exchange in index_exchanges.items()
+    ):
+        raise ValueError("Invalid domestic index quotation exchange")
+    return {k: Market(v) for k, v in index_exchanges.items()}
 
 
 def _aware_datetime(value: object, field: str) -> datetime:

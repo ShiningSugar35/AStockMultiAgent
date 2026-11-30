@@ -8,6 +8,7 @@ from pydantic import AwareDatetime, Field, model_validator
 
 from astock.schemas.base import AStockModel
 from astock.schemas.committee import TradeProtocolOutcome
+from astock.schemas.institutional_research import QualitativeResearchBasis
 from astock.schemas.research_runtime import TradingPriceLimitRegime, TradingSpecialRegime
 
 
@@ -31,8 +32,11 @@ class TradePlanView(AStockModel):
     reference_price_fen: int | None = Field(default=None, gt=0)
     reference_price_source: str | None = None
     reference_price_artifact_id: str | None = None
-    expected_return_range: tuple[float, float]
-    downside_return_range: tuple[float, float]
+    expected_return_range: tuple[float, float] | None
+    downside_return_range: tuple[float, float] | None
+    qualitative_basis: QualitativeResearchBasis | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     committee_expected_scenario_price_range_fen: PriceRangeFen | None = None
     committee_downside_scenario_price_range_fen: PriceRangeFen | None = None
     confidence: float = Field(ge=0, le=1, allow_inf_nan=False)
@@ -62,10 +66,18 @@ class TradePlanView(AStockModel):
 
     @model_validator(mode="after")
     def validate_view(self) -> TradePlanView:
-        if self.expected_return_range[0] > self.expected_return_range[1]:
-            raise ValueError("expected return range is reversed")
-        if self.downside_return_range[0] > self.downside_return_range[1]:
-            raise ValueError("downside return range is reversed")
+        ranges = (self.expected_return_range, self.downside_return_range)
+        if self.qualitative_basis is not None:
+            if any(value is not None for value in (
+                *ranges, self.committee_expected_scenario_price_range_fen,
+                self.committee_downside_scenario_price_range_fen,
+            )):
+                raise ValueError("qualitative trade view cannot invent return or price ranges")
+        elif any(value is None for value in ranges):
+            raise ValueError("unquantified trade view requires a qualitative basis")
+        for value in ranges:
+            if value is not None and value[0] > value[1]:
+                raise ValueError("trade-plan return range is reversed")
         if (self.reference_price_fen is None) != (self.reference_price_source is None):
             raise ValueError("reference price and source must be paired")
         if self.reference_price_fen is None and (

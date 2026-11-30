@@ -1256,8 +1256,9 @@ class TestEphemeralTreeRetention:
         assert run.skip_reasons == []
         assert not scratch.exists()
 
-    def test_longrun_scratch_is_deleted_as_tree_but_small_authority_receipt_remains(
-        self, tmp_path: Path
+    @pytest.mark.parametrize("reviewed", [False, True])
+    def test_longrun_database_fixture_requires_review_and_keeps_authority_receipt(
+        self, tmp_path: Path, reviewed: bool,
     ) -> None:
         paths, _, service = self._service(tmp_path)
         now = datetime(2026, 9, 24, tzinfo=UTC)
@@ -1266,6 +1267,14 @@ class TestEphemeralTreeRetention:
         run_root = paths.runtime / "longrun" / "wp-test" / "full-validation"
         scratch = run_root / "pytest-tmp-0"
         _write_file(scratch / "case" / "state.sqlite", b"scratch")
+        if reviewed:
+            _write_file(scratch / ".cleanup-ready", json.dumps({
+                "schema_version": "astock-disposable-scratch-v1",
+                "run_id": "wp-test", "project_root": str(paths.root),
+                "relative_path": scratch.relative_to(paths.root).as_posix(),
+                "reviewed_at": now.isoformat(),
+                "reason": "Verified completed test database fixture; authority is outside.",
+            }).encode())
         _age_tree(scratch, old)
         authority = run_root / "authority-repro" / "state.sqlite"
         _write_file(authority, b"receipt")
@@ -1275,11 +1284,13 @@ class TestEphemeralTreeRetention:
             item for item in plan.candidates if item.relative_path.endswith("pytest-tmp-0")
         )
         assert target.category == "LONGRUN_SCRATCH"
-        assert target.eligible is True
+        assert target.eligible is reviewed
+        if not reviewed:
+            assert target.reason == "NESTED_CONTROL_STATE"
 
         run = service.run(plan, confirm=True)
-        assert run.deleted_file_count >= 1
-        assert not scratch.exists()
+        assert (run.deleted_file_count >= 1) is reviewed
+        assert scratch.exists() is not reviewed
         assert authority.read_bytes() == b"receipt"
 
     def test_registered_git_worktree_is_protected_while_stale_peer_is_eligible(

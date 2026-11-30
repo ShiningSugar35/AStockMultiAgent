@@ -10,12 +10,12 @@ description: Evaluate portfolio risk, complete a planned purchase with complemen
 3. 区分两类任务：
    - **已有组合复核**：从当前持仓、现金约束和最近 review 分析集中度、相关性、beta/因子、回撤、CVaR/CDaR、流动性、实施成本和压力情景。
    - **计划买入 X 后补全组合**：先确认 X 的 current 正式研究仍可用，再比较 `CURRENT → ANCHOR_ONLY → TARGET`。先回答“加入 X 会新增什么风险”，再寻找互补资产，不要先列股票再事后解释。
-4. 组合参数以本轮冻结的请求为准。宿主从任意口语提取本次用于配置的新增资金，按人民币元写入 `metadata.portfolio_assumptions.capital_rmb`；市值和股价不进入本金字段。本轮明确的年化参考值写入同一合同。本金仅在本轮省略时沿用同账户可验证历史，仍缺时用策略默认10万元。年化目标只接受本轮明确值，未提为空。组合标的数写入 `InvestorRequestEnvelope.recommendation_count`：明确数量写正整数，未提省略，明确要求数量但含义不清写 `NEEDS_CLARIFICATION` 并简短询问。股数与标的数分别识别。风险和资金约束不能因目标收益而放宽，规划本金不得冒充可用现金。
+4. 组合参数以本轮冻结的请求为准。宿主从任意口语提取本次用于配置的新增资金，按人民币元写入 `metadata.portfolio_assumptions.capital_rmb`；市值和股价不进入本金字段。本轮明确的年化参考值写入同一合同。本金仅在本轮省略时沿用同账户可验证历史，仍缺时用策略默认10万元。年化目标只接受本轮明确值，未提为空。由宿主语义识别组合数量：上限写入 `InvestorRequestEnvelope.recommendation_count`，最低数量写入 `recommendation_minimum_count`，请求模型统一冻结到现有数量合同。“不超过4只”为 count=4、minimum=0，不要求凑满；明确恰好数量则二者相同。未提数量省略，只有上下文确实不能消歧时才询问。股数与标的数分别识别。风险和资金约束不能因目标收益而放宽，规划本金不得冒充可用现金。
 5. 对当前持仓或 planned anchor 运行 `portfolio-evaluate`/既有正式研究链，使用公司行动调整后的 PIT 研究收益序列做组合风险；原始未复权价格仍只用于真实成交/数量换算。不要用除权跳变制造虚假相关或回撤。
 6. **风险缺口驱动候选**：根据 concentration / market beta / industry / factor / cycle / liquidity / scenario 等 gap 定义候选特征。股票候选只能从可证明 Universe → ResearchSeed/Candidate → `$company-deep-research`/Research Team 进入，最终成员仍必须是 current Committee/Classification 允许的正式组合候选。Web/新闻可以解释风险机制或核验事实，不能临时手选股票替代 Universe lineage。
-7. 在已登记请求下用 `research-seeds-promote --research-request-id` 排除一手含费成本超单股预算的候选，复用已核实行情和板块规则。正式分仓按估值情景的费后对数收益计算分数凯利上限，说明情景概率假设和实际约束。合格供给、资金与分散风险决定仓数；显式数量是上限，无法满足时说明原因并保留现金。
+7. 在已登记请求下用 `research-seeds-promote --research-request-id` 按整笔可用规划本金及真实申报单位核对可负担性，复用已核实行情和板块规则；不得先将本金除以上限只数，再据此排除本可由更少标的承接的候选。对正式合格标的按可用规划本金配置，分数凯利和技术状态用于说明风险。数量要求按冻结的上下限解释；供给少于上限时将余款继续配置给可承接的合格标的，按真实申报步长和费用核对最终现金。
 8. 使用既有四个 allocator 比较稳健目标：`EQUAL_WEIGHT_CONSTRAINED`（生产基准）、inverse volatility（`INVERSE_VOLATILITY`）、hierarchical risk（`HIERARCHICAL_RISK`）、Ledoit-Wolf shrinkage minimum variance（`SHRINKAGE_MIN_VARIANCE`）。没有 prospective 证据前不得把复杂模型升级为默认，也不得用 LLM 直接给精确 expected return 做无约束 Max-Sharpe。
-9. 使用 `portfolio-transition` 把“目标组合”转换成“从当前组合应该怎么走”：报告目标权重带、现金、换手、风险变化、交易成本、流动性、交易单位和 binding constraints。若 Full Research 提供 typed `EntryQuality`/price-location 上下文，只能用来分期/缩放已经正式 eligible 的初始仓位：`FALLING_KNIFE_RISK`、`EXTENDED`、历史不足时提高现金/降低首笔权重，稳定低位/筑底或趋势确认可少降权；不得让技术状态把 REJECT/WATCH 变成 BUY，也不得把“离高点远”当低估值。目标是区间，不是必须即时回到一个点；处于 no-trade band 的小偏离保持 HOLD。
+9. 使用 `portfolio-transition` 把“目标组合”转换成“从当前组合应该怎么走”：报告目标权重带、现金、换手、风险变化、交易成本、流动性、交易单位和 binding constraints。以整笔规划本金为本次配置目标。只有一只正式合格供给时也按可承接的全部金额计算，Kelly、波动、EntryQuality 与价格位置用于说明风险。默认一次配置，单笔申报上限要求拆单时列出同次配置的全部委托数量。只有显式限制、申报单位、执行费用或无合格供给留下现金；不得让技术状态把 REJECT/WATCH 变成 BUY，也不得把“离高点远”当低估值。目标是区间，不是必须即时回到一个点；处于 no-trade band 的小偏离保持 HOLD。
 10. **严格区分分散化与对冲**：
    - `DIVERSIFICATION`：降低非系统性/组合风险，不声称抵消指定风险；
    - `NATURAL_HEDGE`：经济机制 + PIT 历史 + 压力期 + 已验证成本共同证明指定风险净下降；

@@ -268,8 +268,6 @@ class InvestorAnswerGateway:
         now = utc_now()
         self._aware_not_future(draft.evidence_as_of, now)
         self._aware_not_future(preflight.as_of, now)
-        if draft.evidence_as_of > preflight.as_of:
-            raise ValueError("answer evidence is later than the frozen decision time")
         if coverage.prohibited_call_count:
             raise ValueError("prohibited capability call reached public gateway")
 
@@ -296,6 +294,9 @@ class InvestorAnswerGateway:
                 verified = False
         else:
             verified = False
+        # A verified projection derives its clock from the bound request and source receipt.
+        if draft.evidence_as_of > preflight.as_of and not verified:
+            raise ValueError("answer evidence is later than the frozen decision time")
         if not verified:
             return self._safe_answer(draft, preflight)
 

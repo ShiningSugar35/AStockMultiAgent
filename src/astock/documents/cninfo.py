@@ -256,6 +256,21 @@ class CninfoDisclosureProvider:
         self,
         request: DisclosureSearchRequest,
     ) -> tuple[str | None, SourceSnapshot, int]:
+        if request.exchange is DisclosureExchange.BSE:
+            response, latency = self._request(
+                "POST", "https://www.cninfo.com.cn/new/information/topSearch/query",
+                data={"keyWord": request.symbol, "maxNum": "10"},
+            )
+            snapshot = self._persist_response(
+                response, source_id=f"{self.provider_id}:org-discovery",
+            )
+            identities = {
+                str(item["orgId"]) for item in response.json()
+                if item.get("code") == request.symbol and item.get("orgId")
+            }
+            if len(identities) != 1:
+                raise ValueError("CNINFO cannot resolve one official Beijing issuer identity")
+            return identities.pop(), snapshot, latency
         response, latency_ms = self._request(
             "POST",
             self.search_endpoint,
@@ -553,12 +568,15 @@ def _assert_terminal_consistency(
 def cninfo_org_id(symbol: str, exchange: DisclosureExchange) -> str:
     if not re.fullmatch(r"\d{6}", symbol):
         raise ValueError("CNINFO symbol must be six digits")
+    if exchange is DisclosureExchange.BSE:
+        raise ValueError("Beijing issuer requires an official CNINFO organization id")
     prefix = "gssz" if exchange is DisclosureExchange.SZSE else "gssh"
     return f"{prefix}0{symbol}"
 
 
 def _column_for_exchange(exchange: DisclosureExchange) -> str:
-    return "sse" if exchange is DisclosureExchange.SSE else "szse"
+    return {DisclosureExchange.SSE: "sse", DisclosureExchange.SZSE: "szse",
+            DisclosureExchange.BSE: ""}[exchange]
 
 
 def freeze_disclosure_batch(

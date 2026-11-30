@@ -959,3 +959,72 @@ def test_holding_technical_survives_33_unrelated_completed_windows(context, monk
     )
     assert result[key]["1d"]["status"] in {"AVAILABLE", "INSUFFICIENT_HISTORY"}
     assert result[key]["60m"]["status"] == "UNAVAILABLE"
+
+@pytest.mark.parametrize("technical", [False, True])
+def test_daily_decision_uses_last_completed_session_at_midday_despite_broken_hourly(
+    context, technical,
+):
+    service, request = context
+    midday = datetime(2026, 7, 23, 3, tzinfo=UTC)
+    audit = coverage.ScheduledInputCoverageService(
+        service.store,
+        service.policy.model_copy(update={
+            "maximum_price_age_seconds": {window: 600 for window in ScheduledWindow},
+        }),
+    )
+    selected = request.model_copy(update={
+        "as_of": midday, "window": ScheduledWindow.INTRADAY,
+        "technical_review": technical,
+        "selected_families": (coverage.ScheduledInputFamily.MARKET,),
+        "market_references": (*request.market_references, "intraday-observation:invalid"),
+    })
+    report = audit.verify_registered(audit.register(selected))
+    check = report.checks[0]
+    assert report.reviewable and check.status == "CHECKED"
+    assert check.checked_through.date() == AT.date()
+    if technical:
+        assert check.technicals["60m"]["status"] == "INVALID"
+    expired = audit.build(selected.model_copy(update={
+        "as_of": midday + timedelta(hours=5),
+    })).checks[0]
+    assert expired.status != "CHECKED"
+    assert expired.checked_through is None
+
+
+def test_missing_public_policy_keeps_independent_research_and_exact_missing_scope(context):
+    service, request = context
+    selected = request.model_copy(update={"policy_capture_artifact_ids": ()})
+    report_id = service.register(selected)
+    report = service.verify_registered(report_id)
+    assert report.reviewable and not report.all_families_checked
+    policy = next(c for c in report.checks if c.family is coverage.ScheduledInputFamily.POLICIES)
+    assert policy.missing_policy_families == request.scope.policy_families
+    bound = service.bind_run(
+        run_id=request.run_id, window=request.window, requested_at=request.as_of,
+        subjects={request.domain: (request.scope.instrument_id,)}, report_ids=(report_id,),
+        interval_start=request.interval_start, interval_end=request.interval_end,
+    )
+    assert bound.verified_subject_count == 1
+    assert bound.checked_through is None and not bound.all_families_checked
+    assert any(reason.endswith(":POLICIES") for reason in bound.degradation_reasons)
+
+def test_one_policy_authority_remains_reviewable_when_another_feed_is_missing(context):
+    service, request = context
+    selected = request.model_copy(update={
+        "selected_families": (coverage.ScheduledInputFamily.POLICIES,),
+        "scope": request.scope.model_copy(update={
+            "policy_families": (*request.scope.policy_families, ("MOF", "missing-budget-feed")),
+        }),
+    })
+    report_id = service.register(selected)
+    report = service.verify_registered(report_id)
+    assert report.reviewable and not report.selected_scope_checked
+    assert report.checks[0].source_revisions
+    assert report.checks[0].missing_policy_families == (("MOF", "missing-budget-feed"),)
+    bound = service.bind_run(
+        run_id=selected.run_id, window=selected.window, requested_at=selected.as_of,
+        subjects={selected.domain: (selected.scope.instrument_id,)}, report_ids=(report_id,),
+        interval_start=selected.interval_start, interval_end=selected.interval_end,
+    )
+    assert bound.verified_subject_count == 1
+    assert bound.checked_through is None

@@ -157,7 +157,7 @@ NIST AI RMF / GenAI Profile 强调将可信度与风险管理纳入设计、开�
 17. `PORTFOLIO_CONSTRUCTION`
 18. `TEAM_DAG_COMPLETE`
 
-缺任何一个：只能输出 `OBSERVATION_ONLY`，并阻断进入 Full Research 后续推荐构建。Role 文本或自报布尔值不能独立证明 readiness：Universe 必须绑定一个 ObjectStore 可验证的 typed `ResearchSeedReport`，且其 `UniverseCoverageProof` 对 XSHG / XSHE / BJSE 均达到 `OFFICIAL_DENOMINATOR_RECONCILED`；每个市场的分母来源、分子、差异、版本、可得时间、Snapshot/Object 哈希必须与该 Seed Report 的冻结输入精确一致。二级源自报 100% 或只有 `ENGINEERING_HIGH_COVERAGE` 时只允许继续 observation/research discovery。Financial 必须绑定 ObjectStore 可验证且 `status=SUCCEEDED / coverage_status=COMPLETE` 的 typed `FinancialIntegrityEvidencePack`。当 `FINANCIAL_INTEGRITY=false` 时，精确 `VALUATION=true` 也必须被确定性拒绝。正式证券、价格与仓位的发布权只属于最终 `RecommendationResearchReceipt + Publication Gate`。
+缺任何一个：只能输出 `OBSERVATION_ONLY`，并阻断进入 Full Research 后续推荐构建。Role 文本或自报布尔值不能独立证明 readiness：Universe 必须绑定一个 ObjectStore 可验证的 typed `ResearchSeedReport`，且其 `UniverseCoverageProof` 对 XSHG / XSHE / BJSE 均达到 `OFFICIAL_DENOMINATOR_RECONCILED`；每个市场的分母来源、分子、差异、版本、可得时间、Snapshot/Object 哈希必须与该 Seed Report 的冻结输入精确一致。二级源自报 100% 或只有 `ENGINEERING_HIGH_COVERAGE` 时只允许继续 observation/research discovery。Financial 必须绑定同公司的可验证 `FinancialIntegrityEvidencePack` 和 `FinancialQualityAssessment`。CURRENT 新配置可使用完整原生包，或符合 [财务工作流](../workflows/workflow-financial-integrity.md) 的低风险部分覆盖复核：核心金额完整、无实质警报/冲突/veto，原缺口逐项对应官方原件与财务角色的定性会计判断；保留原包状态，不把部分数据改写为完整。完成该复核可用定性估值继续同一 DAG；财务研究未完成时仍不能输出精确估值。正式证券、价格与仓位的发布权只属于最终 `RecommendationResearchReceipt + Publication Gate`。
 
 ### 4.2 Candidate fail-open 禁止
 
@@ -330,7 +330,7 @@ A 股公告优先入口包括上海证券交易所最新公告和巨潮资讯。
 
 - `coverage_ratio >= 99.5%` 只保留为工程高覆盖门。正式 FULL 还必须有 typed `UniverseCoverageProof`，并对 XSHG / XSHE / BJSE 三个市场逐一达到 `OFFICIAL_DENOMINATOR_RECONCILED`；二级源自报分母即使达到 100% 也只能形成 `ENGINEERING_HIGH_COVERAGE`。旧 row floor 仍只抓明显截断。PARTIAL 或工程高覆盖 Universe 都可继续 observation/research discovery，但不能形成全市场正式推荐。
 - `UNIVERSE_COVERAGE` 由 typed `ResearchSeedReport` 派生，`FINANCIAL_INTEGRITY` 由 typed `FinancialIntegrityEvidencePack` 派生；任意 Role 文本、自报 check 或错误 artifact type 都不能提升 gate。
-- CNINFO、交易所 exact-item、secondary financial 的降级链遵循 typed official lineage。Official Web exact-item 只能恢复已知报告，不能证明 exhaustive enumeration；恢复为 PARTIAL 时精确估值和正式推荐继续关闭。
+- CNINFO、交易所 exact-item、secondary financial 的降级链遵循 typed official lineage。Official Web exact-item 只恢复已知报告，不证明 exhaustive enumeration；原生 PARTIAL 不自行升级，完成上述官方原件会计复核后可沿同一 DAG 作定性估值及准入判断。
 - Provider health/breaker 按 capability 隔离；EastMoney 5m 的真实 NETWORK 失败不污染 Sina 5m 的 HEALTHY 状态，也不允许聊天 Agent手工补位成为正式候选。
 - 2026-08-27 的真实 CNINFO、官方日历、5m fallback 与组合故障注入证据由对应 Git/Release 历史和 durable run `lr_mtb4gekw_ff5540ff05d2` 保留；这些增强已随 External Dependency Resilience v0.1.0 通过独立冻结树与远端 Release 门，target 为 `c764e842d3eb1922bc206b7f3cffdd9759c8f1cc`，且不改写 `7bb7288` 的历史发布身份。
 
@@ -370,7 +370,7 @@ FCFF 仍由 Python 复算：`EBIT × (1 − tax) + D&A − capex − Δworking_c
 
 可选争议复核回调同时支持旧版自然语言与显式结构化报告。普通方括号标题、编号引文、Markdown 链接、一般代码围栏及正文讨论 schema_version 均可作为文本；明确 JSON 对象、独立 JSON 数组或显式 json 围栏进入严格结构验证。无效结构、未冻结来源及与已完成回复冲突的重放继续拒绝。校验失败不改写已领取的 reservation；同 operation/input_hash 修正后可完成，相同已完成回调重放返回原回执。该恢复不重新领取一次模型生成，不扩大冻结输入和发布权限。
 
-全市场既有冻结计划的 policy 就绪标签可为空，但提交仍须有真正的 PolicyRegimeProfile 成员与已绑定证据。错误类型可在同一任务修正；有据的UNKNOWN与公司任务显式False保留。实现复用本次提交已解析的对象，不新增全局必需标签，不使旧计划永远缺键。
+全市场既有冻结计划的 policy 就绪标签可为空，但提交仍须有真正的 PolicyRegimeProfile 成员与已绑定证据。错误类型可在同一任务修正；可观察性分开处理。正式原件支持的前提仍可对应未来效果未知；公开政策事实缺失则填 `missing_public_facts`，注册入口返回 `PUBLIC_FACT_MISSING` 及当前计划的 `web-tool-run` 请求，补入官方原件 Evidence 后重交原任务。研究员按地域、文件发布日期和原文记载解释 `responsibilities`，同一机构可以在同一措施承担多项职能。财社〔2026〕59号第五、八、十、十一条分别约束建议分配、预算下达、采购及支付，不能据此推认特定供应商收入。[财政部原文](https://sbs.mof.gov.cn/zhengcefabu/202605/t20260520_3990284.htm)。公司任务显式False保留。实现复用本次提交已解析的对象，不新增全局必需标签，不使旧计划永远缺键。
 
 宏观政策方法同时考虑经营与资产定价通道。复用 PolicyMeasure/Event 记录执行机关、权限、适用资格与资金条件，IndustryResearchOutcome 的 TransmissionLink / OperatingDependency 记录量、价、成本、瓶颈，以及融资成本、折现率和汇率；DriverInputValue.verification 承接范围、反证和下一核验点。利好现金流与抬升折现率可以并存，未知时滞保留未知。FCFF 不含融资利息，不能同时在其现金流和WACC重复计量同一影响。
 

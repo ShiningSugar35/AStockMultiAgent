@@ -43,7 +43,7 @@
 - `ResearchSubjectRegistry` 统一登记历史研究、推荐、监控与持仓相关主体；
 - 投资者公共输出必须经过 `ResponseGateway` 与输出审计；
 - 市场状态作为共享输入进入相关投资研究；
-- material investment decision 统一进入 `FULL_RESEARCH_RECOMMENDATION`，上游 capability coverage 不替代最终 Publication Gate。本金按本轮明确值 → 可验证账户/会话历史 → 配置默认100000元解析并冻结；年化目标仅接收本轮明确值，否则为null，不继承历史目标。目标只是情景参考，不放宽质量、风险或可买性。无默认证券数量配额；显式数量是需求，合格供给与费用后整手约束决定实际组合，不足时说明原因并保留现金。
+- material investment decision 统一进入 `FULL_RESEARCH_RECOMMENDATION`，上游 capability coverage 不替代最终 Publication Gate。本金按本轮明确值 → 可验证账户/会话历史 → 配置默认100000元解析并冻结；年化目标仅接收本轮明确值，否则为null，不继承历史目标。目标只是情景参考，不放宽质量、风险或可买性。无默认证券数量配额；显式数量是需求，合格供给与费用后整手约束决定实际组合；数量未满足时继续核实未决范围并说明缺口，较少合格标的仍承接全部可投本金。无合格供给时全现金，其他余额仅来自费用、合法数量或用户显式约束。
 
 ## 3. 当前目标架构
 

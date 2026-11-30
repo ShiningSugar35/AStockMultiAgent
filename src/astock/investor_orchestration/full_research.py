@@ -7,12 +7,13 @@ import uuid
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Literal, cast
 
 import yaml
 
+from astock.core.artifact_reading import decode_registered_artifact
 from astock.core.errors import PolicyError, StorageError
 from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore
@@ -79,9 +80,28 @@ from astock.schemas.full_research import (
 from astock.schemas.market import Market
 from astock.schemas.paper import ReplayFeeSchedule
 from astock.schemas.portfolio import PortfolioAssetRisk
-from astock.schemas.research_seeds import ResearchSeed
+from astock.schemas.research_seeds import ResearchSeed, ResearchSeedReport
 
 _POLICY_PATH = Path("configs/full_research_recommendation.yaml")
+
+
+def load_frozen_seed_reports(
+    state: StateStore, objects: ObjectStore, receipt: RecommendationResearchReceipt,
+) -> tuple[ResearchSeedReport, ...]:
+    """Read only the immutable seed reports bound to this recommendation."""
+    reports: list[ResearchSeedReport] = []
+    for artifact_id, expected_hash in sorted(receipt.input_artifact_hashes.items()):
+        record = state.artifact_record(artifact_id)
+        if record is None or record["type"] != "ResearchSeedReport":
+            continue
+        if str(record["object_hash"]) != expected_hash:
+            raise ValueError("recommendation seed lineage hash differs from sealed receipt")
+        reports.append(decode_registered_artifact(
+            objects.get_bytes(expected_hash), ResearchSeedReport,
+            registry_schema_version=str(record["schema_version"]),
+        ))
+    return tuple(reports)
+
 
 _COMPONENT_MODELS: dict[FullResearchComponentType, type[Any]] = {
     FullResearchComponentType.MACRO: MacroResearchOutcome,
@@ -161,6 +181,78 @@ class FullResearchPolicy:
         return self.raw["portfolio"]
 
 
+def _weight_limit(
+    contract: FullResearchRequestContract, config: Mapping[str, Any], key: str,
+) -> Decimal:
+    value = Decimal(str(contract.portfolio_assumptions.user_constraints.get(key, config[key])))
+    if not value.is_finite() or not 0 <= value <= 1:
+        raise ValueError(f"{key} must be a fraction between zero and one")
+    return value
+
+
+def equity_allocation_limits(
+    assumptions: Mapping[str, Any], single: Decimal, industry: Decimal, total: Decimal,
+) -> tuple[Decimal, Decimal, Decimal]:
+    """Tighten policy caps using the exact fractions in the frozen investor mandate."""
+    limits = []
+    for default, keys in (
+        (single, ("max_single_weight", "max_single_position", "max_single_name_weight")),
+        (industry, ("max_industry_weight", "max_industry_exposure")),
+        (total, ("max_total_equity_weight", "max_total_exposure")),
+    ):
+        limit = default
+        for key in keys:
+            if key in assumptions:
+                try:
+                    value = Decimal(str(assumptions[key]))
+                except InvalidOperation as exc:
+                    raise ValueError(f"{key} must be a fraction between zero and one") from exc
+                if not value.is_finite() or not 0 <= value <= 1:
+                    raise ValueError(f"{key} must be a fraction between zero and one")
+                limit = min(limit, value)
+        limits.append(limit)
+    return limits[0], limits[1], limits[2]
+
+
+def _explicit_return_limits(
+    contract: FullResearchRequestContract,
+) -> tuple[Decimal | None, Decimal | None]:
+    constraints = contract.portfolio_assumptions.user_constraints
+    limits: list[Decimal | None] = []
+    for key, minimum in (("min_expected_return_lower", -1), ("max_downside_absolute", 0)):
+        if key not in constraints:
+            limits.append(None)
+            continue
+        try:
+            limit = Decimal(str(constraints[key]))
+        except InvalidOperation as exc:
+            raise ValueError(f"{key} requires an explicit decimal fraction") from exc
+        if not limit.is_finite() or limit < minimum or (minimum == 0 and limit > 1):
+            raise ValueError(f"{key} is outside its fractional return or loss range")
+        limits.append(limit)
+    return limits[0], limits[1]
+
+
+def _return_limit_exclusion(
+    limits: tuple[Decimal | None, Decimal | None],
+    candidate: CandidateRankingEntry,
+    valuation: RecommendationValuationSnapshot,
+) -> str | None:
+    # These limits apply to the research horizon. An annual objective is projected separately.
+    floor, cap = limits
+    if floor is not None:
+        if candidate.expected_return is None or valuation.expected_return_mean is None:
+            return "USER_MIN_EXPECTED_RETURN_UNVERIFIED"
+        if min(candidate.expected_return, valuation.expected_return_mean) < floor:
+            return "USER_MIN_EXPECTED_RETURN_NOT_MET"
+    if cap is not None:
+        if candidate.downside is None or valuation.expected_return_downside is None:
+            return "USER_MAX_DOWNSIDE_UNVERIFIED"
+        if max(candidate.downside, -valuation.expected_return_downside) > cap:
+            return "USER_MAX_DOWNSIDE_EXCEEDED"
+    return None
+
+
 class FullResearchRecommendationService:
     """Build and certify recommendation-level projections over canonical artifacts."""
 
@@ -220,10 +312,20 @@ class FullResearchRecommendationService:
         from astock.evidence.repository import EvidenceRepository
 
         evidence_repository = EvidenceRepository(self.state)
-        for evidence_id in tuple(getattr(component, "evidence_ids", ())):
+        qualitative_ids = {
+            evidence_id
+            for item in (component, *getattr(component, "factors", ()))
+            if (basis := getattr(item, "qualitative_basis", None)) is not None
+            for evidence_id in basis.evidence_ids
+        }
+        for evidence_id in set(getattr(component, "evidence_ids", ())) | qualitative_ids:
             evidence = evidence_repository.get_evidence(evidence_id)
             if evidence is None:
                 raise ValueError("component references unknown Evidence")
+            if evidence_id in qualitative_ids and evidence.fact_status.value in {
+                "CONFLICTED", "UNVERIFIED",
+            }:
+                raise ValueError("qualitative research requires verified, nonconflicting Evidence")
             self.objects.get_bytes(evidence.excerpt_object_sha256)
             input_hashes.add(evidence.excerpt_object_sha256)
 
@@ -347,6 +449,14 @@ class FullResearchRecommendationService:
         self._persist_expectation_contract(contract)
         return self._cached_expectation_contract(request) or contract
 
+    def matches_request_contract(
+        self, request: InvestorRequestEnvelope, contract: FullResearchRequestContract,
+    ) -> bool:
+        """Match the persisted mandate, retaining historical defaults already frozen there."""
+        expected = self.request_contract(request)
+        excluded = {"created_at": True, "portfolio_assumptions": {"created_at"}}
+        return expected.model_dump(exclude=excluded) == contract.model_dump(exclude=excluded)
+
     def _parent_expectation_contract(
         self, request: InvestorRequestEnvelope
     ) -> FullResearchRequestContract | None:
@@ -411,6 +521,13 @@ class FullResearchRecommendationService:
         if (
             contract.raw_text_hash != content_hash(request.raw_text)
             or contract.account_id != request.account_id
+            or contract.as_of_timestamp != request.analysis_as_of
+            or contract.current_recommendation != (request.research_mode == "CURRENT")
+            or contract.decision_context != (
+                "EXISTING_HOLDING" if request.metadata.get("full_research_holding_context")
+                else "NEW_ALLOCATION"
+            )
+            or contract.requested_instruments != tuple(request.entity_ids)
         ):
             raise ValueError("request identity already has different investment expectations")
         supplied_raw = request.metadata.get("portfolio_assumptions")
@@ -545,9 +662,11 @@ class FullResearchRecommendationService:
                 result,
                 key=lambda item: (
                     not item.eligible,
-                    -item.expected_return,
+                    item.expected_return is None,
+                    -(item.expected_return if item.expected_return is not None else Decimal(0)),
                     -item.quality,
-                    -item.valuation,
+                    item.valuation is None,
+                    -(item.valuation if item.valuation is not None else Decimal(0)),
                     item.entry_timing_risk,
                     -(item.entry_quality_score or Decimal("0")),
                     -item.evidence_confidence,
@@ -558,12 +677,19 @@ class FullResearchRecommendationService:
 
     def unaffordable_seeds(
         self, contract: FullResearchRequestContract, seeds: Sequence[ResearchSeed],
+        *, available_cash: Decimal | None = None,
     ) -> set[str]:
         """Skip only provably unaffordable purchases; unknown prices still need research."""
         if not seeds or contract.decision_context == "EXISTING_HOLDING":
             return set()
         config = self.policy.portfolio
-        cap = contract.portfolio_assumptions.capital_rmb * Decimal(str(config["max_single_weight"]))
+        cap = contract.portfolio_assumptions.capital_rmb * min(equity_allocation_limits(
+            contract.portfolio_assumptions.user_constraints,
+            Decimal(str(config["max_single_weight"])), Decimal(str(config["max_industry_weight"])),
+            Decimal("1"),
+        ))
+        if available_cash is not None:
+            cap = min(cap, available_cash)
         transaction_rate = Decimal(str(config["transaction_cost_bps"])) / 10000
         slippage_rate = Decimal(str(config["default_slippage_bps"])) / 10000
         fees = load_fee_schedule(self.project_root / "configs" / "fee_rules.yaml")
@@ -599,10 +725,13 @@ class FullResearchRecommendationService:
     ) -> PortfolioConstructionSnapshot:
         config = self.policy.portfolio
         capital = contract.portfolio_assumptions.capital_rmb
-        max_single = Decimal(str(config["max_single_weight"]))
-        max_industry = Decimal(str(config["max_industry_weight"]))
-        max_factor = Decimal(str(config["max_factor_abs_exposure"]))
-        max_corr = Decimal(str(config["max_pairwise_correlation"]))
+        max_single, max_industry, max_total = equity_allocation_limits(
+            contract.portfolio_assumptions.user_constraints,
+            Decimal(str(config["max_single_weight"])), Decimal(str(config["max_industry_weight"])),
+            Decimal("1"),
+        )
+        max_factor = _weight_limit(contract, config, "max_factor_abs_exposure")
+        max_corr = _weight_limit(contract, config, "max_pairwise_correlation")
         rules = load_paper_trading_rules(self.project_root / "configs" / "paper_trading_rules.yaml")
         transaction_cost_rate = Decimal(str(config["transaction_cost_bps"])) / Decimal("10000")
         slippage_rate = Decimal(str(config["default_slippage_bps"])) / Decimal("10000")
@@ -613,7 +742,8 @@ class FullResearchRecommendationService:
         eligible = tuple(item for item in candidates if item.eligible)
         valuation_by_id = {item.instrument_id: item for item in valuations}
         positions, industry_weights, remaining_capital, exclusions = self._build_positions(
-            capital=capital,
+            capital=capital, investable_capital=capital * max_total,
+            return_limits=_explicit_return_limits(contract),
             eligible=eligible,
             valuations=valuation_by_id,
             max_single=max_single,
@@ -643,8 +773,11 @@ class FullResearchRecommendationService:
             max_industry=max_industry,
             max_factor=max_factor,
             max_corr=max_corr,
+            require_factor_data="max_factor_abs_exposure" in (
+                contract.portfolio_assumptions.user_constraints
+            ),
         )
-        cash = max(Decimal("0"), remaining_capital)
+        cash = capital * (1 - max_total) + remaining_capital
         objective = objective_projection(contract.portfolio_assumptions, positions, valuation_by_id)
         return PortfolioConstructionSnapshot(
             capital=capital,
@@ -666,7 +799,9 @@ class FullResearchRecommendationService:
     def _build_positions(
         *,
         capital: Decimal,
+        investable_capital: Decimal,
         eligible: tuple[CandidateRankingEntry, ...],
+        return_limits: tuple[Decimal | None, Decimal | None],
         valuations: Mapping[str, RecommendationValuationSnapshot],
         max_single: Decimal,
         max_industry: Decimal,
@@ -685,24 +820,48 @@ class FullResearchRecommendationService:
         if not 0 < kelly_fraction <= 1:
             raise ValueError("Kelly fraction must be in (0, 1]")
         exclusions: dict[str, str] = {}
-        positions: list[PortfolioPositionPlan] = []
+        positions: dict[str, PortfolioPositionPlan] = {}
         industry_weights: defaultdict[str, Decimal] = defaultdict(lambda: Decimal("0"))
-        remaining_capital = capital
+        remaining_capital = investable_capital
         planned_count = min(len(eligible), requested_count or len(eligible))
-        for index, candidate in enumerate(eligible):
-            if requested_count is not None and len(positions) >= requested_count:
-                break
+        for index, candidate in enumerate((*eligible, *eligible)):
             instrument = candidate.instrument_id
+            previous = positions.get(instrument)
+            refill = index >= len(eligible)
+            if (previous is None and requested_count is not None
+                    and len(positions) >= requested_count):
+                continue
+            if (refill and previous is None
+                    and exclusions.get(instrument) != "NET_EDGE_BELOW_TICKET_COST"):
+                continue
+            previous_cost = previous.target_amount if previous else Decimal(0)
+            available = remaining_capital + previous_cost
             valuation = valuations.get(instrument)
-            if valuation is None or valuation.margin_of_safety < minimum_margin:
+            if valuation is None:
                 exclusions[instrument] = "VALUATION_OR_SAFETY_MARGIN"
                 continue
-            costs = transaction_cost_rate + slippage_rate
-            if min(candidate.expected_return, valuation.expected_return_mean) <= costs:
-                exclusions[instrument] = "NONPOSITIVE_NET_EXPECTATION"
+            restriction = _return_limit_exclusion(return_limits, candidate, valuation)
+            if restriction:
+                exclusions[instrument] = restriction
                 continue
+            qualitative = valuation.qualitative_basis is not None
+            if qualitative != (candidate.qualitative_basis is not None):
+                raise ValueError("candidate and valuation research methods differ")
+            edge = None
+            if not qualitative:
+                assert valuation.margin_of_safety is not None
+                assert candidate.expected_return is not None
+                assert valuation.expected_return_mean is not None
+                if valuation.margin_of_safety < minimum_margin:
+                    exclusions[instrument] = "VALUATION_OR_SAFETY_MARGIN"
+                    continue
+                edge = min(candidate.expected_return, valuation.expected_return_mean)
+                if edge <= transaction_cost_rate + slippage_rate:
+                    exclusions[instrument] = "NONPOSITIVE_NET_EXPECTATION"
+                    continue
             industry_room = max(
-                Decimal("0"), max_industry - industry_weights[candidate.industry_id]
+                Decimal("0"),
+                max_industry - industry_weights[candidate.industry_id] + previous_cost / capital,
             )
             timing_multiplier = entry_quality_multipliers.get(
                 candidate.entry_quality_state.value
@@ -728,22 +887,25 @@ class FullResearchRecommendationService:
             minimum_cost = minimum * price * (1 + slippage_rate) + staged_buy_fee(
                 minimum, price, minimum, step, transaction_cost_rate, fee_schedule
             )
-            slots = min(planned_count - len(positions), len(eligible) - index)
-            diversified_amount = max(minimum_cost, remaining_capital / slots)
-            risk_weight = min(max_single, industry_room, diversified_amount / capital)
+            slots = 1 if refill else min(planned_count - len(positions), len(eligible) - index)
+            diversified_amount = max(minimum_cost, available / slots)
+            budget = min(
+                available, max_single * capital, industry_room * capital, diversified_amount,
+            )
+            risk_weight = budget / capital
             risk = asset_risks.get(instrument)
             vol = rho = None
             risk_multiplier = Decimal(1)
             if risk is not None and risk.market.value == market and risk.company_id == symbol:
                 vol = Decimal(str(risk.annualized_volatility))
                 rho = Decimal(str(risk.max_abs_pair_correlation))
-                # Shrink the sleeve towards cash as standalone and shared risk increase.
+                # Retain the legacy risk measure as a diagnostic.
                 risk_multiplier = 1 / (1 + vol * (1 + rho))
             purchase = size_scenario_purchase(
-                scenarios=valuation.scenarios, price=price, minimum=minimum, step=step,
-                maximum=unit.maximum_order_quantity, cash=remaining_capital,
-                adjusted_capital=capital * timing_multiplier * risk_multiplier,
-                risk_weight=risk_weight, fraction=kelly_fraction, fee_rate=transaction_cost_rate,
+                scenarios=None if qualitative else valuation.scenarios,
+                price=price, minimum=minimum, step=step,
+                maximum=unit.maximum_order_quantity, cash=budget,
+                fee_rate=transaction_cost_rate,
                 slippage_rate=slippage_rate, schedule=fee_schedule,
             )
             if purchase is None:
@@ -752,44 +914,45 @@ class FullResearchRecommendationService:
             shares, transaction_cost, cost_rate, kelly, planned_amount = purchase
             notional = price * shares
             slippage = notional * slippage_rate
-            if min(valuation.expected_return_mean, candidate.expected_return) * notional <= (
-                transaction_cost + slippage
-            ):
-                exclusions[instrument] = "NONPOSITIVE_NET_EXPECTATION"
+            if edge is not None and edge * notional <= transaction_cost + slippage:
+                exclusions[instrument] = "NET_EDGE_BELOW_TICKET_COST"
                 continue
+            exclusions.pop(instrument, None)
             total_amount = notional + transaction_cost + slippage
             actual_weight = total_amount / capital
-            positions.append(
-                PortfolioPositionPlan(
-                    instrument_id=candidate.instrument_id,
-                    industry_id=candidate.industry_id,
-                    target_weight=actual_weight,
-                    target_amount=total_amount,
-                    reference_price=valuation.current_price,
-                    target_shares=shares,
-                    lot_size=unit.buy_lot_size,
-                    declaration_rule=unit,
-                    estimated_cost=transaction_cost,
-                    estimated_slippage=slippage,
-                    sizing=ScenarioSizingAudit(
-                        scenario_kelly_weight=kelly, kelly_fraction=kelly_fraction,
-                        modeled_entry_cost_rate=cost_rate,
-                        risk_budget_weight=risk_weight, entry_multiplier=timing_multiplier,
-                        risk_multiplier=risk_multiplier, annualized_volatility=vol,
-                        max_abs_pair_correlation=rho,
-                        budget_before_rounding=planned_amount, research_lot=step, created_at=as_of,
-                    ),
-                )
+            positions[instrument] = PortfolioPositionPlan(
+                instrument_id=candidate.instrument_id,
+                industry_id=candidate.industry_id,
+                target_weight=actual_weight,
+                target_amount=total_amount,
+                reference_price=valuation.current_price,
+                target_shares=shares,
+                lot_size=unit.buy_lot_size,
+                declaration_rule=unit,
+                estimated_cost=transaction_cost,
+                estimated_slippage=slippage,
+                sizing=ScenarioSizingAudit(
+                    allocation_mode="FULL_INVESTMENT", scenario_kelly_weight=kelly,
+                    kelly_fraction=None if qualitative else kelly_fraction,
+                    allocation_basis="EQUAL_BUDGET_QUALIFIED_CANDIDATES" if qualitative else None,
+                    modeled_entry_cost_rate=cost_rate,
+                    risk_budget_weight=risk_weight, entry_multiplier=timing_multiplier,
+                    risk_multiplier=risk_multiplier, annualized_volatility=vol,
+                    max_abs_pair_correlation=rho,
+                    budget_before_rounding=planned_amount, research_lot=step, created_at=as_of,
+                ),
             )
-            remaining_capital -= total_amount
-            industry_weights[candidate.industry_id] += actual_weight
-        return tuple(positions), dict(industry_weights), remaining_capital, exclusions
+            remaining_capital -= total_amount - previous_cost
+            industry_weights[candidate.industry_id] += actual_weight - (
+                previous.target_weight if previous else Decimal(0)
+            )
+        return tuple(positions.values()), dict(industry_weights), remaining_capital, exclusions
 
     @staticmethod
     def _portfolio_factor_exposures(
         positions: tuple[PortfolioPositionPlan, ...],
         eligible: tuple[CandidateRankingEntry, ...],
-    ) -> dict[str, Decimal]:
+    ) -> dict[str, Decimal | None]:
         by_candidate = {item.instrument_id: item for item in eligible}
         factor_names = (
             "value",
@@ -803,23 +966,21 @@ class FullResearchRecommendationService:
             "profitability",
             "crowding",
         )
-        exposures: dict[str, Decimal] = {}
+        exposures: dict[str, Decimal | None] = {}
         for name in factor_names:
-            values: list[tuple[Decimal, Decimal]] = []
+            exposure: Decimal | None = Decimal(0)
             for position in positions:
-                factor_value = getattr(
-                    by_candidate[position.instrument_id].factor_snapshot,
-                    name,
-                )
-                if factor_value is None:
-                    raise ValueError(
-                        f"selected portfolio position lacks required factor exposure: {name}"
-                    )
-                values.append((position.target_weight, Decimal(str(factor_value))))
-            exposures[name.upper()] = sum(
-                (weight * value for weight, value in values),
-                Decimal("0"),
-            )
+                snapshot = by_candidate[position.instrument_id].factor_snapshot
+                value = getattr(snapshot, name)
+                if value is None:
+                    if snapshot.qualitative_basis is None:
+                        raise ValueError(
+                            f"selected portfolio position lacks required factor exposure: {name}"
+                        )
+                    exposure = None
+                    break
+                exposure += position.target_weight * Decimal(str(value))
+            exposures[name.upper()] = exposure
         return exposures
 
     @staticmethod
@@ -828,12 +989,13 @@ class FullResearchRecommendationService:
         positions: tuple[PortfolioPositionPlan, ...],
         eligible: tuple[CandidateRankingEntry, ...],
         industry_weights: Mapping[str, Decimal],
-        factor_exposures: Mapping[str, Decimal],
+        factor_exposures: Mapping[str, Decimal | None],
         pairwise_correlations: Mapping[str, Decimal],
         max_single: Decimal,
         max_industry: Decimal,
         max_factor: Decimal,
         max_corr: Decimal,
+        require_factor_data: bool = False,
     ) -> set[str]:
         violations: set[str] = set()
         if any(position.target_weight > max_single for position in positions):
@@ -843,8 +1005,13 @@ class FullResearchRecommendationService:
         violations.update(
             f"FACTOR_CONCENTRATION:{factor}"
             for factor, value in factor_exposures.items()
-            if abs(value) > max_factor
+            if value is not None and abs(value) > max_factor
         )
+        if require_factor_data or max_factor < 1:
+            violations.update(
+                f"FACTOR_DATA_UNAVAILABLE:{factor}"
+                for factor, value in factor_exposures.items() if value is None
+            )
         by_candidate = {item.instrument_id: item for item in eligible}
         dominant: defaultdict[str, Decimal] = defaultdict(lambda: Decimal("0"))
         for position in positions:
@@ -889,7 +1056,10 @@ class FullResearchRecommendationService:
         industry_pass = "MAX_INDUSTRY_WEIGHT" not in violations
         single_name_pass = "MAX_SINGLE_WEIGHT" not in violations
         factor_pass = not any(
-            value.startswith(("FACTOR_CONCENTRATION:", "DOMINANT_FACTOR_CONCENTRATION:"))
+            value.startswith((
+                "FACTOR_CONCENTRATION:", "DOMINANT_FACTOR_CONCENTRATION:",
+                "FACTOR_DATA_UNAVAILABLE:",
+            ))
             for value in violations
         )
         status = FullResearchNodeStatus.PASS if not violations else FullResearchNodeStatus.FAIL
@@ -962,6 +1132,37 @@ class FullResearchRecommendationService:
                 and quote.available_to_system_at <= as_of
                 and age <= sla
             )
+            if valuation.qualitative_basis is not None:
+                basis = valuation.qualitative_basis
+                result.append(ExecutionInstruction(
+                    instrument_id=position.instrument_id,
+                    quote_observed_at=quote.observed_at or quote.available_to_system_at,
+                    quote_available_to_system_at=quote.available_to_system_at,
+                    reference_price=valuation.current_price,
+                    quote_age_seconds=age, quote_freshness_sla_seconds=sla, quote_fresh=fresh,
+                    initial_shares=position.initial_buy_quantity() if fresh else None,
+                    target_shares=position.target_shares if fresh else None,
+                    entry_ticket_groups=position.entry_ticket_groups() if fresh else (),
+                    add_conditions=tuple(add_by_id.get(position.instrument_id, (
+                        "新增已核事实支持原投资逻辑，且公司质量、流动性及明确组合约束仍满足时复核",
+                    ))),
+                    reduce_exit_conditions=tuple(exit_by_id.get(position.instrument_id, (
+                        "核心事实被证伪、财务或治理出现关键否决事项时复核退出",
+                    ))),
+                    thesis_invalidation_conditions=tuple(dict.fromkeys((
+                        *invalidations.get(position.instrument_id, ()),
+                        *basis.invalidation_conditions,
+                    ))),
+                    time_stop_condition="计划投资期限内核心经营假设未兑现时重新评估持有依据",
+                    valuation_exit_condition="尚无可信数值估值，补齐事实后重估；不设虚构目标价",
+                    event_exit_conditions=tuple(event_by_id.get(position.instrument_id, (
+                        "重大负面公告、监管或治理事件使原投资逻辑失效",
+                    ))),
+                    instant_quantity_allowed=fresh, created_at=as_of,
+                ))
+                continue
+            assert valuation.expected_return_mean is not None
+            assert valuation.expected_return_downside is not None
             scenarios = {item.scenario: item for item in valuation.scenarios}
             bear = scenarios["BEAR"].per_share_value
             base = scenarios["BASE"].per_share_value
@@ -1018,6 +1219,7 @@ class FullResearchRecommendationService:
                     initial_shares=position.initial_buy_quantity()
                     if instant and position.target_shares else None,
                     target_shares=position.target_shares if instant else None,
+                    entry_ticket_groups=position.entry_ticket_groups() if instant else (),
                     buy_range_low=buy_low,
                     buy_range_high=buy_high,
                     maximum_acceptable_price=maximum_price,
@@ -1197,6 +1399,15 @@ class FullResearchRecommendationService:
             receipt_id="RecommendationResearchReceipt:PENDING",
             receipt_hash="0" * 64,
         )
+        # New receipts use the current allocation contract; stored legacy receipts
+        # remain readable through verify_receipt/load_and_replay.
+        if any(
+            position.sizing is None or position.sizing.allocation_mode != "FULL_INVESTMENT"
+            for position in provisional.portfolio.positions
+        ):
+            raise ValueError("new recommendation receipts require full-investment allocation")
+        if not provisional.portfolio.positions:
+            self._verify_full_investment_allocation(provisional, require_current=True)
         canonical_body = provisional.model_dump(exclude={"receipt_id", "receipt_hash"})
         digest = content_hash(canonical_body)
         receipt = RecommendationResearchReceipt.model_validate(
@@ -1373,6 +1584,15 @@ class FullResearchRecommendationService:
             for source in receipt.source_manifest
             if source.evidence_id is not None
         }
+        components = (
+            *receipt.fundamentals, *receipt.valuations, *receipt.candidate_rankings,
+            *receipt.factor_scores, *receipt.challengers,
+        )
+        if any(
+            not set(item.qualitative_basis.evidence_ids) <= declared_evidence
+            for item in components if item.qualitative_basis is not None
+        ):
+            raise ValueError("qualitative research references undeclared Evidence")
         for execution in receipt.dag.executions:
             if not set(execution.artifact_ids) <= declared_artifacts:
                 raise ValueError("Mandatory Research DAG references an undeclared artifact")
@@ -1382,6 +1602,10 @@ class FullResearchRecommendationService:
     @staticmethod
     def _verify_receipt_valuations(receipt: RecommendationResearchReceipt) -> None:
         for valuation in receipt.valuations:
+            if valuation.qualitative_basis is not None:
+                continue
+            assert valuation.expected_return_mean is not None
+            assert valuation.margin_of_safety is not None
             weighted = sum(
                 (item.probability * item.expected_return for item in valuation.scenarios),
                 Decimal("0"),
@@ -1393,12 +1617,13 @@ class FullResearchRecommendationService:
             if abs(expected_mos - valuation.margin_of_safety) > Decimal("0.000001"):
                 raise ValueError("valuation margin of safety cannot be replayed")
 
-    def _verify_receipt_portfolio(self, receipt: RecommendationResearchReceipt) -> None:
-        rankings = {item.instrument_id: item for item in receipt.candidate_rankings}
-        valuations = {item.instrument_id: item for item in receipt.valuations}
+    @staticmethod
+    def _verify_receipt_objective(
+        receipt: RecommendationResearchReceipt,
+        valuations: dict[str, RecommendationValuationSnapshot],
+    ) -> None:
+        """Replay only the investor's explicitly requested return projection."""
         assumptions = receipt.request_contract.portfolio_assumptions
-        if receipt.portfolio.capital != assumptions.capital_rmb:
-            raise ValueError("portfolio capital differs from the request investment expectation")
         if assumptions.target_annual_return is not None:
             expected = objective_projection(assumptions, receipt.portfolio.positions, valuations)
             for key, value in expected.items():
@@ -1408,6 +1633,15 @@ class FullResearchRecommendationService:
                         raise ValueError("investment objective projection cannot be replayed")
                 elif actual != value:
                     raise ValueError("investment objective projection cannot be replayed")
+
+    def _verify_receipt_portfolio(self, receipt: RecommendationResearchReceipt) -> None:
+        rankings = {item.instrument_id: item for item in receipt.candidate_rankings}
+        valuations = {item.instrument_id: item for item in receipt.valuations}
+        assumptions = receipt.request_contract.portfolio_assumptions
+        return_limits = _explicit_return_limits(receipt.request_contract)
+        if receipt.portfolio.capital != assumptions.capital_rmb:
+            raise ValueError("portfolio capital differs from the request investment expectation")
+        self._verify_receipt_objective(receipt, valuations)
         rulebook = load_paper_trading_rules(
             self.project_root / "configs" / "paper_trading_rules.yaml"
         )
@@ -1429,6 +1663,11 @@ class FullResearchRecommendationService:
             valuation = valuations.get(position.instrument_id)
             if valuation is None or valuation.current_price != position.reference_price:
                 raise ValueError("portfolio price differs from frozen valuation price")
+            restriction = _return_limit_exclusion(return_limits, ranking, valuation)
+            if restriction:
+                raise ValueError(
+                    f"portfolio position violates explicit user constraint: {restriction}"
+                )
             sizing = position.sizing
             if sizing is not None:
                 notional = position.reference_price * position.target_shares
@@ -1439,17 +1678,80 @@ class FullResearchRecommendationService:
                 )
                 if actual_rate != sizing.modeled_entry_cost_rate:
                     raise ValueError("frozen entry rate differs from all-in order costs")
-                kelly = scenario_kelly(valuation.scenarios, actual_rate)
+                kelly = (None if valuation.qualitative_basis is not None
+                         else scenario_kelly(valuation.scenarios, actual_rate))
                 if kelly != sizing.scenario_kelly_weight:
                     raise ValueError("Kelly sizing differs from frozen valuation scenarios")
-                weight_cap = min(sizing.scenario_kelly_weight * sizing.kelly_fraction,
-                                 sizing.risk_budget_weight)
-                authorized = (receipt.portfolio.capital * sizing.entry_multiplier
-                              * sizing.risk_multiplier * weight_cap)
+                if sizing.allocation_mode == "FULL_INVESTMENT":
+                    authorized = receipt.portfolio.capital
+                else:
+                    assert sizing.scenario_kelly_weight is not None
+                    assert sizing.kelly_fraction is not None
+                    weight_cap = min(sizing.scenario_kelly_weight * sizing.kelly_fraction,
+                                     sizing.risk_budget_weight)
+                    authorized = (receipt.portfolio.capital * sizing.entry_multiplier
+                                  * sizing.risk_multiplier * weight_cap)
                 if sizing.budget_before_rounding > authorized:
                     raise ValueError("research budget exceeds the frozen risk-adjusted allocation")
             if position.target_shares % position.lot_size:
                 raise ValueError("portfolio replay violates lot rounding")
+        self._verify_full_investment_allocation(receipt)
+
+    def _allocation_markets(self, receipt: RecommendationResearchReceipt) -> dict[str, Market]:
+        markets: dict[str, Market] = {}
+        unresolved: dict[str, str] = {}
+        for candidate in receipt.candidate_rankings:
+            if not candidate.eligible:
+                continue
+            identity = normalized_instrument(candidate.instrument_id)
+            if ":" in identity:
+                markets[candidate.instrument_id] = Market(identity.split(":", 1)[0])
+            else:
+                unresolved[candidate.instrument_id] = identity
+        if unresolved:
+            if self.state is None or self.objects is None:
+                raise ValueError("bare allocation symbols require frozen seed market lineage")
+            symbols = set(unresolved.values())
+            by_symbol: dict[str, Market] = {}
+            for report in load_frozen_seed_reports(self.state, self.objects, receipt):
+                for seed in report.seeds:
+                    if seed.company_id not in symbols:
+                        continue
+                    if seed.company_id in by_symbol and by_symbol[seed.company_id] != seed.market:
+                        raise ValueError("frozen seed markets conflict for an allocation candidate")
+                    by_symbol[seed.company_id] = seed.market
+            if symbols - by_symbol.keys():
+                raise ValueError("bare allocation symbols require frozen seed market lineage")
+            markets.update({key: by_symbol[symbol] for key, symbol in unresolved.items()})
+        for position in receipt.portfolio.positions:
+            if position.declaration_rule is not None and markets.get(position.instrument_id) != (
+                Market(position.declaration_rule.instrument_id.split(":", 1)[0])
+            ):
+                raise ValueError("portfolio declaration differs from its frozen candidate market")
+        return markets
+
+    def _verify_full_investment_allocation(
+        self, receipt: RecommendationResearchReceipt, *, require_current: bool = False,
+    ) -> None:
+        positions = receipt.portfolio.positions
+        audited = tuple(p for p in positions if p.sizing
+                        and p.sizing.allocation_mode == "FULL_INVESTMENT")
+        if not audited and not require_current:
+            return
+        if len(audited) != len(positions):
+            raise ValueError("full-investment allocation cannot mix allocation modes")
+        rebuilt = self.build_portfolio(
+            receipt.request_contract, receipt.candidate_rankings, receipt.valuations,
+            security_markets=self._allocation_markets(receipt),
+        )
+        fields = {"instrument_id", "target_shares", "target_amount", "estimated_cost",
+                  "estimated_slippage", "reference_price"}
+        expected = [(p.model_dump(include=fields), p.sizing.budget_before_rounding)
+                    for p in rebuilt.positions if p.sizing is not None]
+        actual = [(p.model_dump(include=fields), p.sizing.budget_before_rounding)
+                  for p in positions if p.sizing is not None]
+        if expected != actual or rebuilt.cash != receipt.portfolio.cash:
+            raise ValueError("full-investment allocation differs from the frozen request inputs")
 
     @staticmethod
     def _verify_receipt_holding_lineage(receipt: RecommendationResearchReceipt) -> None:

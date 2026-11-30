@@ -27,7 +27,7 @@ from astock.investor_orchestration.canonical_state import (
     CanonicalStateProjectionReader,
     normalized_instrument,
 )
-from astock.investor_orchestration.macro import OfficialMacroCaptureService
+from astock.investor_orchestration.macro import MacroReleaseSpec, OfficialMacroCaptureService
 from astock.investor_orchestration.models import (
     PortfolioLane,
     ScheduledDomain,
@@ -66,6 +66,7 @@ from astock.schemas import (
 )
 from astock.schemas.continuous_monitoring import MonitorTargetStatus
 from astock.schemas.institutional_research import IndustryProfile
+from astock.schemas.policy_transmission import policy_public_fact_search
 
 _ROOT = Path(__file__).resolve().parents[3]
 _MAX_LOOKBACK = timedelta(days=31)
@@ -166,6 +167,8 @@ class ScheduledSourcePreparationService:
         live: bool,
         families: tuple[ScheduledInputFamily, ...] | None = None,
         industry_terms: tuple[str, ...] = (),
+        hourly_context: bool = False,
+        policy_captures: tuple[str, ...] = (),
     ) -> ScheduledSourcePreparationResult:
         """Capture the selected sources once per bucket and freeze independently verified evidence.
 
@@ -175,17 +178,19 @@ class ScheduledSourcePreparationService:
         """
         from astock.investor_orchestration.run_ownership import schedule_run_ownership
 
-        if not live:
+        if not live and not policy_captures:
             raise ValueError("automatic scheduled source acquisition requires explicit live opt-in")
         with schedule_run_ownership(self.store.path, binding_id, schedule_bucket):
             return self._prepare_owned(
                 binding_id, schedule_bucket, families=families,
-                industry_terms=industry_terms,
+                industry_terms=industry_terms, hourly_context=hourly_context,
+                policy_captures=policy_captures,
             )
 
     def _prepare_owned(
         self, binding_id: str, schedule_bucket: str, *,
         families: tuple[ScheduledInputFamily, ...] | None, industry_terms: tuple[str, ...],
+        hourly_context: bool, policy_captures: tuple[str, ...],
     ) -> ScheduledSourcePreparationResult:
         selected = tuple(ScheduledInputFamily) if families is None else families
         if not selected or len(set(selected)) != len(selected):
@@ -196,6 +201,15 @@ class ScheduledSourcePreparationService:
         if checkpoint is None:
             raise ValueError("scheduled source preparation requires an existing pending bucket")
         request = ScheduledRunRequest.model_validate(checkpoint["request"])
+        if policy_captures:
+            if not request.source_coverage_artifact_ids or checkpoint["status"] in {
+                "SUCCEEDED", "BLOCKED",
+            }:
+                raise ValueError("policy recovery requires an existing pending source audit")
+            subjects = self._bindings(self._subjects(request, self._aware_now()))
+            if subjects != self._bindings(self._subjects(request, request.requested_at)):
+                raise ValueError("scheduled subjects changed before policy recovery")
+            request = self.scheduler._stage_owned(request, policy_captures=policy_captures)
         if request.source_coverage_artifact_ids:
             return self._existing_result(request)
         if checkpoint["status"] in {"SUCCEEDED", "BLOCKED"}:
@@ -213,7 +227,7 @@ class ScheduledSourcePreparationService:
         unique_instruments = tuple(sorted({instrument for _, instrument in bindings}))
         specs = self.macro.specs() if ScheduledInputFamily.POLICIES in selected else ()
         weights = {
-            ScheduledInputFamily.MARKET: 5,  # daily route and intraday fallbacks
+            ScheduledInputFamily.MARKET: 1,  # Daily decision data has priority.
             ScheduledInputFamily.COMPANY_NEWS: 1,
             ScheduledInputFamily.INDUSTRY_NEWS: 1,
             ScheduledInputFamily.DISCLOSURES: 1 + self.disclosure_max_pages,
@@ -226,6 +240,13 @@ class ScheduledSourcePreparationService:
                 "scheduled source acquisition exceeds the consented external-call budget: "
                 f"required={logical_calls}, allowed={self.max_external_calls}"
             )
+
+        frequencies = (Frequency.D1,)
+        hourly_calls = 4 * len(unique_instruments)
+        if (hourly_context and ScheduledInputFamily.MARKET in selected
+                and logical_calls + hourly_calls <= self.max_external_calls):
+            frequencies += (Frequency.H1,)
+            logical_calls += hourly_calls
 
         policy_ids, policy_families = self._capture_policies(specs)
         queries = {
@@ -240,7 +261,7 @@ class ScheduledSourcePreparationService:
         captured = {
             instrument: self._capture_instrument(
                 instrument, starts[instrument], ends[instrument], interval_end,
-                policy.market_timezone, queries[instrument],
+                policy.market_timezone, queries[instrument], frequencies,
             ) for instrument in unique_instruments
         }
 
@@ -408,7 +429,10 @@ class ScheduledSourcePreparationService:
                 continue
             for check in report.checks:
                 key = (instrument, check.family)
-                if key not in ranges or check.status not in {"CHECKED", "BOUNDED_LEADS"}:
+                if (
+                    key not in ranges or check.status not in {"CHECKED", "BOUNDED_LEADS"}
+                    or getattr(check, "reason", None) == "INTRADAY_CONTEXT_ONLY"
+                ):
                     continue
                 if not self._scope_matches(
                     check.family, scope, (queries or {}).get(instrument, {}), policy_families,
@@ -444,6 +468,7 @@ class ScheduledSourcePreparationService:
 
     def _capture_instrument(
         self, instrument, since, until, interval_end, market_timezone, queries,
+        frequencies: tuple[Frequency, ...] = (Frequency.D1,),
     ):
         market, symbol = self._security(instrument)
         news = {}
@@ -470,7 +495,7 @@ class ScheduledSourcePreparationService:
                 disclosure_ids = self._register_disclosure_batches(batches)
         refs = []
         if ScheduledInputFamily.MARKET in since:
-            for frequency in (Frequency.D1, Frequency.H1):
+            for frequency in frequencies:
                 try:
                     refs.append(self.market_capture(instrument, frequency, interval_end))
                 except _SOURCE_ERRORS:
@@ -480,6 +505,31 @@ class ScheduledSourcePreparationService:
             "market": tuple(refs), "company": news.get(ScheduledInputFamily.COMPANY_NEWS),
             "industry": news.get(ScheduledInputFamily.INDUSTRY_NEWS),
             "disclosures": disclosure_ids,
+        }
+
+    def policy_recovery_actions(self, request: ScheduledRunRequest) -> dict[str, object]:
+        gaps = {
+            pair for key in request.source_coverage_artifact_ids
+            for pair in self.scheduler.missing_policy_families(self.audit.verify_registered(key))
+        }
+        if not gaps:
+            return {}
+        specs = {
+            (spec.authority, spec.release_family): spec for spec in self.macro.specs()
+            if isinstance(spec, MacroReleaseSpec)
+        }
+        return {
+            "policy_status": "PUBLIC_FACT_MISSING", "next_command": "web-tool-run",
+            "web_requests": [
+                OfficialMacroCaptureService.recovery_request(
+                    specs[(authority, family)], request.run_id, fresh_after=request.requested_at,
+                ) if (authority, family) in specs else policy_public_fact_search(
+                    request.run_id, f"{authority}/{family}",
+                    f"{authority} {family} 官方发布、执行文件及发布时间", request.requested_at,
+                ).model_dump(mode="json", exclude_none=True) for authority, family in sorted(gaps)
+            ],
+            "capture_command": "investor macro-capture",
+            "resume_command": "investor schedule-source-prepare --policy-capture",
         }
 
     def _existing_result(self, request: ScheduledRunRequest) -> ScheduledSourcePreparationResult:

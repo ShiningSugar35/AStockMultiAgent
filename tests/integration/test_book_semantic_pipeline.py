@@ -30,6 +30,7 @@ from astock.schemas import (
     ArgumentRelationType,
     ArgumentUnitStatus,
     BookMethodCategory,
+    BookVisualCoverageStatus,
     BookVisualRunStage,
     ImageOcrStatus,
     KeywordScreenResult,
@@ -434,18 +435,22 @@ def test_claim_chart_conclusion_become_one_argument_with_exact_visual_lineage(
     assert packet_visual["visual_reason_codes"] == []
 
     report = visual_service.audit(execution.run.run_id)
+    assert report.coverage_status is BookVisualCoverageStatus.COMPLETE
     assert report.source_pages == 1
     assert report.image_pages == 1
     assert report.image_placements == 1
     assert report.processed_placements == 1
     assert report.affected_argument_unit_count == 1
     assert report.image_only_ready_candidate_count == 0
-    audited_run = BookVisualRepository(state).get_run(execution.run.run_id)
+    repository = BookVisualRepository(state)
+    audited_run = repository.get_run(execution.run.run_id)
     assert audited_run is not None and audited_run.finished_at is not None
+    assert audited_run.stage is BookVisualRunStage.AUDITED
+    assert repository.report(execution.run.run_id) == report
     assert audited_run.finished_at > audited_run.started_at
     assert report.created_at == audited_run.finished_at
     assert visual_service.audit(execution.run.run_id) == report
-    assert BookVisualRepository(state).get_run(execution.run.run_id) == audited_run
+    assert repository.get_run(execution.run.run_id) == audited_run
 
 
 def test_image_only_and_low_confidence_visual_arguments_require_review(

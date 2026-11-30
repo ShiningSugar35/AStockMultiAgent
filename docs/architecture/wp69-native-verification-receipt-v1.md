@@ -26,6 +26,10 @@ GPT 独立审查核实同名 SQLite checkpoint 存在，并接受原执行 Agent
 - 环境检查回执 `20261129T060807Z-2b2f1b75` 当时未发现 PATH 中的 `agy` / `antigravity`，相应进程计数为0。本轮再次调用 Windows backend status 得到 `unavailable / fetch failed`；这表示控制桥不可达，不能据此虚构新的宿主、绑定或中断事件。
 - 已修复同凭据 bind 重试在租约释放、接管或过期后仍返回 BOUND 的状态误报；现核实 owner、代次、到期与状态后返回 STALE_LEASE。Stop 写入原本已有租约校验，未观察到这次状态误报造成真实研究停顿。
 
+## 2026-11-30 桌面桥复查
+
+本轮 `windows_backend_status` 返回 `connected`、`windows-mcp 4.2.6`、`system_full`。`windows_list_tools` 返回 19 个原生工具，包含桌面 Snapshot、Process、Scrape 和输入操作，列表中没有 Antigravity SessionStart、Stop、业务轮次绑定或模型用量计量接口。此次观测更新的是 Windows 桌面桥可达性。原生会话身份沿用上方历史证据；本轮没有取得新的业务轮次、空闲中断、重连、独立 Fetch 或 token 计量记录。
+
 ## 恢复验证与启用决策
 
 宿主可操作时，使用 SessionStart 注入的真实身份和现有业务轮次实际取得的 campaign/round/lease 绑定；先保留原请求、checkpoint和已用预算。等待宿主真实产生 fully-idle 中断，再重连核验恢复的请求与预算，检查后继接管代次和迟到旧回调。不得手工提交仿真事件冒称原生成功；命令与条件见[持续研究工作流](../workflows/workflow-continuous-investment-monitoring.md)。

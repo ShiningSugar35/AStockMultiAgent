@@ -20,6 +20,29 @@ Use the [shared team execution contract](../../../docs/architecture/research-spe
 3. Produce a base regime plus upside/downside alternatives, leading indicators, lag assumptions, invalidation conditions and the next authoritative release that can change the state.
 4. Reconcile material conflicts with another authoritative series or document. Do not jump from a headline to a stock direction.
 
+When an API/SDK fails or leaves a material public fact unresolved, reuse bound originals first.
+Record the concrete fact in `PolicyRegimeProfile.missing_public_facts`. A role submission with
+these gaps returns `PUBLIC_FACT_MISSING` and actionable `web_requests`. Execute the returned
+`web-tool-run` operations using this invocation's observed capabilities, complete the host
+handoff, open the issuing authority's original, and register dated Evidence through the existing
+source workflow. Use that Evidence in the repaired role submission. Keep independent tasks moving.
+Search snippets and empty API responses do not establish execution. When a local official GET
+also fails, execute the returned host FETCH request. Reuse a bound Web result's page `content`
+(including the existing search-content cache); never substitute its `snippet`. Macro capture
+preserves this as derived text, its original observation time and Web lineage. Directly checkable
+clauses, actors, dates and amounts can close their public-fact gaps; absence of raw HTML bytes
+does not force an UNKNOWN. Such a page is not a PDF original or exhaustive feed/absence proof.
+Reserve uncertain outcome language for genuinely unobserved future effects, such as conditional
+demand or future receipts.
+
+For the money and authority analysis, populate only material `responsibilities`. Identify the
+jurisdiction, actor, function and specific remit at that time. If the displayed name is translated
+or normalized, set `source_name` to the authority's name as printed in the bound original.
+An agency can fund, execute and oversee different measures. Separate an appropriation, allocation,
+procurement award, payment, and the issuer's verified receipt. For tariff measures, trace the price
+rule to project economics without inventing a fiscal transfer. A meeting date alone cannot establish
+private intent. Use the spelling, legal remit and dates found in the original for each jurisdiction.
+
 For material policy measures populate `PolicyRegimeProfile.measures`. Separate instruments in
 mixed policies. Cite the exact Evidence excerpt for each proposed, signed, published, effective
 or observed action. Record executor, affected business, funding source when known, stage and

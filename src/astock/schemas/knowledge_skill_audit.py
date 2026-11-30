@@ -61,7 +61,10 @@ class CuratedResearchSkill(AStockModel):
     applicable_conditions: list[str] = Field(min_length=1)
     reasoning_steps: list[str] = Field(min_length=1)
     invalidation_conditions: list[str] = Field(min_length=1)
-    external_evidence_ids: list[str] = Field(min_length=2)
+    external_evidence_ids: list[str] = Field(default_factory=list)
+    activation: Literal["LEGACY_SHADOW", "ACTIVE"] = "LEGACY_SHADOW"
+    method_limits: list[str] = Field(default_factory=list)
+    source_locators: list[str] = Field(default_factory=list)
     source_skill_id: str | None = None
     source_skill_object_hash: str | None = Field(default=None, pattern=_SHA256)
     source_skill_artifact_id: str | None = None
@@ -72,6 +75,10 @@ class CuratedResearchSkill(AStockModel):
 
     @model_validator(mode="after")
     def validate_curated_skill(self) -> CuratedResearchSkill:
+        if self.activation == "LEGACY_SHADOW" and len(self.external_evidence_ids) < 2:
+            raise ValueError("legacy curated Skill requires two evidence IDs")
+        if self.activation == "ACTIVE" and self.shadow_or_prospective_only:
+            raise ValueError("active research method cannot be shadow-only")
         normalized_secondary = sorted(
             set(self.secondary_modules), key=lambda item: item.value
         )
@@ -187,6 +194,8 @@ class AuditedKnowledgeSkillRegistryMember(AStockModel):
 
 class AuditedKnowledgeSkillRegistryRelease(AStockModel):
     schema_version: str = "audited-knowledge-skill-registry-v1"
+    self_contained: bool = False
+    absorption_receipt: dict[str, object] = Field(default_factory=dict)
     release_id: str = Field(min_length=1)
     audit_run_id: str = Field(min_length=1)
     source_run_id: str = Field(min_length=1)

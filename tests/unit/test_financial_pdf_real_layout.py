@@ -60,7 +60,7 @@ def test_inline_unit_currency_note_column_and_two_periods_are_valid() -> None:
         FinancialStatementType.BALANCE_SHEET,
     )
 
-    assert parsed == (FinancialUnit.CNY, 2)
+    assert parsed == (FinancialUnit.CNY, 2, 0)
 
 
 def test_duplicate_unit_is_still_rejected_fail_closed() -> None:
@@ -199,7 +199,7 @@ def test_sse_audit_type_is_not_part_of_currency() -> None:
     assert _statement_header_identity(
         header, date(2026, 9, 30), FinancialPeriodType.QUARTERLY,
         FinancialStatementType.BALANCE_SHEET,
-    ) == (FinancialUnit.CNY, 2)
+    ) == (FinancialUnit.CNY, 2, 0)
     assert _statement_header_identity(
         header.replace("人民币", "美元"), date(2026, 9, 30),
         FinancialPeriodType.QUARTERLY, FinancialStatementType.BALANCE_SHEET,
@@ -235,3 +235,162 @@ def test_sse_income_heading_and_currency_across_two_pages() -> None:
     assert len(matches) == 1
     assert matches[0][3] == Decimal("7425159497.23")
     assert matches[0][4] is FinancialUnit.CNY
+
+
+def test_sparse_cash_flow_without_detected_tables_returns_no_cells(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import nullcontext
+
+    page = SimpleNamespace(find_tables=lambda: None)
+    monkeypatch.setattr(
+        "astock.financial_sources.certification.fitz.open",
+        lambda **_: nullcontext({0: page}),
+    )
+    certifier = FinancialPdfCertifier.__new__(FinancialPdfCertifier)
+    certifier.objects = cast(ObjectStore, SimpleNamespace(get_bytes=lambda _: b"pdf"))
+    certifier._sparse_cells = {}
+    report = cast(OfficialFinancialReport, SimpleNamespace(
+        snapshot=SimpleNamespace(object_sha256="source"),
+    ))
+    assert certifier._cash_flow_cells(report, 1) == []
+
+
+def test_cash_flow_sparse_row_cannot_consume_the_following_row() -> None:
+    label = _field_label_pattern(_mapping(
+        FinancialFieldCode.EXCHANGE_EFFECT, FinancialStatementType.CASH_FLOW_STATEMENT,
+        "汇率变动对现金及现金等价物的影响",
+    ))
+    text = (
+        "四、汇率变动对现金及现金等价\n"
+        "    -517,095.27物的影响\n"
+        "五、现金及现金等价物净增加额 120,119,617.47 -236,245,148.22\n"
+    )
+    assert not _logical_row_values(text, label, 2)
+    assert _logical_row_values(text, label, 1)[0][2] == Decimal("-517095.27")
+    from astock.financial_sources.certification import _current_cell_matches
+    for row, accepted in [
+        (["汇率变动对现金及现金等价物的影响", "", "-517,095.27", ""], True),
+        (["汇率变动对现金及现金等价物的影响", "", "", "-517,095.27"], False),
+    ]:
+        assert _current_cell_matches([row], label, Decimal("-517095.27")) == accepted
+
+
+def test_current_and_opening_balance_after_repeated_report_masthead() -> None:
+    pages = {"heading": "1、合并资产负债表\n编制单位：发行人\n单位：元\n7",
+             "body": "发行人2026 年第三季度报告\n项目 期末余额 期初余额\n资产总计 123 100\n"}
+    certifier = FinancialPdfCertifier.__new__(FinancialPdfCertifier)
+    certifier.objects = cast(
+        ObjectStore, SimpleNamespace(get_bytes=lambda key: pages[key].encode())
+    )
+    report = cast(OfficialFinancialReport, SimpleNamespace(pages=[
+        SimpleNamespace(page_id=key, page_number=i, text_object_sha256=key,
+                        extraction_method=PageExtractionMethod.NATIVE_TEXT, ocr_applied=False)
+        for i, key in enumerate(pages, 1)
+    ]))
+    matches = certifier._exact_matches(
+        report, _mapping(FinancialFieldCode.TOTAL_ASSETS, FinancialStatementType.BALANCE_SHEET,
+                         "资产总计"), date(2026, 9, 30), FinancialPeriodType.QUARTERLY,
+    )
+    assert [match[3] for match in matches] == [Decimal(123)]
+
+
+def test_unit_at_page_end_still_checks_period_columns_on_next_page() -> None:
+    pages = [
+        ("a", "合并现金流量表\n2026 年1—9 月\n单位：元币种：人民币\n11 / 13"),
+        ("b", "公司2026年第三季度报告\n2026 年前三季度  2025 年前三季度\n项目\n"
+              "（1-9 月） （1-9 月）\n"
+              "加：期初现金及现金等价物余额 1,034,345,761.65 2,976,121,940.15\n"),
+    ]
+    raw = {key: body.encode() for key, body in pages}
+    certifier = FinancialPdfCertifier.__new__(FinancialPdfCertifier)
+    certifier.objects = cast(ObjectStore, SimpleNamespace(get_bytes=raw.__getitem__))
+    report = cast(OfficialFinancialReport, SimpleNamespace(pages=[
+        SimpleNamespace(page_id=key, page_number=index, text_object_sha256=key,
+                        extraction_method=PageExtractionMethod.NATIVE_TEXT, ocr_applied=False)
+        for index, (key, _) in enumerate(pages, 1)
+    ]))
+    matches = certifier._exact_matches(report, _mapping(
+        FinancialFieldCode.CASH_BEGINNING, FinancialStatementType.CASH_FLOW_STATEMENT,
+        "期初现金及现金等价物余额",
+    ), date(2026, 9, 30), FinancialPeriodType.QUARTERLY)
+    assert [row[3] for row in matches] == [Decimal("1034345761.65")]
+
+
+@pytest.mark.parametrize(("opening", "closing"), [("（", "）"), ("(", ")")])
+@pytest.mark.parametrize(
+    ("heading", "field", "statement", "label", "period"),
+    [
+        ("资产负债表", FinancialFieldCode.TOTAL_ASSETS,
+         FinancialStatementType.BALANCE_SHEET, "资产总计", "2026年9月30日"),
+        ("利润表", FinancialFieldCode.REVENUE,
+         FinancialStatementType.INCOME_STATEMENT, "营业收入", "2026年1—9月"),
+        ("现金流量表", FinancialFieldCode.NET_CASH_OPERATING,
+         FinancialStatementType.CASH_FLOW_STATEMENT,
+         "经营活动产生的现金流量净额", "2026年1—9月"),
+    ],
+)
+def test_chinese_parenthesized_headings_stop_at_parent_statement(
+    opening: str, closing: str, heading: str, field: FinancialFieldCode,
+    statement: FinancialStatementType, label: str, period: str,
+) -> None:
+    # The official BJSE Q3 report interleaves consolidated and parent statements.
+    # Distinct numbers ensure the new heading syntax cannot merge the two scopes.
+    body = (
+        f"{opening}一{closing} 合并{heading}\n"
+        f"{period}\n单位：元 币种：人民币\n项目\n"
+        f"{label} 123.45\n"
+        f"{opening}二{closing} 母公司{heading}\n"
+        f"{period}\n单位：元 币种：人民币\n项目\n"
+        f"{label} 999.99\n"
+    )
+    certifier = FinancialPdfCertifier.__new__(FinancialPdfCertifier)
+    certifier.objects = cast(ObjectStore, SimpleNamespace(
+        get_bytes=lambda _: body.encode("utf-8"),
+    ))
+    report = cast(OfficialFinancialReport, SimpleNamespace(pages=[
+        SimpleNamespace(page_id="official-page", page_number=1,
+                        text_object_sha256="text",
+                        extraction_method=PageExtractionMethod.NATIVE_TEXT,
+                        ocr_applied=False),
+    ]))
+    matches = certifier._exact_matches(
+        report, _mapping(field, statement, label),
+        date(2026, 9, 30), FinancialPeriodType.QUARTERLY,
+    )
+    assert [match[3] for match in matches] == [Decimal("123.45")]
+    # A source containing only the parent table still cannot certify group facts.
+    body = body[body.index(f"{opening}二{closing}"):]
+    assert not certifier._exact_matches(
+        report, _mapping(field, statement, label),
+        date(2026, 9, 30), FinancialPeriodType.QUARTERLY,
+    )
+
+
+@pytest.mark.parametrize(("unit", "values", "expected"), [
+    ("人民币百万元", "32,483 31,283 103,100 100,668", Decimal("103100")),
+    ("美元百万元", "32,483 31,283 103,100 100,668", None),
+    ("人民币百万元", "32,483 - 103,100 100,668", None),
+    ("人民币百万元", "32,483 31,283 100,668", None),
+])
+def test_mixed_quarter_and_ytd_columns_use_consolidated_ytd_amount(
+    unit: str, values: str, expected: Decimal | None,
+) -> None:
+    header = "2026年7-9月 2025年7-9月 2026年1-9月 2025年1-9月"
+    body = ("合并利润表\n年初至报告期末 变动幅度 变动说明\n项目\n营业收入 999 18% 市场需求增长\n"
+            f"合并利润表\n2026年1-9月\n货币单位：{unit}\n项 目 {header}\n"
+            f"一、营业收入 {values}\n利润表\n2026年1-9月\n货币单位：人民币百万元\n"
+            f"项 目 {header}\n一、营业收入 32,062 30,661 101,643 98,885\n")
+    certifier = FinancialPdfCertifier.__new__(FinancialPdfCertifier)
+    certifier.objects = cast(ObjectStore, SimpleNamespace(get_bytes=lambda _: body.encode()))
+    report = cast(OfficialFinancialReport, SimpleNamespace(pages=[
+        SimpleNamespace(page_id="bank-page", page_number=1, text_object_sha256="official",
+                        extraction_method=PageExtractionMethod.NATIVE_TEXT, ocr_applied=False)
+    ]))
+    matches = certifier._exact_matches(
+        report, _mapping(FinancialFieldCode.REVENUE, FinancialStatementType.INCOME_STATEMENT,
+                         "营业收入"), date(2026, 9, 30), FinancialPeriodType.QUARTERLY,
+    )
+    assert [(m[3], m[4]) for m in matches] == (
+        [(expected, FinancialUnit.MILLION_CNY)] if expected is not None else []
+    )

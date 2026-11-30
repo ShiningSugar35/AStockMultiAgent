@@ -309,6 +309,9 @@ class InvestorRequestEnvelope(StrictModel):
     recommendation_count: Annotated[int, Field(strict=True, gt=0)] | Literal[
         "NEEDS_CLARIFICATION"
     ] | None = Field(default=None, exclude_if=lambda v: v is None)
+    recommendation_minimum_count: Annotated[int, Field(strict=True, ge=0)] | None = Field(
+        default=None, exclude_if=lambda v: v is None,
+    )
     risk_intent: str | None = None
     idempotency_key: str
     conversation_id: str | None = None
@@ -343,6 +346,19 @@ class InvestorRequestEnvelope(StrictModel):
         if holding_context:
             metadata["full_research_holding_context"] = True
         quantity_targets = None if holding_context else recommendation_quantity_targets(text)
+        minimum = raw.get("recommendation_minimum_count")
+        if minimum is not None:
+            target = raw.get("recommendation_count")
+            if (holding_context or type(minimum) is not int or type(target) is not int
+                    or not 0 <= minimum <= target or target <= 0):
+                raise ValueError("recommendation bounds require 0 <= minimum <= positive count")
+            quantity_targets = minimum, target
+            for key, value in (
+                ("recommendation_minimum_actionable", minimum),
+                ("recommendation_target_actionable", target),
+            ):
+                if key in metadata and metadata[key] != value:
+                    raise ValueError("recommendation bounds conflict with frozen metadata")
         if quantity_targets is not None and quantity_targets[1] > 0:
             minimum, target = quantity_targets
             metadata.setdefault("recommendation_minimum_actionable", minimum)
@@ -363,8 +379,9 @@ class InvestorRequestEnvelope(StrictModel):
         if explicit is not None:
             return explicit
         target = self.metadata.get("recommendation_target_actionable")
-        if (type(target) is int and target > 0
-                and self.metadata.get("recommendation_minimum_actionable", target) == target):
+        minimum = self.metadata.get("recommendation_minimum_actionable", target)
+        if (type(target) is int and target > 0 and type(minimum) is int
+                and 0 <= minimum <= target):
             return target
         return None
 

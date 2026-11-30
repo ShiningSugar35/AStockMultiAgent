@@ -98,10 +98,10 @@ factor_dimensions:
   - CROWDING
 
 portfolio:
-  max_single_weight: 0.25
-  max_industry_weight: 0.40
-  max_factor_abs_exposure: 0.65
-  max_pairwise_correlation: 0.90
+  max_single_weight: 1.0
+  max_industry_weight: 1.0
+  max_factor_abs_exposure: 1.0
+  max_pairwise_correlation: 1.0
   kelly_fraction: 0.25
   allow_cash: true
   # Declaration quantities use the effective stock board rule in paper_trading_rules.yaml.

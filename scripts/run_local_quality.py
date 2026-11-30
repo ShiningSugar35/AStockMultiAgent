@@ -335,6 +335,8 @@ def run_quality(
         "owner_pid": os.getpid(),
         "owner_create_time": None,
         "started_at": started_at.isoformat(),
+        "command": command,
+        "timeout_seconds": timeout_seconds,
         "status": "RUNNING",
         "scratch_dir": str(temporary),
         "project_root": str(ROOT.resolve()),

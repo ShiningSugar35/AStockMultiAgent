@@ -3,10 +3,44 @@
 from __future__ import annotations
 
 import re
-from datetime import date
+from datetime import date, datetime
+from hashlib import sha256
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from astock.schemas.web_tools import WebToolRequest
+
+
+def _bounded_fact_text(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    digest = sha256(text.encode()).hexdigest()[:16]
+    # Preserve both the subject and the specific qualifier or question at the end.
+    prefix = (limit - 20) * 2 // 3
+    suffix = limit - prefix - 20
+    return f"{text[:prefix]}…{text[-suffix:]} [{digest}]"
+
+
+def policy_fact_scope(scope: str) -> str:
+    return _bounded_fact_text(" ".join(scope.split()), 240)
+
+
+def policy_public_fact_search(
+    request_id: str, scope: str, missing_fact: str, fresh_after: datetime,
+) -> WebToolRequest:
+    """Project an actionable public gap into the shared Web operation contract."""
+    fact = " ".join(missing_fact.split())
+    if not fact:
+        raise ValueError("policy recovery needs a specific public fact")
+    scope = policy_fact_scope(scope)
+    search_fact = fact if len(fact) <= 150 else f"{fact[:100]}…{fact[-48:]}"
+    return WebToolRequest(
+        request_id=request_id, operation="SEARCH", requested_capability="web.authoritative_fact",
+        evidence_scope=scope, expected_fact=_bounded_fact_text(fact, 1000),
+        query=f"{scope[:80]} {search_fact}",
+        fresh_after=fresh_after,
+    )
 
 
 class EvidenceQuote(BaseModel):
@@ -36,6 +70,28 @@ class PolicyEvent(BaseModel):
         return self
 
 
+class PolicyResponsibility(BaseModel):
+    """Role described by a dated original in this jurisdiction and measure."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    jurisdiction: str = Field(min_length=1)
+    actor: str = Field(min_length=1)
+    source_name: str | None = Field(default=None, min_length=1, exclude_if=lambda v: v is None)
+    responsibility: str = Field(min_length=1)
+    function: Literal[
+        "AUTHORITY", "FUNDING_SOURCE", "BUDGET_ALLOCATION", "DISBURSEMENT",
+        "IMPLEMENTATION", "ELIGIBILITY", "OVERSIGHT",
+    ]
+    source_date: date
+    source: EvidenceQuote
+
+    @model_validator(mode="after")
+    def actor_is_named(self) -> PolicyResponsibility:
+        if (self.source_name or self.actor) not in self.source.excerpt:
+            raise ValueError("responsibility requires a source naming the actor")
+        return self
+
+
 class PolicyMeasure(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     measure: str = Field(min_length=1)
@@ -45,6 +101,9 @@ class PolicyMeasure(BaseModel):
     instrument: Literal["FISCAL", "CREDIT", "REGULATORY", "OTHER"]
     tool: str = Field(min_length=1)
     funding_source: str | None = None
+    responsibilities: tuple[PolicyResponsibility, ...] = Field(
+        default=(), max_length=24, exclude_if=lambda v: not v,
+    )
     stage: Literal[
         "PROPOSED", "ANNOUNCED", "IMPLEMENTING", "DISBURSED", "CASH_RECEIVED", "ENFORCED", "UNKNOWN"
     ]
@@ -64,7 +123,10 @@ class PolicyMeasure(BaseModel):
         return self
 
     def citations(self) -> tuple[EvidenceQuote, ...]:
-        return tuple(event.source for event in self.events) + self.counterevidence
+        return (
+            tuple(event.source for event in self.events)
+            + tuple(role.source for role in self.responsibilities) + self.counterevidence
+        )
 
 
 class ObservedLag(BaseModel):

@@ -98,7 +98,14 @@ def test_root_documents_name_current_sources_and_knowledge_boundaries() -> None:
     # Source identities remain machine-governed rather than copied into retired prose.
     names = {item["display_name"] for item in load_yaml("knowledge_sources.yaml")["sources"]}
     assert names == {"MR Dang", "黄彦臻", "派大星皮皮", "寒武纪的鳄鱼"}
-    assert "SourceItem → ParagraphUnit → ArgumentUnit → SkillCandidate" in agents
-    assert "只有完整 ArgumentUnit" in agents
-    assert "原始" in agents and "不可变" in agents
+    compact_agents = "".join(agents.split())
+    assert "批准材料的媒体/外链主动读取；全作者采集退役" in agents
+    assert "无权威事实反证或明显逻辑错误即ready" in compact_agents
+    assert "去重吸收为自足active方法" in compact_agents
+    assert (
+        "吸收后现有GC删除SourceItem/段落及原始冗余，仅留必要来源定位；禁冗余备份"
+        in compact_agents
+    )
+    assert "原件raw-first入ObjectStore后解析注册" in compact_agents
+    assert "不可变不等于永久保存" in agents
     assert "只保存尚未完成的工作" in plan

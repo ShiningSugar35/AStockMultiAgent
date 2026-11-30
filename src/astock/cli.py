@@ -1181,8 +1181,11 @@ def sync_corporate_actions(
     start: Annotated[str, typer.Option(help="Inclusive YYYY-MM-DD date.")],
     end: Annotated[str, typer.Option(help="Inclusive YYYY-MM-DD date.")],
     live: Annotated[bool, typer.Option("--live")] = False,
+    official_review: Annotated[Path | None, typer.Option(help="Official review JSON.")] = None,
 ) -> None:
-    """Record secondary action hints and deterministic official-document linkage only."""
+    """Publish action hints or reconcile reviewed terms with the full official disclosure index."""
+
+    from astock.market_data.official_actions import OfficialActionReview
 
     paths, state, objects = _services()
     try:
@@ -1191,6 +1194,8 @@ def sync_corporate_actions(
             market,
             date.fromisoformat(start),
             date.fromisoformat(end),
+            official_review=(OfficialActionReview.model_validate_json(official_review.read_bytes())
+                             if official_review else None),
             live=live,
         )
     except (AStockError, OSError, RuntimeError, ValueError) as exc:

@@ -223,16 +223,16 @@ def test_pending_bucket_automatically_stages_three_domain_five_family_sources(
             key=lambda item: item[0].value,
         )
     )
-    assert result.logical_external_call_budget == 12
+    assert result.logical_external_call_budget == 8
     assert len(news.calls) == 2
     assert news.calls[0]["symbol"] == "600519"
     assert news.calls[1]["symbol"] == ""
     assert news.calls[0]["names"] != news.calls[1]["names"]
     assert disclosures.calls == 1
     assert macro.calls == 2
-    assert len(market_calls) == 2
+    assert len(market_calls) == 1
     assert result.request.window is window
-    assert [call[1] for call in market_calls] == [Frequency.D1, Frequency.H1]
+    assert [call[1] for call in market_calls] == [Frequency.D1]
     checkpoint = store.get_scheduled_checkpoint(
         wake_request.binding_id,
         wake_request.schedule_bucket,
@@ -276,7 +276,7 @@ def test_source_preparation_fails_before_network_when_budget_cannot_cover_subjec
         store,
         monkeypatch,
         start=request.requested_at + timedelta(seconds=10),
-        max_external_calls=8,
+        max_external_calls=7,
     )
     with pytest.raises(ValueError, match="external-call budget"):
         service.prepare_pending(request.binding_id, request.schedule_bucket, live=True)
@@ -315,7 +315,7 @@ def test_subject_drift_during_capture_does_not_stage_partial_source_set(
     staged = ScheduledRunRequest.model_validate(checkpoint["request"])
     assert staged.source_coverage_artifact_ids == ()
     assert macro.calls == 2 and len(news.calls) == 2 and disclosures.calls == 1
-    assert len(market_calls) == 2
+    assert len(market_calls) == 1
 
 
 def test_host_nonprice_review_has_zero_market_calls_and_reuses_bucket(
@@ -414,3 +414,37 @@ def test_backdated_holding_replays_first_gap_and_changed_source_scope(tmp_path, 
         policy_families=(("NBS", "A"), ("NBS", "B")),
     )
     assert starts["XSHG:600519"][family.POLICIES] == opened
+
+@pytest.mark.parametrize("optional_budget", [False, True])
+def test_daily_preparation_survives_missing_or_unbudgeted_hourly_context(
+    tmp_path, monkeypatch, optional_budget,
+):
+    store, request = _pending(tmp_path)
+    service, _, _, _, calls = _service(
+        store, monkeypatch, start=request.requested_at + timedelta(seconds=10),
+        max_external_calls=12 if optional_budget else 8,
+    )
+    captured = []
+
+    def market(instrument, frequency, as_of):
+        calls.append(frequency)
+        if frequency is Frequency.H1:
+            raise OSError("optional hourly endpoint unavailable")
+        return f"daily:{instrument}"
+
+    monkeypatch.setattr(service, "market_capture", market)
+    monkeypatch.setattr(
+        service.audit, "register",
+        lambda audit_request: (
+            captured.append(audit_request) or f"daily-report:{audit_request.domain.value}"
+        ),
+    )
+    result = service.prepare_pending(
+        request.binding_id, request.schedule_bucket, live=True, hourly_context=True,
+    )
+    assert calls == ([Frequency.D1, Frequency.H1] if optional_budget else [Frequency.D1])
+    assert all(item.market_references == ("daily:XSHG:600519",) for item in captured)
+    assert result.request.source_coverage_artifact_ids
+    assert store.get_scheduled_checkpoint(
+        request.binding_id, request.schedule_bucket,
+    )["status"] == "READY"

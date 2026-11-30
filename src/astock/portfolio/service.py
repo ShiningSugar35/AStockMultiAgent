@@ -48,7 +48,12 @@ from astock.schemas.portfolio import (
     PortfolioHoldingInput,
     PortfolioRiskMetrics,
 )
-from astock.schemas.reference_data import ReferenceCoverageStatus, ReferenceDatasetKind
+from astock.schemas.reference_data import (
+    CorporateActionStatus,
+    DatasetReleaseManifest,
+    ReferenceCoverageStatus,
+    ReferenceDatasetKind,
+)
 from astock.schemas.research_runtime import ClassifiedTradeProtocol, TradingClassificationRelease
 
 _SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -275,15 +280,17 @@ class PortfolioService:
         histories: list[_History] = []
         try:
             for company_id, market, _ in admitted:
-                history = self._history(
-                    company_id,
-                    market,
-                    as_of=request.as_of,
-                    lookback_sessions=request.lookback_sessions,
-                    minimum_sessions=request.minimum_common_sessions,
-                    live=False,
-                    allow_live_capture=False,
-                )
+                try:
+                    history = self._history(
+                        company_id, market, as_of=request.as_of,
+                        lookback_sessions=request.lookback_sessions,
+                        minimum_sessions=request.minimum_common_sessions,
+                        live=False, allow_live_capture=False,
+                    )
+                except (PolicyError, ValueError) as exc:
+                    rejected.append(company_id)
+                    warnings.add(f"{company_id}:{self._reason_code(exc)}")
+                    continue
                 histories.append(history)
                 source_ids.append(f"market-reference:{history.release_id}")
                 source_hashes.append(history.release_object_hash)
@@ -294,6 +301,9 @@ class PortfolioService:
                     source_ids.append(f"market-reference:{history.corporate_action_release_id}")
                     source_hashes.append(history.corporate_action_release_object_hash)
                 warnings.update(history.research_series_warning_codes)
+            admitted = [item for item in admitted if item[0] not in rejected]
+            if len(admitted) < 2:
+                raise ValueError("fewer than two candidates have verified return histories")
             benchmark = self._history(
                 request.benchmark_symbol,
                 request.benchmark_market,
@@ -322,11 +332,9 @@ class PortfolioService:
                 float(self.committee_rules.max_total_exposure),
                 len(admitted) * float(self.committee_rules.max_single_position),
             )
-            # Current corporate-action captures establish only applied known
-            # actions, not exhaustive historical vintages. Preserve that limit.
             return_basis: ReturnBasis = (
-                "PARTIAL_GROSS_TOTAL_RETURN"
-                if any(item.corporate_action_release_id for item in histories)
+                "VERIFIED_GROSS_TOTAL_RETURN"
+                if all(item.corporate_action_release_id for item in histories)
                 else "PRICE_ONLY"
             )
             proposals = self._proposals(
@@ -596,24 +604,32 @@ class PortfolioService:
                 as_of=cutoff,
             )
             if action_release is None:
-                research_warnings.add("CORPORATE_ACTION_RELEASE_UNAVAILABLE_FOR_TOTAL_RETURN")
-            else:
-                corporate_action_release_id = str(action_release["release_id"])
-                corporate_action_release_hash = str(action_release["artifact_object_hash"])
-                if not self.objects.verify(corporate_action_release_hash):
-                    raise ValueError("corporate-action reference release object is unavailable")
-                actions = self.verifier.corporate_actions(
-                    market,
-                    corporate_action_release_id,
-                    visible_at=cutoff,
-                )
-                total_return = build_total_return_research_series(
-                    closes,
-                    actions,
-                    as_of=cutoff,
-                )
-                research_closes = total_return.closes_by_date
-                research_warnings.update(total_return.warning_codes)
+                raise ValueError("corporate-action release unavailable for total-return risk")
+            corporate_action_release_id = str(action_release["release_id"])
+            corporate_action_release_hash = str(action_release["artifact_object_hash"])
+            if not self.objects.verify(corporate_action_release_hash):
+                raise ValueError("corporate-action release object is unavailable")
+            manifest = DatasetReleaseManifest.model_validate_json(
+                self.objects.get_bytes(corporate_action_release_hash)
+            )
+            coverage = manifest.coverage
+            if (coverage.requested_start is None or coverage.requested_end is None
+                    or coverage.requested_start > bars[0].session_date
+                    or coverage.requested_end < bars[-1].session_date):
+                raise ValueError("corporate-action release does not cover observed return window")
+            actions = self.verifier.corporate_actions(
+                market, corporate_action_release_id, visible_at=cutoff,
+            )
+            if any(item.status is not CorporateActionStatus.TERMS_VERIFIED or item.ex_date is None
+                   for item in actions):
+                raise ValueError("corporate-action release lacks verified effective terms")
+            if any(bars[0].session_date < item.ex_date <= bars[-1].session_date
+                   and item.ex_date.isoformat() not in closes for item in actions if item.ex_date):
+                raise ValueError("corporate-action ex date has no verified trading close")
+            total_return = build_total_return_research_series(closes, actions, as_of=cutoff)
+            if total_return.warning_codes:
+                raise ValueError("gross total-return series lacks verified terms")
+            research_closes = total_return.closes_by_date
         return _History(
             company_id=company_id,
             market=market,

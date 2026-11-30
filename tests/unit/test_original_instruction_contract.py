@@ -89,27 +89,29 @@ def test_release_closeout_workflow_is_machine_enforced() -> None:
     plan = (PROJECT_ROOT / "开发计划.md").read_text(encoding="utf-8")
     acceptance = (PROJECT_ROOT / "进度验收.md").read_text(encoding="utf-8")
     for required in (
-        "发布后文档归档与终局核验是强制阶段",
-        "开发计划零残留规则",
-        "发布后 docs-only closeout commit",
+        "产品release须发布后文档归档、计划零残留和终局核验，再docs-only closeout",
         "tag commit == release baseline commit",
         "origin/main == closeout commit",
-        "不得再要求发布后 `HEAD == tag commit`",
-        "才允许调用 `long_run_complete`",
+        "不要求发布后HEAD==tag",
+        "最终Review后才long_run_complete",
         "无 GitHub Release / 纯文档流程任务不得形成自引用提交循环",
         "一次 final closeout commit/push 即可",
-        "代码卫生与临时清理硬门",
-        "L0 文档/流程/注释",
-        "禁止为 L0/L1 机械跑全仓 pytest",
+        "维护修复默认 owned-change commit/push，不自动 tag/Release",
+        "卫生/清理：唯一现行实现",
+        "临时放.scratchpad/<任务>",
+        "L0文档跑合同/diff",
+        "不为L0/L1机械全跑",
     ):
         assert required in agents
     assert "本文件只保存尚未完成的工作" in plan
     assert "独立长期运行/数据义务" not in plan
     # Runtime enablement boundaries are owned by AGENTS, not duplicated as plan items.
-    assert "不是永久开发 backlog" in agents
-    assert "进度验收.md" in agents
+    assert "外部资格是enablement" in agents
+    assert "计划只留未完项" in agents
+    assert "验收仅最近任务" in agents
     assert "验收报告.md" not in agents
     assert "v0.2.0 最终正式发布仍必须" not in acceptance
+    assert "本次结论" in acceptance
     assert "验证结果" in acceptance
 
 

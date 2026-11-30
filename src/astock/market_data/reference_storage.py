@@ -189,8 +189,7 @@ class ReferenceParquetStore:
                     "record_json": canonical_json_bytes(payload),
                 }
             )
-        # EMPTY batches are deliberately not published as canonical releases.
-        if not rows:
+        if not rows and not batch.coverage.official_action_review_snapshot_id:
             raise ValueError("Cannot persist an empty reference batch")
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")

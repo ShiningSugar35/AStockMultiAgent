@@ -19,6 +19,10 @@ from astock.investor_orchestration.closure import (
     InvestmentRequestClosurePolicy,
     InvestmentRequestNotTerminalError,
 )
+from astock.investor_orchestration.domain_contracts import (
+    is_current_allocation_research,
+    uses_current_research_evidence,
+)
 from astock.investor_orchestration.full_research_assembly import FullResearchReceiptAssembler
 from astock.investor_orchestration.gateway import InvestorAnswerGateway
 from astock.investor_orchestration.models import (
@@ -36,6 +40,7 @@ from astock.investor_orchestration.recommendation_fulfillment import (
 )
 from astock.investor_orchestration.store import InvestorOrchestrationStore
 from astock.investor_orchestration.subjects import ResearchSubjectRegistryService
+from astock.investor_orchestration.utils import utc_now
 from astock.schemas.research_continuation import (
     CurrentResearchContinuation,
     PublicRecoveryCoverage,
@@ -122,6 +127,9 @@ class InvestorOrchestrationService:
             raise ValueError("historical mode cannot use CURRENT registered execution")
         if set(artifacts) & set(self._built_in_handlers()):
             raise ValueError("registered inputs cannot override a built-in safety boundary")
+        if uses_current_research_evidence(request) or request.decision_time is not None:
+            preflight, plan, coverage = self.execute_registered(request, artifacts=artifacts)
+            return CurrentRegisteredExecution(request, request, preflight, plan, coverage)
         input_ids = tuple(sorted({identifier for ids in artifacts.values() for identifier in ids}))
         decision = self.freeze_current_request(request, artifact_ids=input_ids)
         preflight, plan, coverage = self.execute_registered_inputs(decision, artifacts)
@@ -289,7 +297,12 @@ class InvestorOrchestrationService:
             DecisionFreezeService(self.store).verify(request)
         self._freeze_investment_expectation(request)
         self._bind_original_request(request)
-        preflight = self.preflight_service.build(request)
+        preflight = (
+            self.store.get_preflight_for_request(request.request_id)
+            if is_current_allocation_research(request) else None
+        )
+        if preflight is None:
+            preflight = self.preflight_service.build(request)
         plan = self.planner.plan(
             request,
             preflight,
@@ -456,11 +469,19 @@ class InvestorOrchestrationService:
             ),
         }
 
-    @staticmethod
     def _market_regime_handler(
-        _request: InvestorRequestEnvelope,
+        self,
+        request: InvestorRequestEnvelope,
         preflight: InvestorSessionPreflightReceipt,
     ) -> CapabilityExecutionResult:
+        if uses_current_research_evidence(request, "MARKET_REGIME"):
+            observed_at = utc_now()
+            snapshot = self.store.latest_valid_regime(observed_at)
+            if snapshot is None or snapshot.expires_at <= observed_at:
+                return CapabilityExecutionResult(degraded_reason="NO_VALID_MARKET_REGIME_SNAPSHOT")
+            return CapabilityExecutionResult(
+                artifact_ids=(snapshot.snapshot_id,), source_revision=snapshot.feature_snapshot_id,
+            )
         if not preflight.regime.available or preflight.regime.snapshot_id is None:
             return CapabilityExecutionResult(
                 degraded_reason=preflight.regime.reason or "REGIME_UNAVAILABLE"

@@ -215,6 +215,31 @@ def test_correct_lineage_does_not_authorize_changed_public_fields(
     assert "88888888" not in answer.model_dump_json()
 
 
+def test_verified_inputs_do_not_authorize_a_caller_supplied_evidence_clock(
+    environment, projection_class
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from astock.investor_orchestration.output_validation import RegisteredOutputVerifier
+
+    _, preflight, _, coverage, _, _ = good_run(environment)
+    projector = projection_class(RegisteredOutputVerifier(environment.store))
+    artifact_id, verified = projector.freeze(preflight, coverage)
+    record = environment.state.artifact_record(artifact_id)
+    assert record is not None
+    gateway = InvestorAnswerGateway(environment.store)
+    for clock, message in (
+        (preflight.as_of + timedelta(microseconds=1), "later than the frozen decision time"),
+        (datetime.now(UTC) + timedelta(days=1), "in the future"),
+    ):
+        forged = verified.model_copy(update={"evidence_as_of": clock})
+        forged_id = registered(environment, forged, inputs=record["input_hashes"])
+        with pytest.raises(ValueError, match=message):
+            gateway.render(
+                forged, preflight=preflight, coverage=coverage, draft_artifact_id=forged_id
+            )
+
+
 def test_generated_projection_survives_json_roundtrip_and_is_idempotent(
     environment, projection_class
 ) -> None:

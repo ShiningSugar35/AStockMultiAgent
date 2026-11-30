@@ -227,6 +227,7 @@ def _register_financial_pack(
     *,
     artifact_id: str,
     complete: bool,
+    company_id: str,
 ) -> None:
     gaps = []
     if not complete:
@@ -247,7 +248,7 @@ def _register_financial_pack(
         coverage_status=(
             FinancialCoverageStatus.COMPLETE if complete else FinancialCoverageStatus.PARTIAL
         ),
-        company_id="600000",
+        company_id=company_id,
         as_of=NOW,
         industry_profile=FinancialIndustryProfile.GENERAL_INDUSTRIAL,
         periods=[],
@@ -638,7 +639,9 @@ def _typed_role_member_ids(
             component=quality,
         )
         pack_id = f"FinancialIntegrityEvidencePack:test-member:{plan_id}:{task_id}"
-        _register_financial_pack(state, objects, artifact_id=pack_id, complete=formal)
+        _register_financial_pack(
+            state, objects, artifact_id=pack_id, complete=formal, company_id=instrument,
+        )
         return sorted([pack_id, quality_id])
 
     if task.role is ResearchTaskRole.GOVERNANCE:
@@ -914,11 +917,50 @@ def test_full_market_plan_has_team_roles_and_hard_order(tmp_path: Path) -> None:
     assert by_id["bull-case"].stage == by_id["bear-case"].stage
     assert by_id["bull-case"].independent_context_required
     assert by_id["bear-case"].independent_context_required
+    governance = by_id["company-governance"]
+    assert governance.role is ResearchTaskRole.GOVERNANCE
+    assert governance.output_contract == "GovernanceAssessmentSet"
+    assert governance.readiness_checks == ["GOVERNANCE_QUALITY"]
+    assert governance.dependencies == ["sector-comparison"]
+    assert governance.fanout_key == "candidate_shortlist"
+    assert governance.required_for_recommendation
+    for task_id in ("bull-case", "bear-case"):
+        assert "company-governance" in by_id[task_id].dependencies
+    mapped_checks = {check for task in plan.tasks for check in task.readiness_checks}
+    assert mapped_checks == set(service.policy.required_checks) - {"TEAM_DAG_COMPLETE"}
     assert set(by_id["independent-review"].dependencies) == {"bear-case", "bull-case"}
     assert by_id["committee"].dependencies == ["independent-review", "quant-factor"]
     assert by_id["portfolio-construction"].dependencies == ["committee"]
     assert by_id["recommendation-gate"].role is ResearchTaskRole.RECOMMENDATION_GATE
     assert not by_id["recommendation-gate"].required_for_recommendation
+
+
+@pytest.mark.parametrize("task_id", ["bull-case", "bear-case"])
+def test_full_market_debate_waits_for_governance(tmp_path: Path, task_id: str) -> None:
+    service, state, objects = _service(tmp_path)
+    plan = service.create_full_market_plan(as_of=NOW)
+    for task in plan.tasks:
+        if task.stage >= 6:
+            break
+        if task.task_id != "company-governance":
+            _complete_task(service, state, objects, plan_id=plan.plan_id, task_id=task.task_id)
+
+    with pytest.raises(ValueError, match="before all dependencies are complete"):
+        _complete_task(
+            service, state, objects, plan_id=plan.plan_id, task_id=task_id,
+            context_id=f"independent:{task_id}",
+        )
+    assert state.get_checkpoint("research-team-task", f"{plan.plan_id}:{task_id}") is None
+
+    _complete_task(
+        service, state, objects, plan_id=plan.plan_id, task_id="company-governance",
+    )
+    _complete_task(
+        service, state, objects, plan_id=plan.plan_id, task_id=task_id,
+        context_id=f"independent:{task_id}",
+    )
+    checkpoint = state.get_checkpoint("research-team-task", f"{plan.plan_id}:{task_id}")
+    assert checkpoint is not None and checkpoint["status"] == "COMPLETE"
 
 
 def test_company_plan_requires_resolved_acquisition_and_binds_lineage(tmp_path: Path) -> None:
@@ -1200,6 +1242,77 @@ def test_partial_universe_cannot_gain_formal_recommendation_authority(tmp_path: 
     assert not report.full_research_input_ready
     assert "UNIVERSE_COVERAGE" in report.missing_or_failed_checks
     assert "TEAM_DAG_COMPLETE" in report.passed_checks
+
+
+def test_issuer_bound_accounting_review_preserves_partial_and_rejects_bad_lineage(
+    tmp_path: Path,
+) -> None:
+    from astock.schemas.financial import VerifiedFinancialNumber
+    from astock.schemas.institutional_research import QualitativeResearchBasis
+
+    service, state, objects = _service(tmp_path)
+    plan = service.create_full_market_plan(as_of=NOW)
+    members = _typed_role_member_ids(
+        service, state, objects, plan_id=plan.plan_id,
+        task_id="company-financial-integrity", formal=True,
+    )
+    assert members is not None
+    quality_id = next(key for key in members if key.startswith("FinancialQualityAssessment:"))
+    pack_id = next(key for key in members if key.startswith("FinancialIntegrityEvidencePack:"))
+    def raw(key: str) -> bytes:
+        record = state.artifact_record(key)
+        assert record is not None
+        return objects.get_bytes(record["object_hash"])
+    quality = FinancialQualityAssessment.model_validate_json(raw(quality_id))
+    evidence_id = quality.evidence_ids[0]
+    ev = EvidenceRepository(state).get_evidence(evidence_id)
+    assert ev is not None
+    basis = QualitativeResearchBasis(
+        method="inspect the report", rationale="opening and closing balances reconcile",
+        quantitative_limitations=("FX line is blank",), risks=("cash conversion",),
+        invalidation_conditions=("restatement",), evidence_ids=(evidence_id,),
+    )
+    assessment = quality.model_copy(update={
+        "reviewed_gap_ids": ("gap:fx",), "qualitative_basis": basis,
+    })
+    gap = FinancialEvidenceGap(
+        gap_id="gap:fx", gap_type=FinancialGapType.MISSING_FACT, detail_code="EXCHANGE_EFFECT",
+        field_codes=[FinancialFieldCode.EXCHANGE_EFFECT],
+    )
+    numbers = [
+        VerifiedFinancialNumber.model_validate({
+            "field_code": field, "statement_type": table, "period_end": NOW.date(),
+            "period_type": "QUARTERLY", "value_cny": 1, "reporting_quantum_cny": 1,
+            "fact_ids": [field], "source_snapshot_ids": [ev.snapshot_id],
+            "evidence_ids": [evidence_id],
+        }) for field, table in (
+            ("TOTAL_ASSETS", "BALANCE_SHEET"), ("TOTAL_LIABILITIES", "BALANCE_SHEET"),
+            ("TOTAL_EQUITY", "BALANCE_SHEET"), ("NET_PROFIT_INCOME", "INCOME_STATEMENT"),
+            ("REVENUE", "INCOME_STATEMENT"), ("NET_CASH_OPERATING", "CASH_FLOW_STATEMENT"),
+        )
+    ]
+    pack = FinancialIntegrityEvidencePack.model_validate_json(raw(pack_id)).model_copy(update={
+        "status": RunStatus.NEEDS_INFO, "coverage_status": FinancialCoverageStatus.PARTIAL,
+        "evidence_gaps": [gap], "source_snapshot_ids": [ev.snapshot_id],
+        "verified_numbers": numbers,
+    })
+    assert service.reviewed_financial_member(pack, assessment, {evidence_id})
+    assert pack.coverage_status is FinancialCoverageStatus.PARTIAL
+    for invalid in (
+        quality, assessment.model_copy(update={"instrument_id": "000001"}),
+        assessment.model_copy(update={"reviewed_gap_ids": ("other",)}),
+        assessment.model_copy(update={"critical_veto": True, "critical_veto_reasons": ("veto",)}),
+    ):
+        assert not service.reviewed_financial_member(pack, invalid, {evidence_id})
+    assert not service.reviewed_financial_member(pack, assessment, set())
+    assert not service.reviewed_financial_member(
+        pack.model_copy(update={"verified_numbers": []}), assessment, {evidence_id},
+    )
+    assert not service.reviewed_financial_member(
+        pack.model_copy(update={"evidence_gaps": [gap.model_copy(update={
+            "gap_type": FinancialGapType.CONFLICTING_VALUES,
+        })]}), assessment, {evidence_id},
+    )
 
 
 def test_partial_financial_pack_cannot_open_precise_valuation_or_recommendation(

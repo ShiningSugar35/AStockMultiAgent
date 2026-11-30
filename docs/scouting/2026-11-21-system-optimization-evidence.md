@@ -11,7 +11,7 @@
 
 原意见共 **66 个唯一显式 URL**，按首次出现顺序编号 S01–S66。下表逐一登记；重复出现的同一 URL 只计算一次。r.jina.ai 是带目标 URL 的模板，不能假装已经抓取某个目标；腾讯文档权限表只加载 UI/标签，未读到权限单元格。其他公开文章、论文/仓库已实际检索原文，并按需要进一步读取许可证、官方 API 文档或上游 issue。未向用户账户发起 live/收费请求，未读取或输出 `.env`。
 
-决策定义：ADAPT_PATTERN 为借局部方法并复用现有架构；SHADOW_EXPERIMENT 为可关闭、固定样本、不得自行晋级的试验；WATCH 为资料/备选；REJECT 为拒绝对应重复或不适配接法，不代表否定整个上游项目。表中列明已经观察到的关键许可/维护约束；未采用代码的参考项目不因此获得任何代码或数据使用授权。任何将来安装/复制必须固定 tag/commit/版本、核具体目录/模型/数据许可、依赖树、Python3.12/Windows兼容、撤回路径。动态 main 页面的状态仅是本日快照。
+决策定义：ADAPT_PATTERN 为已借鉴并落入现有架构的方法；ADOPT 为已使用的实现；REJECT 为不采用并从开发候选中删除。开发不保留观察项或无期限试验，外部运行资格另由现役目录和报告表达。表中列明已经观察到的关键许可/维护约束；未采用代码的参考项目不因此获得任何代码或数据使用授权。任何将来安装/复制必须固定 tag/commit/版本、核具体目录/模型/数据许可、依赖树、Python3.12/Windows兼容、撤回路径。动态 main 页面的状态仅是本日快照。
 
 技术判断优先官方仓库、供应商文档和论文原文；README 的效果宣传、星数与检出率不能转成项目验证结果。以下事实与建议分列，建议属于本项目的适配判断。所有方案在当前 ObjectStore/Parquet/DuckDB/SQLite、provider router、发布与账本边界上落地；不恢复已退役社区采集或 Kronos，不引第二状态/事实系统。
 
@@ -24,13 +24,13 @@
 | S03 [AGENTS开放约定](https://github.com/agentsmd/agents.md) | 公开规范说明文件约定；不是Codex默认32KiB的实现依据。 | `ADAPT_PATTERN` | 兼容开放格式，宿主加载规则另核。WP-69 |
 | S04 [OpenAI Codex](https://github.com/openai/codex) | 公开仓库与官方指令文档可查；32KiB为默认聚合预算，当前用户有效配置未核。 | `ADAPT_PATTERN` | 只读诊断cwd/有效配置/实际载入链；不宣称本次已截断。WP-69 |
 | S05 [Context engineering](https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents) | 官方2025-09-29文章：按需检索、压缩、持久状态；未支撑原文所有80%数字。 | `ADAPT_PATTERN` | 相关片段/投影入上下文，原件和引用留现有存储。WP-69/71 |
-| S06 [When to fold subagents](https://claude.com/resources/articles/building-agents-when-to-fold-subagents-into-your-main-agent-loop) | 2026-10-22文章；约2倍提速是一个客户案例，仍认可并行、独立验证和隔离。 | `SHADOW_EXPERIMENT` | 只折叠实测耦合节点；不以Skills数替代调用数。WP-68/69 |
+| S06 [When to fold subagents](https://claude.com/resources/articles/building-agents-when-to-fold-subagents-into-your-main-agent-loop) | 2026-10-22文章；约2倍提速是一个客户案例，仍认可并行、独立验证和隔离。 | `ADAPT_PATTERN` | 现役 DAG 按变化的 wave 共读状态、增量 Specialist 与独立多空上下文控制调用；不另建 subagent runtime。 |
 | S07 [single-agent-loop-kit](https://github.com/anthropics/single-agent-loop-kit) | 官方README标明参考实现、不维护/不接受贡献；要求逐步折叠并比较评测。 | `ADAPT_PATTERN` | 借实验清单；REJECT生产运行依赖。WP-69 |
 | S08 [Anthropic Skills](https://github.com/anthropics/skills) | 渐进式披露示例真实；目录许可证不同，部分文档技能为source-available，不能视作全库同一授权。 | `ADAPT_PATTERN` | metadata常驻、正文按需；具体代码复制前逐目录核许可。WP-69 |
 | S09 [Effective harnesses](https://www.anthropic.com/engineering/effective-harnesses-for-long-running-agents) | 初始化、增量任务、持久进展与实际验证；JSON扩展名不提供防篡改能力。 | `ADAPT_PATTERN` | 现有WP/receipt记录输入hash、owner、输出与验收。WP-68/70 |
 | S10 [Harness design for apps](https://www.anthropic.com/engineering/harness-design-long-running-apps) | 2026-03-24文章：生成/评估分工及结构化交接，评估器需校准实际失败。 | `ADAPT_PATTERN` | 开发验收/研究质量分别验证，不每步加通用LLM Gate。WP-68/70 |
 | S11 [Spec Kit](https://github.com/github/spec-kit) | spec→plan→tasks可借；官方也区别小修无需完整流程。 | `ADAPT_PATTERN` | 使用现有工作包表达规格；REJECT全量流程迁移。WP-70 |
-| S12 [Tach](https://github.com/gauge-sh/tach) | 原URL重定向tach-org/tach；支持Python模块边界，远端web图可能传配置。 | `WATCH` | 与import-linter择一dev-only，本地运行。WP-70 |
+| S12 [Tach](https://github.com/gauge-sh/tach) | 原URL重定向tach-org/tach；支持Python模块边界，远端web图可能传配置。 | `REJECT` | 采用现役 import-linter；Tach 不引入，无重复模块边界工具。 |
 | S13 [import-linter](https://github.com/seddonym/import-linter) | 原URL重定向import-linter/import-linter；分层、禁止、独立性静态合同。 | `ADAPT_PATTERN` | 优先小范围边界契约；静态import不等于运行期写权限。WP-70 |
 | S14 [Vulture](https://github.com/jendrikseipp/vulture) | 未用代码检测带置信度/allowlist；动态注册与反射可能误报。 | `ADAPT_PATTERN` | advisory+实际调用/注册核对，不自动删除。WP-70 |
 | S15 [Ruff](https://github.com/astral-sh/ruff) | 现有项目已用E/F/I/UP/B，尚未启C901；工具支持复杂度规则。 | `ADAPT_PATTERN` | 仅渐进约束新增/修改函数，不以分数代替语义正确。WP-70 |
@@ -39,11 +39,11 @@
 | S18 [OpenBB](https://github.com/OpenBB-finance/OpenBB) | 原URL重定向openbq-org/OpenBB；当前仓库声明Apache-2.0；TET已在v4开发文档核实，不能混称所有代际。 | `ADAPT_PATTERN` | 借query→raw→normalized窄合同；不安装整个平台或第二router。WP-72 |
 | S19 [TradingAgents](https://github.com/TauricResearch/TradingAgents) | 当前代码说明包含并行、持久恢复与时序修复，不能仍概括为纯串行。 | `ADAPT_PATTERN` | 证据驱动独立多空/有限争议，检查来源独立性。WP-65 |
 | S20 [ai-hedge-fund](https://github.com/virattt/ai-hedge-fund) | 当前已演进到aihf、paper ledger/审批/回测，固定19名人描述过时；不保证A股适配。 | `ADAPT_PATTERN` | 只借扇出/聚合与实验mandate；拒绝名人投票/第二账本。WP-69/65 |
-| S21 [RD-Agent](https://github.com/microsoft/RD-Agent) | 离线假设、代码、实验反馈闭环；并非低延迟投研问答所需框架。 | `SHADOW_EXPERIMENT` | 在现有离线试验和预算内验证；禁止自行改生产规则。WP-63/74 |
+| S21 [RD-Agent](https://github.com/microsoft/RD-Agent) | 离线假设、代码、实验反馈闭环；并非低延迟投研问答所需框架。 | `ADAPT_PATTERN` | 把假设、代码、实验与反馈绑定到既有离线试验记录和预算；不引入 RD-Agent 执行框架。 |
 | S22 [Multi-agent research system](https://www.anthropic.com/engineering/multi-agent-research-system) | 官方广度并行、上下文压缩和工具恢复实践；没有金融“仅四个硬阻断”定律。 | `ADAPT_PATTERN` | 失败成typed gap，依赖分支隔离，研究/执行资格分别判断。WP-71 |
-| S23 [DBOS Python](https://github.com/dbos-inc/dbos-transact-py) | DBOS官方编程指南支持SQLite，README偏Postgres不代表不支持；持久步骤不能保证任意外部副作用exactly-once。 | `WATCH` | 借未知完成状态协调；现有SQLite DAG无需迁移。WP-71 |
-| S24 [PydanticAI](https://github.com/pydantic/pydantic-ai) | 类型化AI运行与评测框架；已有Pydantic模型不构成引入新执行器的理由。 | `WATCH` | 只有明确执行器缺口才窄adapter实验；目前不新增。WP-71 |
-| S25 [LangGraph](https://github.com/langchain-ai/langgraph) | checkpoint/线程状态/长期记忆各异；replay需处理副作用和幂等，不保存全部进程推理状态。 | `WATCH` | 借恢复合同，保留当前runtime/状态库。WP-71 |
+| S23 [DBOS Python](https://github.com/dbos-inc/dbos-transact-py) | DBOS官方编程指南支持SQLite，README偏Postgres不代表不支持；持久步骤不能保证任意外部副作用exactly-once。 | `ADAPT_PATTERN` | 现役 SQLite DAG/operation receipt 处理未知完成态与幂等恢复；不迁移 DBOS。 |
+| S24 [PydanticAI](https://github.com/pydantic/pydantic-ai) | 类型化AI运行与评测框架；已有Pydantic模型不构成引入新执行器的理由。 | `REJECT` | 已有类型合同和执行器；PydanticAI 不引入。 |
+| S25 [LangGraph](https://github.com/langchain-ai/langgraph) | checkpoint/线程状态/长期记忆各异；replay需处理副作用和幂等，不保存全部进程推理状态。 | `ADAPT_PATTERN` | 现役 continuation/checkpoint 复用恢复与副作用隔离思路；不另建 LangGraph runtime。 |
 | S26 [stamina](https://github.com/hynek/stamina) | 基于Tenacity的重试封装，带抖动/观测；与本项目已有重试重叠。 | `REJECT` | 不叠加；未来确需替换同层才重评。WP-71 |
 | S27 [Tenacity](https://github.com/jd/tenacity) | 支持有界配置；裸retry默认并非有等待且有界。 | `REJECT` | 不再包一层，使用现有HTTP/任务共享预算。WP-71 |
 | S28 [pybreaker](https://github.com/danielfm/pybreaker) | 断路器库；本项目已有source+capability持久状态与half-open单探针。 | `REJECT` | 保留现有熔断，不硬改冷却为60秒。WP-71 |
@@ -53,38 +53,38 @@
 | S32 [Unslop](https://github.com/asavvin-pixel/unslop) | 英文结构风格工具，引用StoryScope；原研究为小说文本，不是中文投研报告。 | `ADAPT_PATTERN` | 借结构检查，效果只作迁移假设，不新增通用润色服务。WP-77 |
 | S33 [Wikipedia AI写作迹象](https://en.wikipedia.org/wiki/Wikipedia:Signs_of_AI_writing) | 社区编辑规范，可说明自身写作原则；不是投资质量量表或可靠AI身份判别器。 | `ADAPT_PATTERN` | 删除空话而保留事实、不确定性和有用结构。WP-77 |
 | S34 [SEC Plain English](https://www.sec.gov/pdf/handbook.pdf) | 1998官方手册，Buffett序言，非“百年指南”；简明金融说明不等于删除风险条件。 | `ADAPT_PATTERN` | 自然语言、主动表达和清晰数字对照。WP-77 |
-| S35 [Jina Reader URL模板](https://r.jina.ai/) | 原文是https://r.jina.ai/<URL>，登记此根端点；按Reader官方说明核对用途，未代入用户URL执行抓取。 | `SHADOW_EXPERIMENT` | 公开页面兜底，保留原文；不传私密文件/内网站点。WP-73 |
+| S35 [Jina Reader URL模板](https://r.jina.ai/) | 原文是https://r.jina.ai/<URL>，登记此根端点；按Reader官方说明核对用途，未代入用户URL执行抓取。 | `ADAPT_PATTERN` | 现有 Web 路由按公开页面缺口使用宿主可用读取能力，保留原始来源；不新建托管Reader依赖。 |
 | S36 [Tushare Pro](https://tushare.pro/) | 主页及官方权限/财务文档可读；数据服务权益与客户端许可分离，分钟等另有独立权限。 | `ADAPT_PATTERN` | 优先已购权益，按endpoint探测，不猜用户积分。WP-72 |
 | S37 [Ralph原始实践](https://ghuntley.com/ralph/) | 编码循环依赖文件状态/反馈；不证明投研应无限运行或所有渠道必搜。 | `ADAPT_PATTERN` | 取进展/完成验证，拒绝无限循环和DONE字符串凭证。WP-71 |
 | S38 [Claude Code](https://github.com/anthropics/claude-code) | 宿主插件/Stop hook可查；不代表Codex/ChatGPT有完全相同hook，Windows兼容需验证。 | `ADAPT_PATTERN` | Python closure为权威，宿主hook可选；不依赖.sh统一控制。WP-71 |
 | S39 [open-ralph-wiggum](https://github.com/Th0rgal/open-ralph-wiggum) | 多CLI外层循环、有迭代限制；不是金融语义调度器。 | `ADAPT_PATTERN` | 借有界外层判断，拒绝第二owner/daemon/Bun loop。WP-71 |
 | S40 [ralph-loop-agent](https://github.com/vercel-labs/ralph-loop-agent) | 实验性JS AI SDK项目，verifyCompletion与轮数/token/cost预算。 | `ADAPT_PATTERN` | 完成证据与预算分开；不引入Python系统依赖。WP-71 |
-| S41 [awesome-ralph](https://github.com/snwfdhmp/awesome-ralph) | 社区资源列表，非效果实验或可靠性保证。 | `WATCH` | 仅资料发现，不纳入生产选型分数。WP-71 |
+| S41 [awesome-ralph](https://github.com/snwfdhmp/awesome-ralph) | 社区资源列表，非效果实验或可靠性保证。 | `REJECT` | 资源列表已用于发现来源，不作为运行依赖或开发候选保留。 |
 | S42 [Open Deep Research](https://github.com/langchain-ai/open_deep_research) | 研究拆分/搜索/压缩/综合流程，带LangGraph/server相关栈。 | `ADAPT_PATTERN` | 借查询计划/矛盾驱动追问，不迁移整个服务。WP-71/73 |
-| S43 [DeerFlow](https://github.com/bytedance/deer-flow) | 当前2.0为重写的super-agent harness，原研究版本在1.x。 | `WATCH` | 只借task packet/隔离模式，试验必须指明代际与固定版本。WP-71 |
-| S44 [Mootdx](https://github.com/mootdx/mootdx) | TDX客户端；MIT标识同时有学习/非商业用途说明，适用解释需核；无永不封IP或行情SLA。 | `SHADOW_EXPERIMENT` | quote/bars60m/bars5m/financial分别测，不直接主源。WP-72 |
+| S43 [DeerFlow](https://github.com/bytedance/deer-flow) | 当前2.0为重写的super-agent harness，原研究版本在1.x。 | `ADAPT_PATTERN` | 任务包、上下文隔离和有界子任务落在现役 ResearchTeam DAG；不引入第二套 DeerFlow harness。 |
+| S44 [Mootdx](https://github.com/mootdx/mootdx) | TDX客户端；MIT标识同时有学习/非商业用途说明，适用解释需核；无永不封IP或行情SLA。 | `REJECT` | 现役行情主备源已覆盖本轮需求；不新增 TDX/Mootdx 路由。 |
 | S45 [AData](https://github.com/1nchaos/adata) | Apache-2.0；公开网页多源封装，本身也面临访问限制。 | `ADAPT_PATTERN` | 借字段/端点映射；不整体叠加自动fallback。WP-72 |
 | S46 [AKShare](https://github.com/akfamily/akshare) | MIT；官方研报/预测接口可查，现有hint不等于所有新能力已准入。 | `ADAPT_PATTERN` | 窄研报adapter先shadow，保留EASTMONEY同源组及服务数据权利。WP-73 |
 | S47 [a-stock-data](https://github.com/simonlin1212/a-stock-data) | Apache-2.0；README记录2026-09起所用TDX行情命令失败、腾讯后备、量单位/ETF份额/分红/历史行业与退市修正。 | `ADAPT_PATTERN` | 把问题变为adapter反例，不照搬全套Skill/路由，不外推所有TDX永久失效。WP-72/63 |
-| S48 [stoke](https://github.com/birdilsss-byte/stoke) | MIT；聚合TDX/腾讯/东财/巨潮的小工具，展示不等于稳定性证明。 | `WATCH` | 已有源重复，只有实际补缺端点才实验。WP-72 |
-| S49 [SearXNG](https://github.com/searxng/searxng) | AGPL-3.0；自托管聚合搜索，官方limiter说明上游限流/机器人封禁。 | `WATCH` | 覆盖确有增量才试；不是零运维、无限可靠的默认Docker。WP-73 |
+| S48 [stoke](https://github.com/birdilsss-byte/stoke) | MIT；聚合TDX/腾讯/东财/巨潮的小工具，展示不等于稳定性证明。 | `REJECT` | 与现役行情和披露来源重复，不引入 stoke。 |
+| S49 [SearXNG](https://github.com/searxng/searxng) | AGPL-3.0；自托管聚合搜索，官方limiter说明上游限流/机器人封禁。 | `REJECT` | 不部署额外自托管搜索服务；复用宿主包含的 Web search。 |
 | S50 [Agent-Reach](https://github.com/Panniantong/Agent-Reach) | MIT；跨平台CLI、社交站点/会话复制和多种额外凭据；与已退役社区能力重叠。 | `REJECT` | 整套不接入，仅借capability-health思路。WP-73 |
-| S51 [Crawl4AI](https://github.com/unclecode/crawl4ai) | Apache-2.0；当前README0.9.6，CVE公告有特定Docker API/regex适用范围，不能只说升级就安全。 | `SHADOW_EXPERIMENT` | 普通HTTP失败且动态页必要时的可选后备，与Scrapling择一。WP-70/73 |
-| S52 [Scrapling](https://github.com/D4Vinci/Scrapling) | BSD-3-Clause、Python≥3.10；自适应selector/多fetcher，基础安装不含所有浏览器能力。 | `WATCH` | 作为Crawl4AI对照，注入清洗不作信任边界。WP-73 |
-| S53 [Jina Reader仓库](https://github.com/jina-ai/reader) | Apache-2.0；托管转写与自托管风险不同，转写不是原始文件；CVE无足够修复版本证据。 | `SHADOW_EXPERIMENT` | 公开页兜底，保留原件，逐跳地址验证/出站限制。WP-73 |
-| S54 [Playwright MCP](https://github.com/microsoft/playwright-mcp) | Apache-2.0；官方明确不是安全边界，浏览器/profile/下载由宿主约束。 | `SHADOW_EXPERIMENT` | 仅确切必要页面，owner进程/限时/限制出站；不整套默认常驻。WP-70/73 |
-| S55 [MinerU](https://github.com/opendatalab/MinerU) | 4.x分级解析；当前LICENSE在Apache-2.0上附商业条件，模型另核；本机Windows/硬件未测试。 | `SHADOW_EXPERIMENT` | 复杂财报目标页挑战者，按单元格准确率/追溯/RAM/时间评估。WP-73 |
-| S56 [Docling](https://github.com/docling-project/docling) | MIT代码；结构化布局/表格/OCR与MCP，模型依赖许可另核。 | `SHADOW_EXPERIMENT` | 同一解析adapter中挑战现有PyMuPDF/OCR，按目标页升级。WP-73 |
+| S51 [Crawl4AI](https://github.com/unclecode/crawl4ai) | Apache-2.0；当前README0.9.6，CVE公告有特定Docker API/regex适用范围，不能只说升级就安全。 | `ADAPT_PATTERN` | 公开动态页面的有界恢复遵循现役 source-access 与宿主浏览能力；不新增常驻 crawler。 |
+| S52 [Scrapling](https://github.com/D4Vinci/Scrapling) | BSD-3-Clause、Python≥3.10；自适应selector/多fetcher，基础安装不含所有浏览器能力。 | `REJECT` | 不引入第二套抓取器，避免与现役 HTTP/浏览恢复重复。 |
+| S53 [Jina Reader仓库](https://github.com/jina-ai/reader) | Apache-2.0；托管转写与自托管风险不同，转写不是原始文件；CVE无足够修复版本证据。 | `ADAPT_PATTERN` | 现役 Web 访问约束保留原始来源、限制出站并校验目标；不新增 Reader 服务。 |
+| S54 [Playwright MCP](https://github.com/microsoft/playwright-mcp) | Apache-2.0；官方明确不是安全边界，浏览器/profile/下载由宿主约束。 | `ADAPT_PATTERN` | 按确切页面使用宿主浏览能力，维持进程所有权和期限；不新增常驻浏览服务。 |
+| S55 [MinerU](https://github.com/opendatalab/MinerU) | 4.x分级解析；当前LICENSE在Apache-2.0上附商业条件，模型另核；本机Windows/硬件未测试。 | `REJECT` | 删除 MinerU 开发候选。真实原件实验的列错位、空列和现金流口径问题已在现役解析器修复，无新增重型解析栈。 |
+| S56 [Docling](https://github.com/docling-project/docling) | MIT代码；结构化布局/表格/OCR与MCP，模型依赖许可另核。 | `REJECT` | 删除 Docling 现役能力注册和开发候选。复用原生解析与已有定点OCR/视觉能力。 |
 | S57 [Qlib](https://github.com/microsoft/qlib) | MIT；Alpha158/360、中国示例与PIT能力属实，非完整官方数据源；main含未发布安全变更提示，需锁版本。 | `ADAPT_PATTERN` | 先透明本地因子；Alpha158/LightGBM后置shadow，不导入第二存储/GPU栈。WP-74 |
-| S58 [vectorbt](https://github.com/polakowo/vectorbt) | 参数扫描/向量化回测对照工具；具体版本与数值行为仍需固定。 | `SHADOW_EXPERIMENT` | 小型参数面/数值对照；保留A股执行/费用/账本，按用户决定不增加许可证审批阻塞。WP-63 |
+| S58 [vectorbt](https://github.com/polakowo/vectorbt) | 参数扫描/向量化回测对照工具；具体版本与数值行为仍需固定。 | `ADAPT_PATTERN` | 现役数值实现使用简单对照和成本后评测；不引入第二套回测或A股账本。 |
 | S59 [Machine Learning for Trading](https://github.com/stefan-jansen/machine-learning-for-trading) | 第三版工作流、代码MIT；书稿和数据权利独立。 | `ADAPT_PATTERN` | 借假设—数据—探索/确认—成本风险—退役流程，不导入教学整库。WP-63/74 |
-| S60 [Alphalens](https://github.com/quantopian/alphalens) | Apache-2.0；IC/分组收益/换手诊断。未验证本项目Python3.12兼容，也不能凭年龄称已archived。 | `ADAPT_PATTERN` | 借诊断定义，直接安装WATCH；信号分析不等于可成交收益。WP-74 |
-| S61 [skfolio](https://github.com/skfolio/skfolio) | BSD-3-Clause；HRP/CVaR/成本/组约束及pooling可查，EntropyPooling重权情景概率后还需优化器。 | `SHADOW_EXPERIMENT` | 单一可关闭allocator插件，现有数学/执行先校准；不保证回撤。WP-76 |
-| S62 [Riskfolio-Lib](https://github.com/dcajasn/Riskfolio-Lib) | BSD-3-Clause；CVXPY/多风险优化、solver依赖较重，部分高级模型建议商业solver。 | `WATCH` | 与skfolio高度重叠，不同时入生产；必要时只做独立数值对照。WP-76 |
-| S63 [ml4t-diagnostic](https://github.com/ml4t/diagnostic) | MIT；官方支持Python3.12–3.14/Windows，含CV/DSR/PBO；核心依赖不少，非无成本一行修复泄漏。 | `SHADOW_EXPERIMENT` | 先论文/本项目反例对照，和purgedcv择一，不另建日历/registry。WP-63 |
+| S60 [Alphalens](https://github.com/quantopian/alphalens) | Apache-2.0；IC/分组收益/换手诊断。未验证本项目Python3.12兼容，也不能凭年龄称已archived。 | `ADAPT_PATTERN` | 现役评测使用IC/分组收益/换手诊断定义；不直接安装Alphalens。信号分析不等于可成交收益。 |
+| S61 [skfolio](https://github.com/skfolio/skfolio) | BSD-3-Clause；HRP/CVaR/成本/组约束及pooling可查，EntropyPooling重权情景概率后还需优化器。 | `ADAPT_PATTERN` | 风险约束与组合对照落在现役 allocator；不新增求解器运行链。默认本金全额配置由用户目标控制。 |
+| S62 [Riskfolio-Lib](https://github.com/dcajasn/Riskfolio-Lib) | BSD-3-Clause；CVXPY/多风险优化、solver依赖较重，部分高级模型建议商业solver。 | `REJECT` | 与现役组合能力重复，Riskfolio-Lib 不引入。 |
+| S63 [ml4t-diagnostic](https://github.com/ml4t/diagnostic) | MIT；官方支持Python3.12–3.14/Windows，含CV/DSR/PBO；核心依赖不少，非无成本一行修复泄漏。 | `ADAPT_PATTERN` | 时间隔离、重叠标签、全部试验与样本外校验落在现役评测合同；不新增诊断框架。 |
 | S64 [purged-cross-validation](https://github.com/eslazarev/purged-cross-validation) | MIT；purge/embargo/CPCV/WalkForward/DSR等，明确试验数不是CPCV路径数。 | `ADAPT_PATTERN` | 真实label区间、跨证券日期分组，选作轻量拆分器对照。WP-63 |
 | S65 [QuantStats](https://github.com/ranaroussi/quantstats) | Apache-2.0；消费收益做统计/图表/HTML，不生产可信收益或A股成交。 | `ADAPT_PATTERN` | 只读验证过的绩效投影，禁默认外部行情下载，复用report manifest。WP-65/66 |
-| S66 [Tushare用户权限表](https://docs.qq.com/sheet/DT0FIYUxYakJ5c1FF?tab=BB08J2) | 仅取得腾讯文档表格界面/标签，未读取单元格；不能据此得知账户积分或具体权益。 | `WATCH` | 官方endpoint文档+后续安全最小probe；本次不读密钥/不调用账户。WP-72 |
+| S66 [Tushare用户权限表](https://docs.qq.com/sheet/DT0FIYUxYakJ5c1FF?tab=BB08J2) | 仅取得腾讯文档表格界面/标签，未读取单元格；不能据此得知账户积分或具体权益。 | `REJECT` | 未读到权限单元格的外部表不作为证据；使用官方 endpoint 文档和本机实际最小能力探测。 |
 
 ## 三、未给精确链接的主张：补充主源与纠错
 
@@ -108,8 +108,8 @@
 | A16 | [income](https://tushare.pro/document/2?doc_id=33)、[balancesheet](https://tushare.pro/document/2?doc_id=36)、[fina_indicator](https://tushare.pro/document/2?doc_id=79) | income明确ann_date/f_ann_date/end_date/report_type/update_flag；母公司/合并、调整前后、单季有不同类型。字段名不是PIT证明，日期级信息不能伪成盘前精确时刻。 |
 | A17 | [AKShare研报/预测官方文档](https://akshare.akfamily.xyz/data/stock/stock_research.html) | 个股研报接口可含机构、日期、年度预测与PDF；年份不能按样例固定编码，网页异常不保证接口SLA。direct reportapi与AKShare的东财数据同源。未核得东财长期稳定开放API合同。 |
 | A18 | [CNINFO官网](https://www.cninfo.com.cn/) | 复用已有官方披露路径；互动回复、管理层预测与审计财报事实等级不同，不能仅按域名全部同权。 |
-| A19 | [Tavily credits](https://docs.tavily.com/documentation/api-credits) | 月度1000 credits不等于任意1000次搜索；basic/advanced/extraction消耗不同。仅WATCH。 |
-| A20 | [Brave pricing](https://api-dashboard.search.brave.com/documentation/pricing)、[帮助](https://api-dashboard.search.brave.com/documentation/resources/help-feedback) | 当前Search为5美元/千次并有月度credit，账户/付款条件另有要求；不能写成无需条件的永久免费套餐。仅WATCH，不替用户注册。 |
+| A19 | [Tavily credits](https://docs.tavily.com/documentation/api-credits) | 月度1000 credits不等于任意1000次搜索；basic/advanced/extraction消耗不同。不接入该付费服务，使用现役包含的 Web 能力。 |
+| A20 | [Brave pricing](https://api-dashboard.search.brave.com/documentation/pricing)、[帮助](https://api-dashboard.search.brave.com/documentation/resources/help-feedback) | 当前Search为5美元/千次并有月度credit，账户/付款条件另有要求；不能写成无需条件的永久免费套餐。不接入该付费服务，不注册新账户。 |
 | A21 | [腾讯搜索API](https://cloud.tencent.com/document/api/1806/121811)、[活动/计费](https://cloud.tencent.com/document/product/1806/130616)、[MCP](https://cloud.tencent.com/developer/mcp/server/11764) | 服务需开通/鉴权，活动额度不表示用户拥有或永久不变；不能累加成稳定4000+免费高质量搜索保证。 |
 | A22 | [SearXNG limiter](https://docs.searxng.org/admin/searx.limiter.html) | 本地无按次账单不等于无资源/运维成本或无上游封禁。 |
 | A23 | [a-stock-data raw README](https://raw.githubusercontent.com/simonlin1212/a-stock-data/main/README.md) | 上游故障与量单位/ETF修正已复核；仅作者报告，不能推出所有TDX节点已永久失效。 |

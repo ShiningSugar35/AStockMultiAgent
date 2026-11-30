@@ -309,3 +309,86 @@ def test_real_research_team_boundary_enriches_context_and_preserves_original(sou
     assert enriched.current_close == context.current_close
     assert state.artifact_record("MarketContextPack:original")["object_hash"] == original.sha256
     assert MarketContextPack.model_validate_json(objects.get_bytes(original.sha256)) == context
+
+
+def test_enriched_market_members_reorder_and_complete_with_verified_lineage(source):
+    from datetime import timedelta
+
+    from astock.research.team import ResearchTeamService
+    from astock.schemas.research_team import (
+        MarketContextPack,
+        ResearchRoleOutput,
+        ResearchRoleResult,
+    )
+    from astock.technical.registered import attach_market_context, load_daily_release
+    from tests.unit.test_research_team import NOW, _complete_task, _register_acquisition_report
+
+    state, objects, parquet, _, row = source
+    _, bars, parent_id, parent_hash = load_daily_release(
+        state, objects, row["release_id"], limit=20, parquet_root=parquet.root,
+    )
+    team = ResearchTeamService(project_root=ROOT, state=state, objects=objects)
+    acquisition_id, _ = _register_acquisition_report(state, objects, company_id="600519")
+    plan = team.create_company_plan(
+        company_id="600519", acquisition_report_artifact_id=acquisition_id, as_of=NOW,
+    )
+    _complete_task(team, state, objects, plan_id=plan.plan_id, task_id="company-intent")
+    anchor = objects.put_json({"existing": "price-anchor"})
+    state.register_artifact(
+        artifact_id="MarketPriceAnchor:sort", artifact_type="MarketPriceAnchor",
+        schema_version="fixture-v1", object_hash=anchor.sha256, input_hashes=[],
+    )
+    pairs = []
+    for seconds in (0, 1):
+        context = MarketContextPack(
+            as_of=(
+                datetime.fromisoformat(row["available_to_system_at"]) + timedelta(seconds=seconds)
+            ),
+            company_id="600519", current_close=bars[-1].close,
+            daily_release_artifact_id=parent_id, daily_release_object_hash=parent_hash,
+            market_anchor_artifact_id="MarketPriceAnchor:sort",
+            market_anchor_object_hash=anchor.sha256, created_at=NOW,
+        )
+        enriched, _ = attach_market_context(
+            state, objects, context,
+            policy=load_technical_analysis_policy(ROOT / "configs/technical_analysis.yaml"),
+            calendar_path=ROOT / "configs/official_trading_calendar.yaml",
+            parquet_root=parquet.root,
+        )
+        derived_id = (
+            "MarketContextPack:" + objects.put_json(enriched.model_dump(mode="json")).sha256
+        )
+        pairs.append((derived_id, context))
+    pairs.sort(reverse=True, key=lambda item: item[0])
+    assert pairs[0][0] > pairs[1][0]
+    original_ids = []
+    original_hashes = {}
+    for index, (_, context) in enumerate(pairs):
+        artifact_id = f"MarketContextPack:ordered-original-{index}"
+        ref = objects.put_json(context.model_dump(mode="json"))
+        state.register_artifact(
+            artifact_id=artifact_id, artifact_type="MarketContextPack",
+            schema_version=context.schema_version, object_hash=ref.sha256,
+            input_hashes=[parent_hash],
+        )
+        original_ids.append(artifact_id)
+        original_hashes[artifact_id] = ref.sha256
+    registered = team.register_role_output(ResearchRoleOutput(
+        plan_id=plan.plan_id, task_id="company-market-context",
+        output_contract="MarketContextPack", member_artifact_ids=original_ids,
+        readiness_check_results={"MARKET_PRICE_ANCHOR": True},
+        summary="Verified chronological market contexts with reordered derived identities",
+        created_at=NOW,
+    ))
+    output = ResearchRoleOutput.model_validate_json(
+        objects.get_bytes(str(registered["object_hash"])),
+    )
+    assert output.member_artifact_ids == sorted(item[0] for item in pairs)
+    for artifact_id, object_hash in original_hashes.items():
+        assert state.artifact_record(artifact_id)["object_hash"] == object_hash
+    result = team.register_role_result(ResearchRoleResult(
+        plan_id=plan.plan_id, task_id="company-market-context", state="COMPLETE",
+        independent_context_id="market-sort-regression",
+        output_artifact_ids=[str(registered["artifact_id"])], created_at=NOW,
+    ))
+    assert result["status"] == "COMPLETE"

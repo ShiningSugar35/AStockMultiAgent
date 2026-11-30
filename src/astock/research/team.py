@@ -12,6 +12,7 @@ from typing import Any, cast
 
 import yaml
 
+from astock.candidates.financial_policy import financial_pack_is_candidate_eligible
 from astock.core.artifact_reading import decode_registered_artifact
 from astock.core.errors import StorageError
 from astock.core.hashing import content_hash
@@ -30,8 +31,12 @@ from astock.research.role_context import (
     role_method,
     validate_review,
 )
-from astock.schemas.evidence import ClaimEvidenceBundle, Evidence
-from astock.schemas.financial import FinancialCoverageStatus, FinancialIntegrityEvidencePack
+from astock.schemas.evidence import ClaimEvidenceBundle, Evidence, EvidenceGrade
+from astock.schemas.financial import (
+    FinancialCoverageStatus,
+    FinancialGapType,
+    FinancialIntegrityEvidencePack,
+)
 from astock.schemas.full_research import (
     ChallengerAssessment,
     CompanyFundamentalSnapshot,
@@ -42,7 +47,11 @@ from astock.schemas.full_research import (
     NewsEventResearchPack,
     QuantFactorResearchPack,
 )
-from astock.schemas.policy_transmission import contains_complete_statement
+from astock.schemas.institutional_research import ValuationPack
+from astock.schemas.policy_transmission import (
+    contains_complete_statement,
+    policy_public_fact_search,
+)
 from astock.schemas.research_acquisition import (
     CurrentResearchAcquisitionReport,
     CurrentResearchAcquisitionStatus,
@@ -283,6 +292,48 @@ def detect_hardware_budget(
     )
 
 
+def role_artifact_id(model: ResearchRoleOutput | ResearchRoleResult, object_hash: str) -> str:
+    fields = {"plan_id": model.plan_id, "task_id": model.task_id, "object_hash": object_hash}
+    if isinstance(model, ResearchRoleOutput):
+        fields["output_contract"] = model.output_contract
+    else:
+        fields.update(state=model.state.value, independent_context_id=model.independent_context_id)
+    return f"{type(model).__name__}:{content_hash(fields)}"
+
+
+def verify_role_completion(
+    state: StateStore, objects: ObjectStore, plan_hash: str, task: ResearchTeamTask,
+    result: ResearchRoleResult, artifact_id: str, object_hash: str,
+) -> None:
+    """Verify the frozen producer receipt without consulting a mutable task checkpoint."""
+    record = state.artifact_record(artifact_id)
+    if (
+        record is None or artifact_id != role_artifact_id(result, object_hash)
+        or record["object_hash"] != object_hash
+        or result.state is not ResearchTeamTaskState.COMPLETE
+    ):
+        raise ValueError("committee requires a registered team completion receipt")
+    inputs = set(record["input_hashes"])
+    expected = {plan_hash}
+    for output_id in result.output_artifact_ids:
+        output_record = state.artifact_record(output_id)
+        if output_record is None or output_record["type"] != "ResearchRoleOutput":
+            raise ValueError("team completion output is not registered")
+        expected.add(str(output_record["object_hash"]))
+    if not expected <= inputs:
+        raise ValueError("team completion receipt lacks its frozen plan or outputs")
+    dependencies = set()
+    for digest in inputs - expected:
+        parent = ResearchRoleResult.model_validate_json(objects.get_bytes(digest))
+        parent_record = state.artifact_record(role_artifact_id(parent, digest))
+        if (parent.plan_id != result.plan_id or parent.state is not ResearchTeamTaskState.COMPLETE
+                or parent_record is None or parent_record["object_hash"] != digest):
+            raise ValueError("team completion lacks its registered predecessor result")
+        dependencies.add(parent.task_id)
+    if dependencies != set(task.dependencies):
+        raise ValueError("team completion receipt differs from planned dependencies")
+
+
 class ResearchTeamService:
     """Create durable research DAGs and enforce fail-closed recommendation authority."""
 
@@ -492,12 +543,27 @@ class ResearchTeamService:
                     "UNIVERSE_COVERAGE must be derived from one frozen ResearchSeedReport"
                 )
         if task.role is ResearchTaskRole.FINANCIAL_INTEGRITY:
-            financial_is_formal = self._financial_output_has_formal_coverage(output)
+            financial_is_formal = bool(self._financial_company_coverage(output, plan.company_id))
             if output.readiness_check_results.get("FINANCIAL_INTEGRITY") is not financial_is_formal:
                 raise ValueError(
-                    "FINANCIAL_INTEGRITY must be derived from COMPLETE SUCCEEDED financial packs "
-                    "plus typed accounting-quality evidence"
+                    "FINANCIAL_INTEGRITY requires matching audit and accounting-quality evidence"
                 )
+        if task.role is ResearchTaskRole.POLICY:
+            missing = dict.fromkeys(
+                fact for model in source_models if isinstance(model, PolicyRegimeProfile)
+                for fact in model.missing_public_facts
+            )
+            if missing:
+                self._role_evidence_hashes(output, citation_quotes, source_models)
+                return {
+                    "status": "PUBLIC_FACT_MISSING", "plan_id": plan.plan_id,
+                    "task_id": task.task_id, "next_command": "web-tool-run",
+                    "web_requests": [
+                        policy_public_fact_search(
+                            plan.plan_id, plan.company_id or "A股市场政策", fact, plan.as_of,
+                        ).model_dump(mode="json", exclude_none=True) for fact in missing
+                    ],
+                }
         typed_checks = self._typed_full_research_role_checks(task, output, plan, source_models)
         if typed_checks is not None:
             for check, expected in typed_checks.items():
@@ -508,7 +574,7 @@ class ResearchTeamService:
         if (
             task.role is ResearchTaskRole.VALUATION
             and output.readiness_check_results.get("VALUATION") is True
-            and self._derived_readiness_checks(plan).get("FINANCIAL_INTEGRITY") is not True
+            and not self._derived_readiness_checks(plan, valuation_output=output).get("VALUATION")
         ):
             raise RoleFieldError(
                 "readiness_check_results.VALUATION",
@@ -517,14 +583,7 @@ class ResearchTeamService:
 
         evidence_hashes = self._role_evidence_hashes(output, citation_quotes, source_models)
         ref = self.objects.put_json(output.model_dump(mode="json"))
-        artifact_id = "ResearchRoleOutput:" + content_hash(
-            {
-                "plan_id": output.plan_id,
-                "task_id": output.task_id,
-                "output_contract": output.output_contract,
-                "object_hash": ref.sha256,
-            }
-        )
+        artifact_id = role_artifact_id(output, ref.sha256)
         plan_record = self.state.artifact_record(f"ResearchTeamPlan:{plan.plan_id}")
         input_hashes = sorted(
             {
@@ -666,7 +725,20 @@ class ResearchTeamService:
                         "lag", "observed lag lacks verified sample, dates and day range",
                     )
             return
+        documents = DocumentRepository(self.state)
         for measure in item.measures:
+            for role in measure.responsibilities:
+                frozen = evidence[role.source.evidence_id]
+                document = documents.get_model(frozen.document_id)
+                if (
+                    document is None or document.published_at.date() != role.source_date
+                    or document.published_at > frozen.available_to_system_at
+                    or frozen.fact_status.value != "DIRECT"
+                    or frozen.evidence_grade.value != "PRIMARY_OFFICIAL"
+                ):
+                    raise RoleFieldError(
+                        "responsibilities", "actor responsibility needs dated direct Evidence",
+                    )
             for event in measure.events:
                 if event.event != "CASH_RECEIPT_OBSERVED":
                     continue
@@ -793,7 +865,7 @@ class ResearchTeamService:
             member_ids.append(member_artifact_id)
             member_hashes.append(member_hash)
         if member_ids != output.member_artifact_ids:
-            output = output.model_copy(update={"member_artifact_ids": member_ids})
+            output = output.model_copy(update={"member_artifact_ids": sorted(set(member_ids))})
         return output, member_hashes, technical_observations
 
     def evaluate_coverage(self, request: ResearchCoverageRequest) -> ResearchCoverageReport:
@@ -916,15 +988,7 @@ class ResearchTeamService:
             self._validate_independence(plan, task, result)
 
         ref = self.objects.put_json(result.model_dump(mode="json"))
-        artifact_id = "ResearchRoleResult:" + content_hash(
-            {
-                "plan_id": result.plan_id,
-                "task_id": result.task_id,
-                "state": result.state.value,
-                "independent_context_id": result.independent_context_id,
-                "object_hash": ref.sha256,
-            }
-        )
+        artifact_id = role_artifact_id(result, ref.sha256)
         plan_record = self.state.artifact_record(f"ResearchTeamPlan:{plan.plan_id}")
         input_hashes = sorted(
             {
@@ -1620,43 +1684,56 @@ class ResearchTeamService:
             "independent_context_id"
         )
 
-    def _derived_readiness_checks(self, plan: ResearchTeamPlan | None) -> dict[str, bool]:
+    def _completed_task_outputs(
+        self, plan_id: str, task_id: str,
+    ) -> list[ResearchRoleOutput]:
+        checkpoint = self._task_checkpoint(plan_id, task_id)
+        if (
+            checkpoint is None
+            or checkpoint["status"] != ResearchTeamTaskState.COMPLETE.value
+            or not checkpoint.get("object_hash")
+            or not self.objects.verify(str(checkpoint["object_hash"]))
+        ):
+            return []
+        result = ResearchRoleResult.model_validate_json(
+            self.objects.get_bytes(str(checkpoint["object_hash"]))
+        )
+        outputs: list[ResearchRoleOutput] = []
+        for artifact_id in result.output_artifact_ids:
+            record = self.state.artifact_record(artifact_id)
+            if (
+                record is None
+                or str(record["type"]) != "ResearchRoleOutput"
+                or not self.objects.verify(str(record["object_hash"]))
+            ):
+                return []
+            output = ResearchRoleOutput.model_validate_json(
+                self.objects.get_bytes(str(record["object_hash"]))
+            )
+            if output.plan_id != plan_id or output.task_id != task_id:
+                return []
+            outputs.append(output)
+        return outputs
+
+    def _derived_readiness_checks(
+        self, plan: ResearchTeamPlan | None, *, valuation_output: ResearchRoleOutput | None = None,
+    ) -> dict[str, bool]:
         derived = {
             check: False for check in self._required_checks(plan) if check != "TEAM_DAG_COMPLETE"
         }
         if plan is None:
             return derived
+        financial_coverage: dict[str, bool] = {}
+        valuations: list[ResearchRoleOutput] = []
         for task in plan.tasks:
-            if not task.readiness_checks:
-                continue
-            checkpoint = self._task_checkpoint(plan.plan_id, task.task_id)
             if (
-                checkpoint is None
-                or checkpoint["status"] != ResearchTeamTaskState.COMPLETE.value
-                or not checkpoint.get("object_hash")
-                or not self.objects.verify(str(checkpoint["object_hash"]))
+                valuation_output is not None
+                and task.role is not ResearchTaskRole.FINANCIAL_INTEGRITY
             ):
                 continue
-            result = ResearchRoleResult.model_validate_json(
-                self.objects.get_bytes(str(checkpoint["object_hash"]))
-            )
-            outputs: list[ResearchRoleOutput] = []
-            for artifact_id in result.output_artifact_ids:
-                record = self.state.artifact_record(artifact_id)
-                if (
-                    record is None
-                    or str(record["type"]) != "ResearchRoleOutput"
-                    or not self.objects.verify(str(record["object_hash"]))
-                ):
-                    outputs = []
-                    break
-                output = ResearchRoleOutput.model_validate_json(
-                    self.objects.get_bytes(str(record["object_hash"]))
-                )
-                if output.plan_id != plan.plan_id or output.task_id != task.task_id:
-                    outputs = []
-                    break
-                outputs.append(output)
+            if not task.readiness_checks:
+                continue
+            outputs = self._completed_task_outputs(plan.plan_id, task.task_id)
             if not outputs:
                 continue
             if task.role is ResearchTaskRole.UNIVERSE:
@@ -1665,10 +1742,18 @@ class ResearchTeamService:
                 )
                 continue
             if task.role is ResearchTaskRole.FINANCIAL_INTEGRITY:
-                derived["FINANCIAL_INTEGRITY"] = all(
-                    self._financial_output_has_formal_coverage(output) for output in outputs
-                )
+                groups = [
+                    self._financial_company_coverage(output, plan.company_id) for output in outputs
+                ]
+                derived["FINANCIAL_INTEGRITY"] = all(groups)
+                for group in groups:
+                    for company_id, complete in group.items():
+                        financial_coverage[company_id] = (
+                            financial_coverage.get(company_id, True) and complete
+                        )
                 continue
+            if task.role is ResearchTaskRole.VALUATION:
+                valuations = outputs
             typed = [
                 self._typed_full_research_role_checks(task, output, plan) for output in outputs
             ]
@@ -1680,9 +1765,27 @@ class ResearchTeamService:
                 derived[check] = all(
                     output.readiness_check_results.get(check) is True for output in outputs
                 )
-        if derived.get("FINANCIAL_INTEGRITY") is not True:
+        if valuation_output is not None:
+            valuations = [valuation_output]
+            derived["VALUATION"] = valuation_output.readiness_check_results.get("VALUATION") is True
+        if not derived.get("FINANCIAL_INTEGRITY"):
             derived["VALUATION"] = False
+        elif derived.get("VALUATION") and not all(financial_coverage.values()):
+            derived["VALUATION"] = all(
+                self._valuation_matches_financial_coverage(output, financial_coverage)
+                for output in valuations
+            )
         return derived
+
+    def _valuation_matches_financial_coverage(
+        self, output: ResearchRoleOutput, financial_coverage: dict[str, bool],
+    ) -> bool:
+        values = self._load_typed_member_artifacts(output, ValuationPack)
+        return bool(values) and all(
+            isinstance(item, ValuationPack) and item.company_id in financial_coverage
+            and (financial_coverage[item.company_id] or item.qualitative_basis is not None)
+            for item in values or ()
+        )
 
     def _universe_output_has_full_coverage(self, output: ResearchRoleOutput) -> bool:
         reports: list[ResearchSeedReport] = []
@@ -1750,16 +1853,19 @@ class ResearchTeamService:
                 return False
         return True
 
-    def _financial_output_has_formal_coverage(self, output: ResearchRoleOutput) -> bool:
+    def _financial_company_coverage(
+        self, output: ResearchRoleOutput, company_id: str | None,
+    ) -> dict[str, bool]:
+        """Return native completeness by reviewed issuer, or an empty mapping for invalid input."""
         packs: list[FinancialIntegrityEvidencePack] = []
         quality: list[FinancialQualityAssessment] = []
         for artifact_id in output.member_artifact_ids:
             record = self.state.artifact_record(artifact_id)
             if record is None:
-                return False
+                return {}
             object_hash = str(record["object_hash"])
             if not self.objects.verify(object_hash):
-                return False
+                return {}
             try:
                 if str(record["type"]) == "FinancialIntegrityEvidencePack":
                     packs.append(
@@ -1776,24 +1882,84 @@ class ResearchTeamService:
                         )
                     )
                 else:
-                    return False
+                    return {}
             except ValueError:
-                return False
-        formal_packs = bool(packs) and all(
+                return {}
+        assessments = {item.instrument_id.rsplit(":", 1)[-1]: item for item in quality}
+        if (
+            len(packs) != len(quality) or len(assessments) != len(quality)
+            or {pack.company_id for pack in packs} != set(assessments)
+            or (company_id is not None and set(assessments) != {company_id})
+        ):
+            return {}
+        coverage = {}
+        bound_evidence = set(output.evidence_ids)
+        for pack in packs:
+            assessment = assessments[pack.company_id]
+            if not self.reviewed_financial_member(pack, assessment, bound_evidence):
+                return {}
+            coverage[pack.company_id] = pack.coverage_status is FinancialCoverageStatus.COMPLETE
+        return coverage
+
+    def reviewed_financial_member(
+        self, pack: FinancialIntegrityEvidencePack, assessment: FinancialQualityAssessment,
+        evidence_ids: set[str],
+    ) -> bool:
+        """Validate one issuer's accounting review without changing its audit or veto."""
+        if (
+            assessment.instrument_id.rsplit(":", 1)[-1] != pack.company_id
+            or not self._financial_quality_is_formal(assessment)
+        ):
+            return False
+        if (
             pack.status is RunStatus.SUCCEEDED
             and pack.coverage_status is FinancialCoverageStatus.COMPLETE
-            for pack in packs
-        )
-        formal_quality = bool(quality) and all(
-            self._financial_quality_is_formal(item) for item in quality
-        )
-        return formal_packs and formal_quality
+        ):
+            return True
+        basis = assessment.qualitative_basis
+        if (
+            not financial_pack_is_candidate_eligible(pack) or assessment.critical_veto
+            or basis is None or not set(basis.evidence_ids) <= evidence_ids
+            or set(assessment.reviewed_gap_ids) != {gap.gap_id for gap in pack.evidence_gaps}
+            or any(gap.gap_type not in {
+                FinancialGapType.MISSING_FACT, FinancialGapType.INSUFFICIENT_PERIODS,
+                FinancialGapType.NON_CONTIGUOUS_PERIODS, FinancialGapType.INSUFFICIENT_PEER_SAMPLE,
+                FinancialGapType.MODEL_SAMPLE_INSUFFICIENT,
+            } for gap in pack.evidence_gaps)
+        ):
+            return False
+        evidence_repository = EvidenceRepository(self.state)
+        documents = DocumentRepository(self.state)
+        originals = set()
+        for evidence_id in basis.evidence_ids:
+            evidence = evidence_repository.get_evidence(evidence_id)
+            if evidence is None or evidence.evidence_grade is not EvidenceGrade.PRIMARY_OFFICIAL:
+                return False
+            document = documents.get_model(evidence.document_id)
+            if document is None or pack.company_id not in document.company_ids:
+                return False
+            originals.add(evidence.snapshot_id)
+        for snapshot_id in originals | set(pack.source_snapshot_ids):
+            snapshot = self.state.get_snapshot(snapshot_id)
+            if snapshot is None or not self.objects.verify(snapshot.object_sha256):
+                return False
+        return bool(originals.intersection(pack.source_snapshot_ids))
 
     def _component_lineage_is_registered(self, item: object) -> bool:
         evidence_repository = EvidenceRepository(self.state)
-        for evidence_id in tuple(getattr(item, "evidence_ids", ())):
+        qualitative_ids = {
+            evidence_id
+            for component in (item, *getattr(item, "factors", ()))
+            if (basis := getattr(component, "qualitative_basis", None)) is not None
+            for evidence_id in basis.evidence_ids
+        }
+        for evidence_id in set(getattr(item, "evidence_ids", ())) | qualitative_ids:
             evidence = evidence_repository.get_evidence(evidence_id)
             if evidence is None or not self.objects.verify(evidence.excerpt_object_sha256):
+                return False
+            if evidence_id in qualitative_ids and evidence.fact_status.value in {
+                "CONFLICTED", "UNVERIFIED",
+            }:
                 return False
         source_ids = tuple(getattr(item, "source_artifact_ids", ()))
         source_hashes = tuple(getattr(item, "source_object_hashes", ()))
@@ -1871,6 +2037,10 @@ class ResearchTeamService:
                 return None
             if not self._component_lineage_is_registered(value):
                 return None
+            for component in (value, *getattr(value, "factors", ())):
+                basis = getattr(component, "qualitative_basis", None)
+                if basis is not None and not set(basis.evidence_ids) <= set(output.evidence_ids):
+                    return None
             values.append(value)
         return values or None
 
@@ -1953,6 +2123,7 @@ class ResearchTeamService:
             isinstance(item, PolicyRegimeProfile)
             and (plan.company_id is None or item.company_id == plan.company_id)
             and set(item.evidence_ids) <= bound
+            and not item.missing_public_facts
             for item in values
         )
         # Frozen market plans own no recommendation label for this role. Validate
@@ -2312,6 +2483,14 @@ class ResearchTeamService:
                 "FinancialIntegrityEvidencePackSet",
             ),
             (
+                "company-governance",
+                ResearchTaskRole.GOVERNANCE,
+                4,
+                ["sector-comparison"],
+                "candidate_shortlist",
+                "GovernanceAssessmentSet",
+            ),
+            (
                 "company-catalyst",
                 ResearchTaskRole.CATALYST,
                 4,
@@ -2347,7 +2526,7 @@ class ResearchTeamService:
                 "bull-case",
                 ResearchTaskRole.BULL,
                 6,
-                ["company-catalyst", "valuation"],
+                ["company-catalyst", "company-governance", "valuation"],
                 "candidate_shortlist",
                 "IndependentBullCaseSet",
             ),
@@ -2355,7 +2534,7 @@ class ResearchTeamService:
                 "bear-case",
                 ResearchTaskRole.BEAR,
                 6,
-                ["company-catalyst", "valuation"],
+                ["company-catalyst", "company-governance", "valuation"],
                 "candidate_shortlist",
                 "IndependentBearCaseSet",
             ),
@@ -2404,6 +2583,7 @@ class ResearchTeamService:
                 "INDUSTRY_PROFILE",
             ],
             "company-financial-integrity": ["FINANCIAL_INTEGRITY"],
+            "company-governance": ["GOVERNANCE_QUALITY"],
             "company-catalyst": ["CATALYST_RISK"],
             "company-market-context": ["MARKET_PRICE_ANCHOR"],
             "valuation": ["VALUATION"],

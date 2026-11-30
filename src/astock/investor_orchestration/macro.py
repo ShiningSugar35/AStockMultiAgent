@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import email.utils
 import html as html_lib
+import json
 import re
 import uuid
 from collections.abc import Mapping
@@ -81,6 +82,31 @@ class MacroCaptureReceipt(BaseModel):
     headers_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     content_type: str
     capture_mode: Literal["LIVE", "RECORDED"]
+    web_result_hash: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda value: value is None,
+    )
+    capture_representation: Literal["DERIVED_RECONSTRUCTION"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+
+    def input_hashes(self) -> list[str]:
+        hashes = {self.source_hash, self.capture_policy_hash}
+        if self.web_result_hash:
+            hashes.add(self.web_result_hash)
+        return sorted(hashes)
+
+
+class MacroWebSelection(NamedTuple):
+    run_id: str
+    operation_id: str
+    source_url: str
+
+
+class MacroCaptureSource(NamedTuple):
+    spec: MacroReleaseSpec
+    web_result_hash: str | None = None
+    page_text: bytes | None = None
+    observed_at: datetime | None = None
 
 
 class MacroCaptureResult(NamedTuple):
@@ -102,7 +128,11 @@ def _macro_capture_source_id(values: Mapping[str, Any]) -> str:
         "content_type",
         "capture_mode",
     )
-    return "official-macro-check:" + content_hash({key: values[key] for key in fields})
+    identity = {key: values[key] for key in fields}
+    for optional in ("web_result_hash", "capture_representation"):
+        if values.get(optional):
+            identity[optional] = values[optional]
+    return "official-macro-check:" + content_hash(identity)
 
 
 class ImmutableRawObjectStore:
@@ -154,6 +184,108 @@ class OfficialMacroCaptureService:
                 return item
         raise KeyError(f"unknown macro release spec: {authority}/{release_family}")
 
+    def _capture_source(
+        self, spec: MacroReleaseSpec, selection: MacroWebSelection | None, *, live: bool,
+    ) -> MacroCaptureSource:
+        """Resolve a same-run official URL and reuse a bound page text when present."""
+        if selection is None:
+            return MacroCaptureSource(spec)
+        if not live:
+            raise ValueError("Web policy recovery requires live source provenance")
+
+        from astock.core.object_store import ObjectStore
+        from astock.research.web_discovery import load_web_discovery_config, normalize_result_url
+        from astock.research.web_tool_repository import WebToolOperationRepository, operation_id
+        from astock.schemas.policy_transmission import policy_fact_scope
+        from astock.schemas.web_tools import WebToolRequest
+        from astock.settings import ProjectPaths
+
+        state = StateStore(self.store.path)
+        objects = ObjectStore(self.object_store.root)
+        cursor = WebToolOperationRepository(state).get(selection.operation_id)
+        if not cursor or cursor["status"] != "SUCCEEDED":
+            raise ValueError("policy recovery requires a successful Web search")
+        record = state.artifact_record(cursor["artifact_id"])
+        if (
+            not record or record["type"] != "WebToolResult"
+            or record["object_hash"] != cursor["result_hash"]
+        ):
+            raise ValueError("policy search result lineage is unavailable")
+        result = json.loads(objects.get_bytes(record["object_hash"]))
+        request = WebToolRequest.model_validate(result["request"])
+        if (
+            result["operation_id"] != selection.operation_id
+            or operation_id(request) != selection.operation_id
+            or result["dispatch_id"] != cursor["dispatch_id"] or result["status"] != "SUCCEEDED"
+            or request.request_id != selection.run_id
+            or request.requested_capability != "web.authoritative_fact"
+            or request.evidence_scope != policy_fact_scope(
+                f"{spec.authority}/{spec.release_family}"
+            )
+        ):
+            raise ValueError("policy search does not belong to this run and release family")
+        configured = self.spec(spec.authority, spec.release_family)
+        self._assert_official_url(configured.model_copy(update={"url": selection.source_url}))
+        config = load_web_discovery_config(ProjectPaths.discover().root)
+        selected = normalize_result_url(selection.source_url, config=config)
+        if not selected or selected not in result["admission"]["discovery_allowed_urls"]:
+            raise ValueError("official policy URL was not admitted in this search")
+        selected_spec = configured.model_copy(update={"url": selected})
+        text, observed = self._web_page_text(result, selected)
+        return MacroCaptureSource(selected_spec, str(record["object_hash"]), text, observed)
+
+    @staticmethod
+    def _web_page_text(
+        result: Mapping[str, Any], selected: str,
+    ) -> tuple[bytes | None, datetime | None]:
+        from astock.research.web_discovery import load_web_discovery_config, normalize_result_url
+        from astock.schemas.web_tools import WebToolRequest
+        from astock.settings import ProjectPaths
+
+        request = WebToolRequest.model_validate(result["request"])
+        config = load_web_discovery_config(ProjectPaths.discover().root)
+        if request.operation == "FETCH" and normalize_result_url(
+            str(request.url), config=config,
+        ) != selected:
+            raise ValueError("policy fetch does not belong to the selected official URL")
+        texts = {
+            str(hit["content"]) for hit in result["hits"]
+            if normalize_result_url(hit["url"], config=config) == selected
+            and str(hit.get("content", "")).strip()
+        }
+        if len(texts) > 1:
+            raise ValueError("policy Web result has conflicting page text")
+        if not texts:
+            if request.operation == "FETCH":
+                raise ValueError("policy Web fetch has no page content; snippets are not a page")
+            return None, None
+        observed = datetime.fromisoformat(str(result["observed_at"]))
+        if observed.tzinfo is None or not request.fresh_after <= observed <= utc_now():
+            raise ValueError("policy Web page timestamp is stale or in the future")
+        return texts.pop().encode("utf-8"), observed
+
+    @staticmethod
+    def recovery_request(
+        spec: MacroReleaseSpec, run_id: str, *, source_url: str | None = None,
+        fresh_after: datetime | None = None,
+    ) -> dict[str, object]:
+        from astock.schemas.policy_transmission import policy_public_fact_search
+        from astock.schemas.web_tools import WebToolRequest
+
+        request = policy_public_fact_search(
+            run_id, f"{spec.authority}/{spec.release_family}",
+            f"{spec.release_family.replace('-', ' ')} 官方发布、适用条款、执行文件及发布时间",
+            fresh_after or utc_now(),
+        )
+        if source_url is not None:
+            request = WebToolRequest.model_validate({
+                **request.model_dump(), "operation": "FETCH", "query": None, "url": source_url,
+            })
+        else:
+            host = urlparse(spec.url).hostname
+            request = request.model_copy(update={"query": f"site:{host} {request.query}"[:240]})
+        return request.model_dump(mode="json", exclude_none=True)
+
     def _get_owned_response(
         self, client: HttpClientLike, url: str, timeout: float,
     ) -> HttpResponseLike:
@@ -169,6 +301,51 @@ class OfficialMacroCaptureService:
             if budget is not None:
                 budget.reserve_attempt()
             return client.get(url, follow_redirects=False)
+
+    def _capture_http(
+        self, spec: MacroReleaseSpec,
+    ) -> tuple[bytes, dict[str, str], str, list[str]]:
+        transport = self.config["transport"]
+        client = self.http_client or httpx.Client(
+            follow_redirects=False,
+            timeout=httpx.Timeout(
+                float(transport["timeout_seconds"]),
+                connect=float(transport["connect_timeout_seconds"]),
+            ),
+            headers={
+                "User-Agent": "AStockMultiAgent/0.3 official-macro-capture",
+                "Accept": "application/json,text/html,text/plain,application/pdf,*/*",
+            },
+        )
+        final_url = spec.url
+        redirect_chain = [final_url]
+        try:
+            for _ in range(int(transport["maximum_redirects"]) + 1):
+                response = self._get_owned_response(
+                    client, final_url, float(transport["timeout_seconds"]),
+                )
+                actual_url = str(getattr(response, "url", final_url))
+                self._assert_official_url(spec.model_copy(update={"url": actual_url}))
+                headers = {str(key).lower(): str(value) for key, value in response.headers.items()}
+                status = getattr(response, "status_code", 200)
+                if status in {301, 302, 303, 307, 308}:
+                    if "location" not in headers:
+                        raise ValueError("official redirect is missing its destination")
+                    target = urljoin(final_url, headers["location"])
+                    self._assert_official_url(spec.model_copy(update={"url": target}))
+                    if urlparse(final_url).scheme == "https" and urlparse(target).scheme != "https":
+                        raise ValueError("official redirect cannot downgrade HTTPS")
+                    if target in redirect_chain:
+                        raise ValueError("official redirect loop")
+                    redirect_chain.append(target)
+                    final_url = target
+                    continue
+                response.raise_for_status()
+                return bytes(response.content), headers, actual_url, redirect_chain
+            raise ValueError("official redirect budget exceeded")
+        finally:
+            if self.http_client is None and isinstance(client, httpx.Client):
+                client.close()
 
     def capture(
         self,
@@ -195,69 +372,29 @@ class OfficialMacroCaptureService:
         recorded_content: bytes | None = None,
         recorded_headers: Mapping[str, str] | None = None,
         captured_at: datetime | None = None,
+        web_selection: MacroWebSelection | None = None,
     ) -> MacroCaptureResult:
-        spec = MacroReleaseSpec.model_validate(spec.model_dump())
+        source = self._capture_source(spec, web_selection, live=live)
+        spec = MacroReleaseSpec.model_validate(source.spec.model_dump())
+        web_result_hash = source.web_result_hash
         self._assert_official_url(spec)
         if live and (recorded_content is not None or recorded_headers is not None):
             raise ValueError("recorded inputs cannot be submitted as live capture")
         if live and captured_at is not None:
             raise ValueError("live captured_at cannot be supplied or backdated by the caller")
-        now = captured_at or utc_now()
+        now = source.observed_at or captured_at or utc_now()
         if now.tzinfo is None or now.utcoffset() is None or now > utc_now():
             raise ValueError("captured_at must be timezone-aware and not in the future")
         now = now.astimezone(UTC)
         warnings: list[str] = []
         redirect_chain = [spec.url]
         final_url = spec.url
-        if live:
-            transport = self.config["transport"]
-            client = self.http_client or httpx.Client(
-                follow_redirects=False,
-                timeout=httpx.Timeout(
-                    float(transport["timeout_seconds"]),
-                    connect=float(transport["connect_timeout_seconds"]),
-                ),
-                headers={
-                    "User-Agent": "AStockMultiAgent/0.3 official-macro-capture",
-                    "Accept": "application/json,text/html,text/plain,application/pdf,*/*",
-                },
-            )
-            close_after = self.http_client is None
-            try:
-                for _ in range(int(transport["maximum_redirects"]) + 1):
-                    response = self._get_owned_response(
-                        client, final_url, float(transport["timeout_seconds"]),
-                    )
-                    actual_url = str(getattr(response, "url", final_url))
-                    self._assert_official_url(spec.model_copy(update={"url": actual_url}))
-                    headers = {
-                        str(key).lower(): str(value) for key, value in response.headers.items()
-                    }
-                    status = getattr(response, "status_code", 200)
-                    if status in {301, 302, 303, 307, 308}:
-                        if "location" not in headers:
-                            raise ValueError("official redirect is missing its destination")
-                        target = urljoin(final_url, headers["location"])
-                        self._assert_official_url(spec.model_copy(update={"url": target}))
-                        if (
-                            urlparse(final_url).scheme == "https"
-                            and urlparse(target).scheme != "https"
-                        ):
-                            raise ValueError("official redirect cannot downgrade HTTPS")
-                        if target in redirect_chain:
-                            raise ValueError("official redirect loop")
-                        redirect_chain.append(target)
-                        final_url = target
-                        continue
-                    response.raise_for_status()
-                    content = bytes(response.content)
-                    final_url = actual_url
-                    break
-                else:
-                    raise ValueError("official redirect budget exceeded")
-            finally:
-                if close_after and isinstance(client, httpx.Client):
-                    client.close()
+        if source.page_text is not None:
+            content = source.page_text
+            headers = {"content-type": "text/plain; charset=utf-8"}
+            warnings.append("HOST_WEB_TEXT_RECONSTRUCTED_NOT_ORIGINAL_RESPONSE_BYTES")
+        elif live:
+            content, headers, final_url, redirect_chain = self._capture_http(spec)
         else:
             if recorded_content is None:
                 raise ValueError("recorded_content is required when live=False")
@@ -274,8 +411,9 @@ class OfficialMacroCaptureService:
         suffix = self._suffix_for(content_type)
         raw_object_id, _ = self.object_store.put(content, suffix=suffix)
         source_hash = raw_object_id.split(":", maxsplit=1)[1]
-        if live:
-            # Availability cannot precede the actual response and durable raw capture.
+        if live and source.page_text is None:
+            # A host page already has its registered observation time; direct bytes become
+            # available after their own response and durable capture.
             now = utc_now()
         try:
             published_at, published_at_source = self._published_at(
@@ -312,7 +450,13 @@ class OfficialMacroCaptureService:
         if (now - published_at).days > spec.max_age_days:
             warnings.append("OFFICIAL_RELEASE_IS_OLDER_THAN_POLICY_MAX_AGE")
         capture_mode: Literal["LIVE", "RECORDED"] = "LIVE" if live else "RECORDED"
-        capture_policy_hash = content_hash({"config": self.config, "spec": spec})
+        representation: Literal["DERIVED_RECONSTRUCTION"] | None = (
+            "DERIVED_RECONSTRUCTION" if source.page_text is not None else None
+        )
+        capture_policy_hash = content_hash({
+            "config": self.config, "spec": spec,
+            **({"capture_representation": representation} if representation else {}),
+        })
         body = {
             "authority": spec.authority,
             "release_family": spec.release_family,
@@ -395,7 +539,9 @@ class OfficialMacroCaptureService:
                         "macro parser semantics changed within one immutable parser edition"
                     )
                 snapshot = existing
-        return self._record_capture_check(snapshot, body, headers, len(content))
+        return self._record_capture_check(
+            snapshot, body, headers, len(content), web_result_hash, representation,
+        )
 
     def _record_capture_check(
         self,
@@ -403,6 +549,8 @@ class OfficialMacroCaptureService:
         capture: Mapping[str, Any],
         headers: Mapping[str, str],
         byte_size: int,
+        web_result_hash: str | None = None,
+        capture_representation: Literal["DERIVED_RECONSTRUCTION"] | None = None,
     ) -> MacroCaptureResult:
         from astock.core.object_store import ObjectStore
         from astock.core.state import StateStore
@@ -422,6 +570,10 @@ class OfficialMacroCaptureService:
             "content_type": capture["content_type"],
             "capture_mode": capture["capture_mode"],
         }
+        if web_result_hash is not None:
+            values["web_result_hash"] = web_result_hash
+        if capture_representation is not None:
+            values["capture_representation"] = capture_representation
         source_id = _macro_capture_source_id(values)
         snapshot_id = f"{source_id}:{release.source_hash}"
         state = StateStore(self.store.path)
@@ -438,7 +590,7 @@ class OfficialMacroCaptureService:
                 headers_hash=values["headers_hash"],
                 fetch_status=FetchStatus.SUCCEEDED,
                 rights_status=f"{capture['capture_mode']}_OFFICIAL_MACRO_CHECK",
-                capture_representation=(
+                capture_representation=capture_representation or (
                     "HTTP_RESPONSE_BODY" if capture["capture_mode"] == "LIVE"
                     else "RECORDED_RESPONSE_BODY"
                 ),
@@ -453,11 +605,13 @@ class OfficialMacroCaptureService:
             artifact_type="MacroCaptureReceipt",
             schema_version=receipt.schema_version,
             object_hash=reference.sha256,
-            input_hashes=sorted({receipt.source_hash, receipt.capture_policy_hash}),
+            input_hashes=receipt.input_hashes(),
         )
         return MacroCaptureResult(release, artifact_id)
 
-    def verified_capture(self, artifact_id: str) -> MacroCaptureReceipt:
+    def verified_capture(
+        self, artifact_id: str, *, web_run_id: str | None = None,
+    ) -> MacroCaptureReceipt:
         """Recheck a fetch receipt against raw provenance without another request."""
         from astock.core.object_store import ObjectStore
         from astock.core.state import StateStore
@@ -472,9 +626,25 @@ class OfficialMacroCaptureService:
         if (
             record["schema_version"] != receipt.schema_version
             or artifact_id != f"MacroCaptureReceipt:{content_hash(receipt)}"
-            or record["input_hashes"] != sorted({receipt.source_hash, receipt.capture_policy_hash})
+            or record["input_hashes"] != receipt.input_hashes()
         ):
             raise ValueError("macro capture receipt registry identity or lineage is invalid")
+        if receipt.web_result_hash is not None:
+            result = json.loads(objects.get_bytes(receipt.web_result_hash))
+            record_id = f"WebToolResult:{result['operation_id']}:{result['dispatch_id']}"
+            search = state.artifact_record(record_id)
+            if (
+                not search or search["type"] != "WebToolResult"
+                or search["object_hash"] != receipt.web_result_hash
+                or (web_run_id is not None and result["request"]["request_id"] != web_run_id)
+            ):
+                raise ValueError("policy recovery receipt belongs to another Web search or run")
+            if receipt.capture_representation == "DERIVED_RECONSTRUCTION":
+                page, observed = self._web_page_text(result, receipt.source_url)
+                if page != objects.get_bytes(receipt.source_hash) or observed != receipt.checked_at:
+                    raise ValueError("policy page differs from its bound host text or observation")
+        elif receipt.capture_representation is not None:
+            raise ValueError("reconstructed policy page requires its Web result")
         if receipt.checked_at > utc_now():
             raise ValueError("macro capture receipt is in the future")
         source = state.get_snapshot(receipt.source_snapshot_id)
@@ -491,6 +661,10 @@ class OfficialMacroCaptureService:
             or source.headers_hash != receipt.headers_hash
             or source.mime != receipt.content_type
             or source.rights_status != f"{receipt.capture_mode}_OFFICIAL_MACRO_CHECK"
+            or (
+                receipt.capture_representation is not None
+                and source.capture_representation != receipt.capture_representation
+            )
         ):
             raise ValueError("macro capture scope does not match its canonical raw snapshot")
         if len(objects.get_bytes(receipt.source_hash)) != source.byte_size:
@@ -662,6 +836,73 @@ class OfficialMacroCaptureService:
         if len({(item.value, item.unit) for item in selected}) != 1:
             raise ValueError("conflicting macro values have the same vintage timestamps")
         return min(selected, key=lambda item: item.observation_id)
+
+    def feed_fact_coverage(
+        self, receipt: MacroCaptureReceipt, release: MacroReleaseSnapshot, *, as_of: datetime,
+        interval_start: datetime | None = None,
+    ) -> Literal["CURRENT_FACTS_MISSING", "BOUNDED", "COMPLETE"]:
+        """Distinguish a usable exact item, a current release, and period-wide coverage."""
+        if (
+            release.parse_status == "FAILED"
+            or max(release.captured_at, release.published_at) > as_of
+        ):
+            return "CURRENT_FACTS_MISSING"
+        try:
+            spec = self.spec(receipt.authority, receipt.release_family)
+        except KeyError:
+            # Historical custom feeds retain their registered structured parser edition.
+            if (
+                receipt.web_result_hash is None and release.parse_status == "PASS"
+                and release.observations
+            ):
+                return "COMPLETE"
+            return "BOUNDED"
+        if spec.parser == "document-only":
+            return "BOUNDED"
+        if not release.observations:
+            return "CURRENT_FACTS_MISSING"
+        observed = {
+            (self._normalize_period(item.observation_period), item.series_key)
+            for item in release.observations
+        }
+        latest = max(period for period, _ in observed)
+        required = {field["series_key"] for field in spec.regex_observations}
+        if not required or any((latest, series) not in observed for series in required):
+            return "CURRENT_FACTS_MISSING"
+        if spec.publication_calendar is None:
+            cutoff = as_of - timedelta(days=spec.max_age_days)
+            if release.published_at < cutoff or not self._period_overlaps(latest, cutoff, as_of):
+                return "CURRENT_FACTS_MISSING"
+            return (
+                "COMPLETE" if receipt.web_result_hash is None and release.parse_status == "PASS"
+                else "BOUNDED"
+            )
+        assessment = self.freshness_assessment(release, as_of=as_of)
+        if assessment is None or assessment.status not in {
+            DatasetStatus.FRESH, DatasetStatus.WAITING_RELEASE,
+        }:
+            return "CURRENT_FACTS_MISSING"
+        periods = {
+            item.period for item in spec.publication_calendar.releases
+            if interval_start is not None and interval_start < item.scheduled_at <= as_of
+        }
+        if (
+            receipt.capture_representation is None
+            and release.parse_status == "PASS" and all(
+                (period, series) in observed for period in periods for series in required
+            )
+        ):
+            return "COMPLETE"
+        return "BOUNDED"
+
+    @staticmethod
+    def _period_overlaps(period: str, cutoff: datetime, as_of: datetime) -> bool:
+        def label(at: datetime) -> str:
+            if "-Q" in period:
+                return f"{at.year:04d}-Q{(at.month - 1) // 3 + 1}"
+            return at.date().isoformat()[:len(period)]
+
+        return label(cutoff) <= period <= label(as_of)
 
     def freshness_assessment(
         self, release: MacroReleaseSnapshot, *, as_of: datetime,

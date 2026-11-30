@@ -224,6 +224,12 @@ class KnowledgeSkillSummary(KnowledgeCompletionModel):
     primary_module: DirectSkillModule
     decision_question: str = Field(min_length=1)
     summary: str = Field(min_length=1)
+    applicable_conditions: list[str] = Field(default_factory=list)
+    reasoning_steps: list[str] = Field(default_factory=list)
+    invalidation_conditions: list[str] = Field(default_factory=list)
+    method_limits: list[str] = Field(default_factory=list)
+    source_locators: list[str] = Field(default_factory=list)
+    activation: str = "LEGACY_SHADOW"
     source_hashes: list[str] = Field(min_length=1)
     artifact_id: str = Field(min_length=1)
     object_hash: str = Field(pattern=_SHA256_PATTERN)

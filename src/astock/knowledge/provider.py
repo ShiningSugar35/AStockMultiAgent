@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from time import perf_counter
+from typing import Any
 
 from astock.core.hashing import canonical_json_bytes, sha256_bytes
 from astock.core.object_store import ObjectStore
@@ -82,9 +83,18 @@ class RepositoryKnowledgeSkillProvider:
     def default_run_id(self) -> str | None:
         """Return the latest published immutable registry base run."""
 
+        from astock.knowledge.skill_audit import KnowledgeSkillAuditRepository
+
+        release = KnowledgeSkillAuditRepository(self.repository.state).latest_release()
+        if release and json.loads(str(release["release_json"])).get("self_contained") is True:
+            return str(release["source_run_id"])
         return self.repository.latest_published_run_id()
 
     def status(self, run_id: str, *, prefer_audited: bool = True) -> KnowledgeProviderStatus:
+        if prefer_audited:
+            active = self._compacted_audited_status(run_id, self_contained_only=True)
+            if active is not None:
+                return active
         completion = self.repository.completion_status(run_id)
         total = int(completion["total_skill_count"])
         ready = int(completion["ready_skill_count"])
@@ -304,105 +314,95 @@ class RepositoryKnowledgeSkillProvider:
             registry_object_hash=release_hash,
         )
 
-    def _compacted_audited_status(self, run_id: str) -> KnowledgeProviderStatus | None:
+    def _compacted_audited_status(
+        self, run_id: str, *, self_contained_only: bool = False,
+    ) -> KnowledgeProviderStatus | None:
         """Use the audited active registry directly after explicit retired-Skill compaction."""
         from astock.knowledge.skill_audit import KnowledgeSkillAuditRepository
 
         audit_repository = KnowledgeSkillAuditRepository(self.repository.state)
-        if audit_repository.retired_tombstone_count() == 0:
-            return None
         release = audit_repository.latest_release(run_id)
         if release is None:
             return None
-        release_hash = str(release["release_object_hash"])
-        artifact_id = str(release["release_artifact_id"])
+        self_contained = json.loads(str(release["release_json"])).get("self_contained") is True
+        if self_contained_only and not self_contained:
+            return None
+        if not self_contained and audit_repository.retired_tombstone_count() == 0:
+            return None
         active_count = int(release["active_skill_count"])
-        if not self.objects.verify(release_hash):
-            return KnowledgeProviderStatus(
-                run_id=run_id,
-                status=KnowledgeProviderReadiness.NEEDS_INFO,
-                mode=KnowledgeProviderMode.BLOCKED,
-                reason_code="AUDITED_REGISTRY_OBJECT_MISSING",
-                total_skill_count=active_count,
-                ready_skill_count=0,
-                pending_review_count=0,
-                approved_count=0,
-                rejected_count=0,
-                eligible_skill_count=0,
-            )
-        if self.repository.artifact_object_hash(artifact_id) != release_hash:
-            return KnowledgeProviderStatus(
-                run_id=run_id,
-                status=KnowledgeProviderReadiness.NEEDS_INFO,
-                mode=KnowledgeProviderMode.BLOCKED,
-                reason_code="AUDITED_REGISTRY_ARTIFACT_DRIFT",
-                total_skill_count=active_count,
-                ready_skill_count=0,
-                pending_review_count=0,
-                approved_count=0,
-                rejected_count=0,
-                eligible_skill_count=0,
-            )
         members = audit_repository.release_members(str(release["release_id"]))
-        if len(members) != active_count:
-            return KnowledgeProviderStatus(
-                run_id=run_id,
-                status=KnowledgeProviderReadiness.NEEDS_INFO,
-                mode=KnowledgeProviderMode.BLOCKED,
-                reason_code="AUDITED_REGISTRY_MEMBER_COUNT_DRIFT",
-                total_skill_count=active_count,
-                ready_skill_count=0,
-                pending_review_count=0,
-                approved_count=0,
-                rejected_count=0,
-                eligible_skill_count=0,
-            )
+        bindings = audit_repository.release_artifact_bindings(str(release["release_id"]))
+        issue = self._audited_registry_issue(release, members, bindings, self_contained)
+        return KnowledgeProviderStatus(
+            run_id=run_id,
+            status=(
+                KnowledgeProviderReadiness.NEEDS_INFO if issue else KnowledgeProviderReadiness.READY
+            ),
+            mode=KnowledgeProviderMode.BLOCKED if issue else KnowledgeProviderMode.REGISTRY_RELEASE,
+            reason_code=issue or "AUDITED_REGISTRY_READY",
+            total_skill_count=active_count, ready_skill_count=0 if issue else active_count,
+            pending_review_count=0, approved_count=0, rejected_count=0,
+            eligible_skill_count=0 if issue else active_count,
+            registry_release_id=None if issue else str(release["release_id"]),
+            registry_artifact_id=None if issue else str(release["release_artifact_id"]),
+            registry_object_hash=None if issue else str(release["release_object_hash"]),
+        )
+
+    def _audited_registry_issue(
+        self, release: dict[str, Any], members: list[dict[str, Any]],
+        bindings: dict[str, str | None], self_contained: bool,
+    ) -> str | None:
+        release_hash = str(release["release_object_hash"])
+        if not self.objects.verify(release_hash):
+            return "AUDITED_REGISTRY_OBJECT_MISSING"
+        artifact_hash = self.repository.artifact_object_hash(str(release["release_artifact_id"]))
+        if artifact_hash != release_hash:
+            return "AUDITED_REGISTRY_ARTIFACT_DRIFT"
+        if len(members) != int(release["active_skill_count"]):
+            return "AUDITED_REGISTRY_MEMBER_COUNT_DRIFT"
+        if self_contained:
+            issue = self._self_contained_release_issue(release, members)
+            if issue:
+                return issue
         for member in members:
             object_hash = str(member["effective_skill_object_hash"])
             if not self.objects.verify(object_hash):
-                return KnowledgeProviderStatus(
-                    run_id=run_id,
-                    status=KnowledgeProviderReadiness.NEEDS_INFO,
-                    mode=KnowledgeProviderMode.BLOCKED,
-                    reason_code="AUDITED_REGISTRY_MEMBER_OBJECT_MISSING",
-                    total_skill_count=active_count,
-                    ready_skill_count=0,
-                    pending_review_count=0,
-                    approved_count=0,
-                    rejected_count=0,
-                    eligible_skill_count=0,
-                )
-            if (
-                self.repository.artifact_object_hash(str(member["effective_skill_artifact_id"]))
-                != object_hash
-            ):
-                return KnowledgeProviderStatus(
-                    run_id=run_id,
-                    status=KnowledgeProviderReadiness.NEEDS_INFO,
-                    mode=KnowledgeProviderMode.BLOCKED,
-                    reason_code="AUDITED_REGISTRY_MEMBER_ARTIFACT_DRIFT",
-                    total_skill_count=active_count,
-                    ready_skill_count=0,
-                    pending_review_count=0,
-                    approved_count=0,
-                    rejected_count=0,
-                    eligible_skill_count=0,
-                )
-        return KnowledgeProviderStatus(
-            run_id=run_id,
-            status=KnowledgeProviderReadiness.READY,
-            mode=KnowledgeProviderMode.REGISTRY_RELEASE,
-            reason_code="AUDITED_REGISTRY_READY",
-            total_skill_count=active_count,
-            ready_skill_count=active_count,
-            pending_review_count=0,
-            approved_count=0,
-            rejected_count=0,
-            eligible_skill_count=active_count,
-            registry_release_id=str(release["release_id"]),
-            registry_artifact_id=artifact_id,
-            registry_object_hash=release_hash,
+                return "AUDITED_REGISTRY_MEMBER_OBJECT_MISSING"
+            if bindings.get(str(member["effective_skill_artifact_id"])) != object_hash:
+                return "AUDITED_REGISTRY_MEMBER_ARTIFACT_DRIFT"
+        return None
+
+    @staticmethod
+    def _self_contained_release_issue(
+        release: dict[str, Any], members: list[dict[str, Any]],
+    ) -> str | None:
+        stored_json = str(release["release_json"])
+        if sha256_bytes(stored_json.encode("utf-8")) != str(release["release_object_hash"]):
+            return "AUDITED_REGISTRY_JSON_HASH_DRIFT"
+        sealed = json.loads(stored_json)
+        identity_keys = (
+            "member_ordinal", "effective_skill_id", "effective_skill_object_hash",
+            "effective_skill_artifact_id",
         )
+        expected = [
+            tuple(member.get(key) for key in identity_keys) for member in sealed["members"]
+        ]
+        actual = [tuple(member.get(key) for key in identity_keys) for member in members]
+        if expected != actual:
+            return "AUDITED_REGISTRY_MEMBERSHIP_DRIFT"
+        selection_keys = (
+            "member_ordinal", "final_skill_id", "skill_object_hash", "skill_artifact_id",
+        )
+        for member, identity in zip(members, actual, strict=True):
+            try:
+                row = json.loads(str(member["selection_row_json"]))
+                selected = tuple(row[key] for key in selection_keys)
+                payload_hash = sha256_bytes(str(row["skill_json"]).encode("utf-8"))
+            except (KeyError, TypeError, json.JSONDecodeError):
+                return "AUDITED_REGISTRY_SELECTION_INVALID"
+            if selected != identity or payload_hash != member["effective_skill_object_hash"]:
+                return "AUDITED_REGISTRY_SELECTION_DRIFT"
+        return None
 
     def _semantic_admission_status(
         self,
@@ -899,7 +899,9 @@ class RepositoryKnowledgeSkillProvider:
                     )
                 binding_valid = (
                     str(row["admission_basis"]) == KnowledgeAdmissionBasis.READY.value
-                    and str(row["status"]) == "READY_FOR_SHADOW"
+                    and str(row["status"]) == (
+                        "ACTIVE" if curated.activation == "ACTIVE" else "READY_FOR_SHADOW"
+                    )
                     and curated.skill_id == str(row["final_skill_id"])
                     and curated.skill_name == str(row["skill_name"])
                     and curated.primary_module.value == str(row["primary_module"])
@@ -1024,12 +1026,19 @@ class RepositoryKnowledgeSkillProvider:
             if len(selected) >= query.top_k:
                 break
             source_hashes = sorted(set(json.loads(str(row["source_hashes_json"]))))
+            payload = json.loads(str(row["skill_json"]))
             summary = KnowledgeSkillSummary(
                 final_skill_id=str(row["final_skill_id"]),
                 skill_name=str(row["skill_name"]),
                 primary_module=DirectSkillModule(str(row["primary_module"])),
                 decision_question=str(row["decision_question"]),
                 summary=str(row["core_principle"]),
+                applicable_conditions=list(payload.get("applicable_conditions", [])),
+                reasoning_steps=list(payload.get("reasoning_steps", [])),
+                invalidation_conditions=list(payload.get("invalidation_conditions", [])),
+                method_limits=list(payload.get("method_limits", payload.get("failure_modes", []))),
+                source_locators=list(payload.get("source_locators", [])),
+                activation=str(payload.get("activation", "LEGACY_SHADOW")),
                 source_hashes=source_hashes,
                 artifact_id=str(row["skill_artifact_id"]),
                 object_hash=str(row["skill_object_hash"]),

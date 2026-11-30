@@ -55,7 +55,7 @@ Architecture/acceptance contract: [`../architecture/full-market-research-team-v1
    - Official financial recovery must preserve typed lineage and exact authority semantics. A frozen exact-item report may restore a limited `NEEDS_INFO / PARTIAL` pack, but cannot self-upgrade to COMPLETE.
 
 7. **Stage 5/6 — valuation and independent debate**
-   - Precise valuation follows the canonical forecast/model artifacts only after an ObjectStore-verified typed `FinancialIntegrityEvidencePack` proves `status=SUCCEEDED / coverage_status=COMPLETE`. With PARTIAL financial coverage, only an explicitly observation-only valuation result may be registered and the `VALUATION` readiness check remains false.
+   - Quantified valuation requires verified canonical financial, forecast and model inputs. When those assumptions cannot support credible numeric forecasts, CURRENT allocation research may complete the same DAG with a sourced `QualitativeResearchBasis`. Native PARTIAL financial coverage must first satisfy the shared `reviewed_financial_member` boundary in the [financial workflow](workflow-financial-integrity.md): verified core facts, all permitted gaps explicitly reviewed, matching official originals and accounting-quality evidence, with no unresolved conflict or veto. Preserve the native data status and leave unsupported price targets/returns null; the committee and publication services still determine admission.
    - Bull and Bear read the same frozen inputs but **must use different `independent_context_id` values and must not read each other's draft**.
 
 8. **Stage 7/8 — reviewer and committee**

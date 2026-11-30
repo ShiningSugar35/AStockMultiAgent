@@ -239,6 +239,16 @@ class EastMoneyReferenceProvider(HttpProviderBase):
         }
         return payload, snapshot
 
+    @staticmethod
+    def daily_query(symbol: str, market: Market, start: str, end: str) -> dict[str, str | int]:
+        """Request identity shared by live retrieval and exact historical shadow reads."""
+        return {
+            "secid": _secid(symbol, market), "klt": 101, "fqt": 0,
+            "beg": start.replace("-", ""), "end": end.replace("-", ""),
+            "fields1": "f1,f2,f3,f4,f5,f6",
+            "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61",
+        }
+
     def fetch_daily(
         self,
         symbol: str,
@@ -251,15 +261,7 @@ class EastMoneyReferenceProvider(HttpProviderBase):
         if live:
             response, _ = self._get(
                 self.daily_endpoint,
-                params={
-                    "secid": _secid(symbol, market),
-                    "klt": 101,
-                    "fqt": 0,
-                    "beg": start.replace("-", ""),
-                    "end": end.replace("-", ""),
-                    "fields1": "f1,f2,f3,f4,f5,f6",
-                    "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61",
-                },
+                params=self.daily_query(symbol, market, start, end),
             )
         else:
             response = self._recorded_response("daily_unadjusted.json", self.daily_endpoint)

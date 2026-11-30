@@ -10,6 +10,7 @@ from typing import Literal
 from pydantic import AwareDatetime, Field, model_validator
 
 from astock.schemas.base import AStockModel
+from astock.schemas.institutional_research import QualitativeResearchBasis
 from astock.schemas.runs import CommitteeAccessPolicy, ContextBudgetReport
 
 
@@ -114,6 +115,18 @@ class CommitteeRatioRange(AStockModel):
         return self
 
 
+def _validate_return_basis(
+    expected: CommitteeRatioRange | None,
+    downside: CommitteeRatioRange | None,
+    basis: QualitativeResearchBasis | None,
+) -> None:
+    if basis is not None:
+        if expected is not None or downside is not None:
+            raise ValueError("qualitative committee ranges must be null")
+    elif expected is None or downside is None:
+        raise ValueError("unquantified committee ranges require a qualitative basis")
+
+
 class CommitteeCoverageMetrics(AStockModel):
     data_coverage: Decimal = Field(ge=0, le=1, allow_inf_nan=False)
     evidence_coverage: Decimal = Field(ge=0, le=1, allow_inf_nan=False)
@@ -189,11 +202,20 @@ class CommitteeProtocolDraft(AStockModel):
 
 class CommitteeAssessment(AStockModel):
     company_id: str = Field(min_length=1)
+    request_id: str | None = Field(
+        default=None, min_length=1, exclude_if=lambda value: value is None,
+    )
     scope: CommitteeDecisionScope
     as_of: AwareDatetime
-    expected_return_range: CommitteeRatioRange
-    downside_range: CommitteeRatioRange
+    expected_return_range: CommitteeRatioRange | None
+    downside_range: CommitteeRatioRange | None
+    qualitative_basis: QualitativeResearchBasis | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     confidence: Decimal = Field(ge=0, le=1, allow_inf_nan=False)
+    qualitative_verdict: Literal[
+        CommitteeVerdict.REJECT, CommitteeVerdict.WATCH, CommitteeVerdict.PAPER_ELIGIBLE,
+    ] | None = Field(default=None, exclude_if=lambda value: value is None)
     coverage: CommitteeCoverageMetrics
     portfolio_risk: CommitteePortfolioRiskState
     tradable: bool
@@ -221,7 +243,12 @@ class CommitteeAssessment(AStockModel):
 
     @model_validator(mode="after")
     def validate_assessment(self) -> CommitteeAssessment:
-        if self.downside_range.upper > 0:
+        _validate_return_basis(
+            self.expected_return_range, self.downside_range, self.qualitative_basis,
+        )
+        if (self.qualitative_basis is None) != (self.qualitative_verdict is None):
+            raise ValueError("qualitative committee research requires an explicit verdict")
+        if self.downside_range is not None and self.downside_range.upper > 0:
             raise ValueError("downside range cannot contain a positive upper bound")
         if self.review_at <= self.as_of:
             raise ValueError("committee review time must follow as_of")
@@ -276,6 +303,16 @@ class CommitteeAssessment(AStockModel):
         if missing:
             raise ValueError(f"material committee signals require evidence ids: {sorted(missing)}")
         return self
+
+
+    def return_basis_evidence_ids(self) -> set[str]:
+        values: set[str] = set()
+        for range_value in (self.expected_return_range, self.downside_range):
+            if range_value is not None:
+                values.update(range_value.evidence_ids)
+        if self.qualitative_basis is not None:
+            values.update(self.qualitative_basis.evidence_ids)
+        return values
 
 
 class CommitteeAssessmentSnapshot(CommitteeAssessment):
@@ -334,6 +371,9 @@ class CommitteeRuleConfig(AStockModel):
     min_evidence_coverage: Decimal = Field(ge=0, le=1)
     min_specialist_coverage: Decimal = Field(ge=0, le=1)
     min_liquidity_score: Decimal = Field(ge=0, le=1)
+    current_allocation_liquidity_rank_advisory: bool = Field(
+        default=False, exclude_if=lambda value: not value,
+    )
     max_single_position: Decimal = Field(gt=0, le=1)
     high_position_threshold: Decimal = Field(gt=0, le=1)
     min_expected_return_lower: Decimal = Field(ge=Decimal("-1"), le=Decimal("10"))
@@ -523,8 +563,11 @@ class DecisionPack(AStockModel):
     engine_version: str = Field(min_length=1)
     frozen_input_hashes: list[str] = Field(min_length=2)
     verdict: CommitteeVerdict
-    expected_return_range: CommitteeRatioRange
-    downside_range: CommitteeRatioRange
+    expected_return_range: CommitteeRatioRange | None
+    downside_range: CommitteeRatioRange | None
+    qualitative_basis: QualitativeResearchBasis | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     confidence: Decimal = Field(ge=0, le=1)
     hard_blocks: list[str]
     needs_info_task_ids: list[str]
@@ -542,6 +585,13 @@ class DecisionPack(AStockModel):
 
     @model_validator(mode="after")
     def validate_decision(self) -> DecisionPack:
+        _validate_return_basis(
+            self.expected_return_range, self.downside_range, self.qualitative_basis,
+        )
+        if self.qualitative_basis is not None and not set(
+            self.qualitative_basis.evidence_ids
+        ) <= set(self.evidence_ids):
+            raise ValueError("qualitative decision requires bound Evidence")
         for label, values in (
             ("frozen input hash", self.frozen_input_hashes),
             ("hard block", self.hard_blocks),

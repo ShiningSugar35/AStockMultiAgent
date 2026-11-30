@@ -102,13 +102,19 @@ class TradePlanViewService:
                 warnings.add("REFERENCE_PRICE_UNAVAILABLE")
 
         expected = (
-            float(decision.expected_return_range.lower),
-            float(decision.expected_return_range.upper),
+            (
+                float(decision.expected_return_range.lower),
+                float(decision.expected_return_range.upper),
+            )
+            if decision.expected_return_range is not None else None
         )
         downside = (
-            float(decision.downside_range.lower),
-            float(decision.downside_range.upper),
+            (float(decision.downside_range.lower), float(decision.downside_range.upper))
+            if decision.downside_range is not None else None
         )
+        if decision.qualitative_basis is not None:
+            warnings.discard("COMMITTEE_PRICE_RANGES_ARE_SCENARIOS_NOT_TARGETS")
+            warnings.add("QUALITATIVE_RESEARCH_WITHOUT_RETURN_OR_PRICE_TARGETS")
         expected_prices = self._scenario_range(
             reference_price_fen,
             expected,
@@ -155,6 +161,7 @@ class TradePlanViewService:
             reference_price_artifact_id=price_artifact,
             expected_return_range=expected,
             downside_return_range=downside,
+            qualitative_basis=decision.qualitative_basis,
             committee_expected_scenario_price_range_fen=expected_prices,
             committee_downside_scenario_price_range_fen=downside_prices,
             confidence=float(decision.confidence),
@@ -208,11 +215,11 @@ class TradePlanViewService:
     @staticmethod
     def _scenario_range(
         reference_price_fen: int | None,
-        returns: tuple[float, float],
+        returns: tuple[float, float] | None,
         *,
         created_at: datetime,
     ) -> PriceRangeFen | None:
-        if reference_price_fen is None:
+        if reference_price_fen is None or returns is None:
             return None
         values = [max(0, int(round(reference_price_fen * (1.0 + value)))) for value in returns]
         return PriceRangeFen(

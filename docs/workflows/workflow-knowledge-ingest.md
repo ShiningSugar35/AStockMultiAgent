@@ -2,25 +2,33 @@
 
 ## When to use
 
-Use for an explicitly approved local PDF/DOCX or preserved immutable knowledge evidence. Online community author collection is retired. Primary skill: `$knowledge-ingest`.
+用户批准摄取本地投资材料或已有来源快照，需要把其中的论证吸收为研究会实际调用的 ACTIVE 方法，并回收已完成使命的输入时，使用 `$knowledge-ingest`。在线作者历史采集已退役（retired）。主动读取获准材料中列出的公开链接和媒体。
 
 ## Flow
 
-1. Resolve the approved file/snapshot and configured source identity. Check prior hash/version to avoid duplicate ingestion. If a necessary local file is absent, identify that private input; do not fall back to browser/MCP/HTTP author collection.
-2. Inspect `private-pdf-ingest --help` / `private-docx-ingest --help`, then ingest through the existing service. Keep bytes immutable, parsing scope explicit and source identity registered. A local export proves only its declared local coverage.
-3. Preserve SourceItem → ParagraphUnit → ArgumentUnit lineage. Images require byte snapshots, page/bbox or preserved DOM locators, separate OCR and adjacent argument context. Low-confidence or incomplete interpretation remains reviewable.
-4. Distill only complete arguments with explicit premises, applicability, evidence and counter-signals. Time-specific market calls and actor-intent claims remain historical cases unless separately established as general methods.
-5. Run the existing Knowledge Skill Audit before activation. Every method binds its original immutable object/hash and the required independent authoritative evidence, receiving one `KEEP / KEEP_SCOPED / REVISE / RETIRE` result. Revision never overwrites the original.
-6. Publish through the audited registry consumed by `KnowledgeSkillProvider`; do not query internal knowledge tables as a parallel runtime API. Community popularity cannot admit a method; alpha-like rules remain subject to prospective evidence and `formal_committee_weight_allowed=false`.
-7. For retirement, use existing reference closure and lifecycle GC. Active evidence, protected FK parents and retention obligations remain. Any needed cold archive must pass manifest/hash/row-count/restore checks before deleting rows; an archive is not a blanket reason to keep every obsolete payload or create a backup tree.
+1. 核对来源身份、原件哈希和现有版本，优先复用。获准的本地 PDF 用 `private-pdf-ingest`，DOCX 用 `private-docx-ingest`，Markdown 沿用本地导入命令。本地覆盖（local coverage）按实际解析的材料和页段记录，保留相邻段落与图表定位。
+2. 阅读论证和相关媒体，抽取前提、作用链、适用条件、推理步骤及证伪条件。实质 ArgumentUnit 无权威事实反证或明显逻辑错误即 READY；不再要求额外两份正面权威证明。只有标题、问候、导航或无论点内容时可判 NO_PROPOSITION。错误局部修订，保留其余有效推理。
+3. 用 LLM 合并重复语义，形成自足方法。历史价格、比例、板块偏好与短期预测保留为带日期的案例。政策按当期事项识别职责、工具、资金、执行和经营结果，不能把机关名称或旧职能硬编码为准入规则。
+4. 完成 `review_completed=true` 的实际语义评审输入，填写方法、逐项处置及实际 reviewer。调用 `knowledge-methods-absorb <review.json>`；既有方法沿用，新增方法进入同一 audited registry。本轮材料按实际篇目核覆盖；历史已蒸馏的退役采集库不再增设全作者逐条重审门，也不把未读记录标成已读。
+5. 通过 `KnowledgeSkillProvider` 读回完整方法，确认 ACTIVE、步骤、条件、反证和边界，并让相应研究角色实际消费。ACTIVE 是可用投资方法；没有实测的收益提升、概率或 Committee 数值权重不得凭空生成。无法可信定量时保留定性结论和未知数值。
+6. 调用 `knowledge-sources-retire` 查看删除计划；已有用户授权时执行 `knowledge-sources-retire --confirm`。事务内检查现役自足方法可读、源归属和现有 FK/引用闭包，删除不再需要的原始行；对象通过现有 StorageLifecycle GC 按最新引用及文件身份删除。禁止先复制一份原始冷备份。中断后用 `knowledge-sources-dispose <manifest_hash>` 续接已登记的对象处置。
+7. 清理本任务媒体副本、阅读包、解析中间项和旧重复审计文档。现役研究直接依赖的最小原件、正式财务证据和账本记录仍保护；清理报告须区分实际删除、必要保留与扫描未完成。发现遗漏时修正生产者或扫描范围以及规范。
+
+## Review input
+
+`methods` 含稳定 `method_key`、标题、核心推理、应用条件、步骤、证伪、限制和来源定位。`item_reviews` 将每个获准篇目映射到方法；排除项给出具体理由，事实反证同时给官方或权威定位。程序核对本次明确材料的身份与逐项处置；语义去重和适用性由 LLM 判断，不用关键词代替。旧采集库的删除以用户授权、方法自足和现役引用为依据，原件同内容不扩大来源归属。
 
 ## Output
 
-Report the ingestion manifest, source snapshot/hash, actual parse/local coverage, review gaps and audited registry identity. Existing `knowledge-local-coverage` / `knowledge-coverage-audit` may inspect preserved evidence. An historical `AuthorCollectionCoverageReport` remains readable when present; it is not a required output for every local ingestion or evidence that fresh online enumeration occurred.
+交付 ACTIVE 注册表及实际消费回执，说明吸收了哪些决策方法、怎样处理事实/逻辑问题、已实际回收哪些输入。摄取条数和中间单元只属于诊断数据。不得把“已登记原文”或“已排队”当成方法准入完成。
 
 ## Stop conditions
 
-- Do not restart online author collection, pagination, login capture or a capture scheduler.
-- Do not expose cookies, credentials, private filenames/paths or source text in Git/logs.
-- Do not interpret failed/empty parsing as proof of no content, or local coverage as complete online history.
-- Do not activate a method solely because it is reviewed, visually grounded, popular or successful in one backtest.
+- 确需用户提供的私有原件、且已无可复用快照时，仅该原件记为 `NEEDS_USER_INPUT`。其余获准材料继续处理。
+- 公开原件经实际检索和替代来源核查仍不可得时，记录尝试、已读范围和 `PUBLIC_DATA_UNAVAILABLE`，结束该原件的获取。未核实的事实标为假设，缺乏依据的数值留空。已读的实质论证如无权威事实反证或明显逻辑错误，仍按 READY 规则吸收并供研究使用。
+
+## Boundaries
+
+- 方法可以来自可靠推理，无需先证明超额收益；将方法转为自动数值策略时另做相应样本外验证。
+- 不泄露凭据或私有原文，不为保留历史备份制造存储依赖，不直接改财务事实、研究裁决或交易账本。
+- 开发选型须采用并落地或删除，禁止列为观察项、WATCH 或改名搁置；投资研究的 WATCH 判断含义独立。

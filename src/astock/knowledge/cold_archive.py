@@ -576,6 +576,7 @@ class KnowledgeColdArchiveService:
         self,
         connection: sqlite3.Connection,
         archive_tables: tuple[str, ...],
+        seed: dict[str, set[int]] | None = None,
     ) -> dict[str, set[int]]:
         archive = set(archive_tables)
         all_tables = {
@@ -585,7 +586,11 @@ class KnowledgeColdArchiveService:
             ).fetchall()
         }
         protected: dict[str, set[int]] = defaultdict(set)
-        queue: deque[tuple[str, int]] = deque()
+        for table, rowids in (seed or {}).items():
+            protected[table].update(rowids)
+        queue: deque[tuple[str, int]] = deque(
+            (table, rowid) for table, rowids in protected.items() for rowid in rowids
+        )
 
         # Any surviving table is a hard root. Its FK parents inside the archive set must remain hot.
         for child in sorted(all_tables - archive):

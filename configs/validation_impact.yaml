@@ -159,6 +159,7 @@ rules:
       - tests/unit/test_provider_supplemental.py
   - name: portfolio-numeric-invariants
     changed:
+      - src/astock/market_data/official_actions.py
       - src/astock/portfolio/decision.py
       - src/astock/portfolio/implementation.py
       - src/astock/portfolio/discrete.py
@@ -177,6 +178,7 @@ rules:
       - tests/unit/test_portfolio_numeric_invariants.py
       - tests/unit/test_portfolio_decision.py
       - tests/unit/test_portfolio_total_return.py
+      - tests/unit/test_official_action_windows.py
       - tests/unit/test_phase10_portfolio_vnext.py
       - tests/integration/test_portfolio*.py
   - name: documentation-contracts
@@ -186,6 +188,9 @@ rules:
       - tests/unit/test_workflow_docs.py
       - tests/unit/test_repo_skills.py
       - tests/unit/test_company_research_continuation_docs.py
+      - tests/unit/test_phase2_scope_configs.py
+      - tests/unit/test_e02_external_qualification.py
+      - tests/unit/test_product_surface.py
   - name: bounded-current-recovery
     changed:
       - src/astock/research/recovery_evidence.py

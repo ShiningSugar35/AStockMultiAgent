@@ -9,6 +9,7 @@ import os
 import shutil
 import stat
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 from typing import Literal
 
@@ -22,6 +23,11 @@ class TreeSnapshot:
     fingerprint: str = ""
     complete: bool = True
     link_count: int = 0
+    owner_files: tuple[Path, ...] = ()
+    contains_control_state: bool = False
+    contains_workspace_control: bool = False
+    root_identity: tuple[int, int] | None = None
+    contains_runtime_storage: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,12 +122,19 @@ def snapshot_tree(root: Path, *, max_entries: int = 100_000) -> TreeSnapshot:
         return TreeSnapshot(0, 0, 0, 0)
     byte_size = file_count = dir_count = latest_mtime_ns = visited = links = 0
     complete = True
+    owner_files: list[Path] = []
+    contains_control_state = False
+    contains_workspace_control = False
+    contains_runtime_storage = False
+    root_identity = None
     digest = hashlib.sha256()
     stack = [root]
     while stack:
         current = stack.pop()
         try:
             current_stat = current.lstat()
+            if current == root and current_stat.st_ino:
+                root_identity = (current_stat.st_dev, current_stat.st_ino)
             latest_mtime_ns = max(latest_mtime_ns, current_stat.st_mtime_ns)
         except OSError:
             complete = False
@@ -131,13 +144,16 @@ def snapshot_tree(root: Path, *, max_entries: int = 100_000) -> TreeSnapshot:
             continue
         try:
             with os.scandir(current) as entries:
-                children = sorted(entries, key=lambda entry: entry.name)
+                remaining = max(0, max_entries - visited)
+                children = list(islice(entries, remaining + 1))
+                truncated = len(children) > remaining
+                if truncated:
+                    children.pop()
+                    complete = False
+                else:
+                    children.sort(key=lambda entry: entry.name)
+                visited += len(children)
                 for entry in children:
-                    visited += 1
-                    if visited > max_entries:
-                        complete = False
-                        stack.clear()
-                        break
                     try:
                         entry_stat = entry.stat(follow_symlinks=False)
                     except OSError:
@@ -149,6 +165,22 @@ def snapshot_tree(root: Path, *, max_entries: int = 100_000) -> TreeSnapshot:
                         entry_stat.st_size, entry_stat.st_mtime_ns,
                         entry_stat.st_mode, entry_stat.st_ino,
                     ), ensure_ascii=True, separators=(",", ":")).encode("ascii"))
+                    name = entry.name.casefold()
+                    if name == "owner.json":
+                        owner_files.append(Path(entry.path))
+                    if name in {".git", ".venv", ".agents", ".codex", ".ai-bridge", "user_state"}:
+                        contains_workspace_control = True
+                    runtime_storage = (
+                        name in {"objects", "manifests"} and current.name.casefold() == "runtime"
+                    ) or (
+                        name == "parquet" and current.name.casefold() == "data"
+                        and current.parent.name.casefold() == "runtime"
+                    )
+                    contains_runtime_storage |= runtime_storage
+                    if runtime_storage or name in {
+                        "state.sqlite", "state.sqlite-wal", "state.sqlite-shm",
+                    }:
+                        contains_control_state = True
                     if stat.S_ISLNK(entry_stat.st_mode) or (
                         getattr(entry_stat, "st_file_attributes", 0) & 0x400
                     ):
@@ -159,11 +191,14 @@ def snapshot_tree(root: Path, *, max_entries: int = 100_000) -> TreeSnapshot:
                     elif entry.is_file(follow_symlinks=False):
                         file_count += 1
                         byte_size += entry_stat.st_size
+                if truncated:
+                    stack.clear()
         except OSError:
             complete = False
     return TreeSnapshot(
         byte_size, file_count, dir_count, latest_mtime_ns,
-        digest.hexdigest(), complete, links,
+        digest.hexdigest(), complete, links, tuple(owner_files), contains_control_state,
+        contains_workspace_control, root_identity, contains_runtime_storage,
     )
 
 

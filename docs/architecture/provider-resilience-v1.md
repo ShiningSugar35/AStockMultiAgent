@@ -134,7 +134,7 @@ Candidate Seed 不再直接 new EastMoney adapter。必须使用 ProviderFactory
 - XSHE >= 2000 stocks
 - BJSE >= 150 stocks
 
-这些 floor 不是“当前精确上市数量”，只用于抓住明显残缺/截断响应。现行正式 FULL 门已由 `external-dependency-resilience-v1.md` 收紧为：XSHG / XSHE / BJSE **每个市场**均须有可审计 `coverage_ratio >= 99.5%`，且 release/manifest/object/snapshot identity 全链可验证。floor 单独通过不能证明 FULL。
+这些 floor 用于发现明显截断。99.5% 是逐市场行情工程覆盖指标。正式 Universe FULL 以三市官方证券分母及精确成员对账为准，保留 release/manifest/object/snapshot 可验证链。实际筛选覆盖另查成员、必需字段和分页回执，详见 external-dependency-resilience-v1.md。
 
 任何 provider 返回低于 floor、coverage ratio 不足或 lineage 校验失败时：
 

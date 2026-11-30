@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+from decimal import Decimal
 from enum import StrEnum
 
 from astock.core.artifact_reading import ArtifactReadError, decode_registered_artifact
@@ -34,6 +36,7 @@ class RecommendationFulfillmentAssessment(StrictModel):
     actionable_instruments: tuple[str, ...] = ()
     immediate_actionable_instruments: tuple[str, ...] = ()
     near_term_conditional_instruments: tuple[str, ...] = ()
+    research_allocation_instruments: tuple[str, ...] = ()
     researched_instruments: tuple[str, ...] = ()
     watch_instruments: tuple[str, ...] = ()
     direct_seed_report_ids: tuple[str, ...] = ()
@@ -63,6 +66,33 @@ def _company_id(value: str) -> str:
     return symbol
 
 
+def _seed_pages_exhausted(reports: tuple[ResearchSeedReport, ...]) -> bool:
+    """An exhausted cursor must cover every earlier page of the same supply."""
+    if len(reports) <= 1:
+        return bool(reports and reports[0].remaining_market_candidate_count == 0)
+    scopes: dict[str, list[ResearchSeedReport]] = {}
+    for report in reports:
+        scope = report.screening_scope_hash or report.report_id
+        scopes.setdefault(scope, []).append(report)
+    for pages in scopes.values():
+        covered = [
+            set(page.excluded_company_ids) | {s.company_id for s in page.seeds} for page in pages
+        ]
+        visited = set().union(*covered)
+        if any(
+            page.remaining_market_candidate_count is None
+            or page.remaining_market_candidate_count > len(visited - members)
+            for page, members in zip(pages, covered, strict=True)
+        ):
+            return False
+        if not any(
+            page.remaining_market_candidate_count == 0 and members == visited
+            for page, members in zip(pages, covered, strict=True)
+        ):
+            return False
+    return True
+
+
 class RecommendationFulfillmentService:
     """Inspect exact same-request sealed outputs; never create recommendation authority."""
 
@@ -76,6 +106,7 @@ class RecommendationFulfillmentService:
         coverage: CapabilityCoverageReceipt,
         *,
         next_batch_limit: int = 12,
+        at: datetime | None = None,
     ) -> RecommendationFulfillmentAssessment | None:
         request = InvestorRequestEnvelope.model_validate(request.model_dump())
         coverage = CapabilityCoverageReceipt.model_validate(coverage.model_dump())
@@ -114,9 +145,43 @@ class RecommendationFulfillmentService:
                 satisfied=False,
                 next_action="REBUILD_CURRENT_RECOMMENDATION_RECEIPT",
             )
-        immediate, conditional = self._actionability(receipt)
-        # Stale quotes and conditional entries remain watch items.
-        actionable = immediate
+        from astock.investor_orchestration.full_research import (
+            FullResearchRecommendationService,
+            equity_allocation_limits,
+        )
+        from astock.investor_orchestration.store import InvestorOrchestrationStore
+
+        mandate = FullResearchRecommendationService(
+            InvestorOrchestrationStore(self.state.path) if self.state is not None else None,
+            objects=self.objects,
+        )
+        try:
+            contract_matches = mandate.matches_request_contract(request, receipt.request_contract)
+        except ValueError:
+            contract_matches = False
+        if not contract_matches:
+            return RecommendationFulfillmentAssessment(
+                **base, state=RecommendationFulfillmentState.REFRESH_CURRENT_RESEARCH,
+                satisfied=False, next_action="REBUILD_CURRENT_RECOMMENDATION_RECEIPT",
+            )
+        immediate, conditional = self._actionability(receipt, at=at or datetime.now(UTC))
+        from astock.investor_orchestration.domain_contracts import is_current_allocation_research
+
+        research_allocations = (
+            self._research_allocations(receipt) if is_current_allocation_research(request) else ()
+        )
+        # A sealed current research allocation can finish after market close.
+        # Execution permissions remain separately reported as immediate or conditional.
+        actionable = research_allocations if is_current_allocation_research(request) else immediate
+        _, _, total_cap = equity_allocation_limits(
+            receipt.request_contract.portfolio_assumptions.user_constraints,
+            Decimal("1"), Decimal("1"), Decimal("1"),
+        )
+        investable_cash = max(
+            Decimal("0"),
+            receipt.portfolio.cash - receipt.portfolio.capital * (Decimal("1") - total_cap),
+        )
+        unused_slots = not target or (minimum < target and len(actionable) < target)
         researched = tuple(sorted(receipt.candidate_universe))
         researched_company_ids = {_company_id(value) for value in researched}
         watch = tuple(
@@ -145,25 +210,33 @@ class RecommendationFulfillmentService:
             seed for report in seed_reports for seed in report.seeds
             if seed.company_id not in researched_company_ids
         ]
+        excluded: set[str] = set()
         if remaining:
-            from astock.investor_orchestration.full_research import (
-                FullResearchRecommendationService,
-            )
-
             excluded = FullResearchRecommendationService().unaffordable_seeds(
-                receipt.request_contract, remaining
+                receipt.request_contract, remaining,
+                available_cash=investable_cash if actionable and unused_slots else None,
             )
             remaining = [seed for seed in remaining if seed.seed_id not in excluded]
         ranked_seeds = sorted(
             remaining, key=lambda item: (-item.research_priority_score, item.company_id)
         )
-        next_candidates = tuple(
-            dict.fromkeys(seed.company_id for seed in ranked_seeds)
-        )[:next_batch_limit]
+        priced_out = {
+            seed.company_id for report in seed_reports for seed in report.seeds
+            if excluded and seed.seed_id in excluded
+        }
+        settled = researched_company_ids | priced_out
+        prior_unresolved = sorted({
+            code for report in seed_reports for code in report.excluded_company_ids
+            if code not in settled
+        })
+        next_candidates = tuple(dict.fromkeys([
+            *(seed.company_id for seed in ranked_seeds), *prior_unresolved,
+        ]))[:next_batch_limit]
         exclusions = tuple(
             sorted(
                 {
                     *researched_company_ids,
+                    *(code for report in seed_reports for code in report.excluded_company_ids),
                     *(
                         seed.company_id
                         for report in seed_reports
@@ -172,17 +245,49 @@ class RecommendationFulfillmentService:
                 }
             )
         )
-        if not receipt.publication.formal_recommendation_allowed:
+        missing_research = any(
+            any(marker in reason for marker in ("INCOMPLETE", "UNAVAILABLE", "MISSING"))
+            for candidate in receipt.candidate_rankings for reason in candidate.rejection_reasons
+        )
+        more_pages = not _seed_pages_exhausted(seed_reports)
+        screening_complete = bool(seed_reports) and all(
+            report.screening_denominator_complete for report in seed_reports
+        )
+        independent_work = bool(next_candidates) or more_pages
+        formal = receipt.publication.formal_recommendation_allowed
+        if (not formal and not (missing_research and independent_work)) or (
+            missing_research and not independent_work and screening_complete
+            and (not actionable or (unused_slots and investable_cash > 0))
+        ):
             return RecommendationFulfillmentAssessment(
                 **base, state=RecommendationFulfillmentState.REFRESH_CURRENT_RESEARCH,
                 satisfied=False, next_action="REBUILD_CURRENT_RECOMMENDATION_RECEIPT",
             )
-        if universe_formal is True and (len(actionable) >= minimum or not next_candidates):
+        supplied = bool(actionable) and len(actionable) >= minimum
+        # Sealing verifies each frozen budget against the allocator. At least one
+        # funded name must have tried all remaining cash: an explicit name/industry
+        # cap alone cannot turn still-investable cash into a technical remainder.
+        deployed = bool(actionable) and set(actionable) == {
+            position.instrument_id for position in receipt.portfolio.positions
+        } and all(position.sizing is not None
+                  and position.sizing.allocation_mode == "FULL_INVESTMENT"
+                  for position in receipt.portfolio.positions) and any(
+            position.sizing is not None and position.sizing.budget_before_rounding >= (
+                position.target_amount + investable_cash
+            ) for position in receipt.portfolio.positions
+        )
+        if supplied and unused_slots and investable_cash > 0 and not deployed:
+            supplied = not next_candidates and not more_pages and screening_complete
+        exhausted = not independent_work and screening_complete and all(
+            set(report.excluded_company_ids) <= settled for report in seed_reports
+        )
+        if formal and universe_formal is True and screening_complete and (supplied or exhausted):
             return RecommendationFulfillmentAssessment(
                 **base,
-                actionable_instruments=actionable,
+                actionable_instruments=immediate,
                 immediate_actionable_instruments=immediate,
                 near_term_conditional_instruments=conditional,
+                research_allocation_instruments=research_allocations,
                 researched_instruments=researched,
                 watch_instruments=watch,
                 direct_seed_report_ids=report_ids,
@@ -192,21 +297,27 @@ class RecommendationFulfillmentService:
                 state=RecommendationFulfillmentState.SATISFIED,
                 satisfied=True,
                 next_action=(
-                    "PUBLISH_AVAILABLE_SUPPLY_AND_CASH" if len(actionable) < target
+                    "PUBLISH_AVAILABLE_SUPPLY_AND_CASH" if not supplied
                     else "PUBLISH_VERIFIED_RECOMMENDATION"
                 ),
             )
-        if universe_formal is not True:
+        if universe_formal is not True or (
+            not next_candidates and not screening_complete
+        ):
             state = RecommendationFulfillmentState.RECOVER_FORMAL_UNIVERSE
             action = "RECOVER_OFFICIAL_UNIVERSE_AND_REGENERATE_SEEDS"
-        else:
+        elif next_candidates:
             state = RecommendationFulfillmentState.EXPAND_EXISTING_SEEDS
             action = "DEEP_RESEARCH_NEXT_CANDIDATE_BATCH"
+        else:
+            state = RecommendationFulfillmentState.GENERATE_NEXT_SEED_BATCH
+            action = "GENERATE_NEXT_SEED_BATCH_WITH_EXCLUSIONS"
         return RecommendationFulfillmentAssessment(
             **base,
-            actionable_instruments=actionable,
+            actionable_instruments=immediate,
             immediate_actionable_instruments=immediate,
             near_term_conditional_instruments=conditional,
+            research_allocation_instruments=research_allocations,
             researched_instruments=researched,
             watch_instruments=watch,
             direct_seed_report_ids=report_ids,
@@ -225,8 +336,13 @@ class RecommendationFulfillmentService:
             return None
         count = request.requested_stock_count()
         if count is not None:
+            minimum = request.metadata.get("recommendation_minimum_actionable")
+            target = request.metadata.get("recommendation_target_actionable")
+            if type(minimum) is int and type(target) is int and 0 <= minimum <= target == count:
+                return minimum, target
             return count, count
-        return recommendation_quantity_targets(request.raw_text)
+        parsed = recommendation_quantity_targets(request.raw_text)
+        return parsed if parsed is not None or request.entity_ids else (0, 0)
 
     def _receipt(self, artifact_id: str, request_id: str) -> RecommendationResearchReceipt:
         record = self.state.artifact_record(artifact_id)
@@ -245,12 +361,29 @@ class RecommendationFulfillmentService:
         return receipt
 
     @staticmethod
+    def _research_allocations(receipt: RecommendationResearchReceipt) -> tuple[str, ...]:
+        if (not receipt.publication.formal_recommendation_allowed
+                or not receipt.request_contract.current_recommendation
+                or receipt.request_contract.decision_context != "NEW_ALLOCATION"):
+            return ()
+        eligible = {item.instrument_id for item in receipt.candidate_rankings if item.eligible}
+        return tuple(sorted(
+            position.instrument_id for position in receipt.portfolio.positions
+            if position.instrument_id in eligible
+            and position.target_weight > 0 and position.target_shares > 0
+            and position.target_amount > 0
+        ))
+
+    @staticmethod
     def _actionability(
-        receipt: RecommendationResearchReceipt,
+        receipt: RecommendationResearchReceipt, *, at: datetime | None = None,
     ) -> tuple[tuple[str, ...], tuple[str, ...]]:
         if not receipt.publication.formal_recommendation_allowed:
             return (), ()
         execution = {item.instrument_id: item for item in receipt.execution_plans}
+        instant_allowed = receipt.instant_trade_parameters_allowed_at(
+            at or receipt.source_snapshot.captured_at,
+        )
         immediate: list[str] = []
         conditional: list[str] = []
         for position in receipt.portfolio.positions:
@@ -259,18 +392,15 @@ class RecommendationFulfillmentService:
                 position.target_weight <= 0
                 or position.target_shares <= 0
                 or plan is None
-                or plan.buy_range_low is None
-                or plan.buy_range_high is None
-                or plan.maximum_acceptable_price is None
             ):
                 continue
             buy_low = plan.buy_range_low
             buy_high = plan.buy_range_high
             maximum_price = plan.maximum_acceptable_price
             current_entry = (
-                plan.quote_fresh
-                and plan.instant_quantity_allowed
+                instant_allowed
                 and (plan.initial_shares is not None and plan.initial_shares > 0)
+                and buy_low is not None and buy_high is not None and maximum_price is not None
                 and buy_low <= plan.reference_price <= buy_high
                 and plan.reference_price <= maximum_price
             )
@@ -288,20 +418,9 @@ class RecommendationFulfillmentService:
     def _seed_reports(
         self, receipt: RecommendationResearchReceipt
     ) -> tuple[ResearchSeedReport, ...]:
-        reports: list[ResearchSeedReport] = []
-        for artifact_id, expected_hash in sorted(receipt.input_artifact_hashes.items()):
-            record = self.state.artifact_record(artifact_id)
-            if record is None or record["type"] != "ResearchSeedReport":
-                continue
-            if str(record["object_hash"]) != expected_hash:
-                raise ValueError("recommendation seed lineage hash differs from sealed receipt")
-            report = decode_registered_artifact(
-                self.objects.get_bytes(expected_hash),
-                ResearchSeedReport,
-                registry_schema_version=str(record["schema_version"]),
-            )
-            reports.append(report)
-        return tuple(reports)
+        from astock.investor_orchestration.full_research import load_frozen_seed_reports
+
+        return load_frozen_seed_reports(self.state, self.objects, receipt)
 
 
 __all__ = [

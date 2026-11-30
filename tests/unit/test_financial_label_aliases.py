@@ -177,7 +177,23 @@ def test_same_statement_alias_cannot_shadow_another_field(tmp_path: Path) -> Non
 
 
 def test_existing_production_mappings_remain_strict_until_aliases_are_reviewed() -> None:
-    mappings = load_financial_field_mappings(
-        ROOT / "configs" / "financial_field_mappings.yaml"
-    )
-    assert mappings and all(not m.official_label_aliases for m in mappings)
+    # Ping An Bank Q3 2026, CNINFO 1225620609, consolidated pages 29 and 33 (CNY millions).
+    reviewed = {
+        (FinancialFieldCode.TOTAL_EQUITY, "股东权益合计"):
+            ("股东权益合计 556,701 551,184", Decimal("556701")),
+        (FinancialFieldCode.CASH_BEGINNING, "年初现金及现金等价物余额"):
+            ("加：年初现金及现金等价物余额 342,635 256,946", Decimal("342635")),
+        (FinancialFieldCode.NET_CASH_INVESTING, "投资活动产生/(使用)的现金流量净额"):
+            ("投资活动产生/(使用)的现金流量净额 6,503 (13,245)", Decimal("6503")),
+        (FinancialFieldCode.NET_CASH_FINANCING, "筹资活动使用的现金流量净额"):
+            ("筹资活动使用的现金流量净额 (281,209) (80,581)", Decimal("-281209")),
+    }
+    mappings = load_financial_field_mappings(ROOT / "configs" / "financial_field_mappings.yaml")
+    configured = {
+        (mapping.field_code, alias): mapping
+        for mapping in mappings for alias in mapping.official_label_aliases
+    }
+    assert configured.keys() == reviewed.keys()
+    for key, (line, expected) in reviewed.items():
+        matches = _logical_row_values(line, _field_label_pattern(configured[key]), 2)
+        assert [match[2] for match in matches] == [expected]

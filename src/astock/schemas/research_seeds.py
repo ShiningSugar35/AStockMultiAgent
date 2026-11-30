@@ -239,7 +239,7 @@ class ResearchSeedRequest(AStockModel):
     liquidity_release_id: str | None = Field(
         default=None, min_length=1, max_length=160, exclude_if=lambda value: value is None,
     )
-    excluded_company_ids: list[str] = Field(default_factory=list, max_length=5000)
+    excluded_company_ids: list[str] = Field(default_factory=list)
     live: bool = False
 
     @field_validator("excluded_company_ids")
@@ -276,6 +276,15 @@ class ResearchSeedReport(AStockModel):
         ResearchUniverseCoverageStatus.UNAVAILABLE
     )
     formal_full_market_coverage_allowed: bool = False
+    screening_scope_hash: str | None = Field(
+        default=None, pattern=_SHA256_PATTERN, exclude_if=lambda v: v is None,
+    )
+    screened_market_counts: dict[Market, int] = Field(
+        default_factory=dict, exclude_if=lambda v: not v,
+    )
+    remaining_market_candidate_count: int | None = Field(
+        default=None, ge=0, exclude_if=lambda value: value is None,
+    )
     market_seed_count: int = Field(ge=0)
     breadth_seed_count: int = Field(default=0, ge=0)
     long_horizon_value_seed_count: int = Field(default=0, ge=0)
@@ -296,6 +305,15 @@ class ResearchSeedReport(AStockModel):
         if value != sorted(set(value)):
             raise ValueError("research-seed report lists must be sorted and unique")
         return value
+
+    @property
+    def screening_denominator_complete(self) -> bool:
+        proof = self.universe_coverage_proof
+        return bool(proof and proof.formal_full_market_coverage_allowed and all(
+            item.missing_count == 0 and item.extra_count == 0
+            and self.screened_market_counts.get(item.market) == item.denominator_count
+            for item in proof.market_reconciliations
+        ))
 
     @model_validator(mode="before")
     @classmethod
@@ -344,6 +362,13 @@ class ResearchSeedReport(AStockModel):
             normalized is UniverseCoverageLevel.OFFICIAL_DENOMINATOR_RECONCILED
         )
         return payload
+
+    @field_validator("screened_market_counts")
+    @classmethod
+    def validate_screened_counts(cls, counts: dict[Market, int]) -> dict[Market, int]:
+        if any(count < 0 for count in counts.values()):
+            raise ValueError("screened market counts must be nonnegative")
+        return counts
 
     @model_validator(mode="after")
     def validate_counts(self) -> ResearchSeedReport:

@@ -9,6 +9,7 @@ from typing import Literal
 from pydantic import AwareDatetime, Field, field_validator, model_validator
 
 from astock.schemas.base import AStockModel
+from astock.schemas.institutional_research import QualitativeResearchBasis
 from astock.schemas.policy_transmission import EvidenceQuote, PolicyMeasure
 
 
@@ -85,6 +86,9 @@ class CompanyResearchIntent(AStockModel):
 
 class PolicyRegimeProfile(AStockModel):
     schema_version: str = "policy-regime-profile-v1"
+    missing_public_facts: tuple[str, ...] = Field(
+        default=(), max_length=16, exclude_if=lambda v: not v,
+    )
     measures: tuple[PolicyMeasure, ...] = Field(
         default=(), max_length=16, exclude_if=lambda v: not v,
     )
@@ -93,7 +97,7 @@ class PolicyRegimeProfile(AStockModel):
     company_id: str | None = Field(
         default=None, pattern=r"^\d{6}$", exclude_if=lambda v: v is None,
     )
-    evidence_ids: list[str] = Field(min_length=1)
+    evidence_ids: list[str]
     summary: str = Field(min_length=1)
 
     @field_validator("evidence_ids")
@@ -109,6 +113,15 @@ class PolicyRegimeProfile(AStockModel):
 
     @model_validator(mode="after")
     def bound_observations(self) -> PolicyRegimeProfile:
+        if not self.evidence_ids and not self.missing_public_facts:
+            raise ValueError("completed policy profile requires evidence")
+        if any(not fact.strip() for fact in self.missing_public_facts):
+            raise ValueError("missing policy facts require specific bounded questions")
+        if any(
+            role.source_date > self.as_of.date()
+            for measure in self.measures for role in measure.responsibilities
+        ):
+            raise ValueError("responsibility source postdates the policy profile")
         if self.company_id is None and any(
             event.event == "CASH_RECEIPT_OBSERVED"
             for measure in self.measures for event in measure.events
@@ -190,9 +203,18 @@ class IndependentBullCase(AStockModel):
     company_id: str = Field(pattern=r"^\d{6}$")
     independent_context_id: str = Field(min_length=1)
     case: str = Field(min_length=1)
-    valuation_per_share: Decimal = Field(gt=0)
+    valuation_per_share: Decimal | None = Field(gt=0)
+    qualitative_basis: QualitativeResearchBasis | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     positions: list[ResearchCasePosition] = Field(default_factory=list, max_length=32)
 
+
+    @model_validator(mode="after")
+    def validate_valuation_basis(self) -> IndependentBullCase:
+        if (self.valuation_per_share is None) != (self.qualitative_basis is not None):
+            raise ValueError("unquantified independent case requires qualitative evidence")
+        return self
 
 class IndependentBearCase(AStockModel):
     schema_version: str = "independent-bear-case-v1"
@@ -200,9 +222,18 @@ class IndependentBearCase(AStockModel):
     company_id: str = Field(pattern=r"^\d{6}$")
     independent_context_id: str = Field(min_length=1)
     case: str = Field(min_length=1)
-    valuation_per_share: Decimal = Field(gt=0)
+    valuation_per_share: Decimal | None = Field(gt=0)
+    qualitative_basis: QualitativeResearchBasis | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     positions: list[ResearchCasePosition] = Field(default_factory=list, max_length=32)
 
+
+    @model_validator(mode="after")
+    def validate_valuation_basis(self) -> IndependentBearCase:
+        if (self.valuation_per_share is None) != (self.qualitative_basis is not None):
+            raise ValueError("unquantified independent case requires qualitative evidence")
+        return self
 
 class ModelRiskValidationReport(AStockModel):
     schema_version: str = "model-risk-validation-report-v1"

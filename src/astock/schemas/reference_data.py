@@ -80,6 +80,9 @@ class BaoStockRawEnvelopeV1(AStockModel):
 
 
 class ReferenceCoverage(AStockModel):
+    official_action_review_snapshot_id: str | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     requested_start: date | None = None
     requested_end: date | None = None
     actual_start: date | None = None
@@ -101,9 +104,21 @@ class ReferenceCoverage(AStockModel):
             raise ValueError("requested_end must not precede requested_start")
         if self.actual_start and self.actual_end and self.actual_end < self.actual_start:
             raise ValueError("actual_end must not precede actual_start")
-        if self.status is ReferenceCoverageStatus.COMPLETE and self.record_count == 0:
+        if self.official_action_review_snapshot_id and (
+            self.requested_start is None or self.requested_end is None
+            or self.status is not ReferenceCoverageStatus.COMPLETE
+        ):
+            raise ValueError("reviewed corporate actions require complete bounded coverage")
+        if (self.status is ReferenceCoverageStatus.COMPLETE and self.record_count == 0
+                and not self.official_action_review_snapshot_id):
             raise ValueError("COMPLETE coverage requires records")
         return self
+
+    def validate_action_scope(self, kind: ReferenceDatasetKind, raw_ids: list[str]) -> None:
+        review = self.official_action_review_snapshot_id
+        if review is not None and (kind is not ReferenceDatasetKind.CORPORATE_ACTION
+                                   or review not in raw_ids):
+            raise ValueError("official action review must be a corporate-action release input")
 
 
 class InstrumentRecord(AStockModel):
@@ -159,6 +174,9 @@ class DailyBarObservation(AStockModel):
     low: Decimal = Field(gt=0)
     close: Decimal = Field(gt=0)
     previous_close: Decimal | None = Field(default=None, gt=0)
+    reported_price_decimals: int | None = Field(
+        default=None, ge=0, strict=True, exclude_if=lambda value: value is None,
+    )
     volume: Decimal = Field(ge=0)
     volume_unit: VolumeUnit = VolumeUnit.SHARE
     amount: Decimal | None = Field(default=None, ge=0)
@@ -252,6 +270,7 @@ class ReferenceBatch(_CurrentReferenceModel):
         }[self.dataset_kind]
         if any(not isinstance(item, expected) for item in self.records):
             raise ValueError("reference batch contains a record of the wrong dataset kind")
+        self.coverage.validate_action_scope(self.dataset_kind, self.raw_snapshot_ids)
         if self.coverage.record_count != len(self.records):
             raise ValueError("coverage record_count must match records")
         if len(set(self.raw_snapshot_ids)) != len(self.raw_snapshot_ids):
@@ -281,7 +300,7 @@ class ReferenceFileDescriptor(AStockModel):
     path: str
     sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     schema_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
-    row_count: int = Field(gt=0)
+    row_count: int = Field(ge=0)
     logical_content_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
@@ -307,7 +326,12 @@ class DatasetReleaseManifest(_CurrentReferenceModel):
 
     @model_validator(mode="after")
     def _manifest_integrity(self) -> DatasetReleaseManifest:
+        self.coverage.validate_action_scope(self.dataset_kind, self.raw_snapshot_ids)
         files = [*self.observation_files, *self.canonical_files]
+        if any(item.row_count == 0 for item in files) and not (
+            self.coverage.record_count == 0 and self.coverage.official_action_review_snapshot_id
+        ):
+            raise ValueError("zero-row reference files require a reviewed corporate-action window")
         paths = [item.path for item in files]
         if len(set(paths)) != len(paths):
             raise ValueError("release file paths must be unique")

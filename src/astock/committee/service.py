@@ -2,16 +2,23 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal
+from pathlib import Path
 from typing import Any, cast
+
+from pydantic import BaseModel
 
 from astock.committee.repository import CommitteeRepository
 from astock.core.hashing import canonical_json_bytes, content_hash, sha256_bytes
 from astock.core.object_store import ObjectStore
 from astock.core.policy import PolicyEngine
 from astock.core.state import StateStore
+from astock.evidence.repository import EvidenceRepository
+from astock.investor_orchestration.models import InvestorRequestEnvelope
 from astock.research.institutional import require_active_institutional_inputs
+from astock.research.team import ResearchTeamService, role_artifact_id, verify_role_completion
 from astock.schemas import (
     BaseCasePack,
     CommitteeAccessPolicy,
@@ -58,9 +65,34 @@ from astock.schemas import (
     SpecialistRoutePlan,
     TradeProtocol,
 )
-from astock.schemas.base import AStockModel
+from astock.schemas.full_research import (
+    ChallengerAssessment,
+    CompanyFundamentalSnapshot,
+    FinancialQualityAssessment,
+    GovernanceAssessment,
+)
+from astock.schemas.institutional_research import ValuationPack
+from astock.schemas.reference_data import DatasetReleaseManifest
+from astock.schemas.research_team import (
+    IndependentBearCase,
+    IndependentBullCase,
+    ResearchRoleOutput,
+    ResearchRoleResult,
+    ResearchTeamPlan,
+)
 
-_INITIAL_ARTIFACT_MODELS: dict[str, type[AStockModel]] = {
+_CURRENT_MEMBER_ROLES = {
+    "CompanyFundamentalSnapshot": "FUNDAMENTAL",
+    "FinancialQualityAssessment": "FINANCIAL_INTEGRITY",
+    "FinancialIntegrityEvidencePack": "FINANCIAL_INTEGRITY",
+    "GovernanceAssessment": "GOVERNANCE",
+    "ValuationPack": "VALUATION",
+    "IndependentBullCase": "BULL",
+    "IndependentBearCase": "BEAR",
+    "ChallengerAssessment": "REVIEWER",
+}
+
+_INITIAL_ARTIFACT_MODELS: dict[str, type[BaseModel]] = {
     "FrozenEvidencePack": FrozenEvidencePack,
     "BaseCasePack": BaseCasePack,
     "SpecialistRoutePlan": SpecialistRoutePlan,
@@ -75,6 +107,17 @@ _INITIAL_ARTIFACT_MODELS: dict[str, type[AStockModel]] = {
     "HoldingEvidenceUpdate": HoldingEvidenceUpdate,
     "HoldingReviewPack": HoldingReviewPack,
     "PositionActionProposal": PositionActionProposal,
+    "InvestorRequestEnvelope": InvestorRequestEnvelope,
+    "ResearchTeamPlan": ResearchTeamPlan,
+    "ResearchRoleOutput": ResearchRoleOutput,
+    "ResearchRoleResult": ResearchRoleResult,
+    "CompanyFundamentalSnapshot": CompanyFundamentalSnapshot,
+    "FinancialQualityAssessment": FinancialQualityAssessment,
+    "GovernanceAssessment": GovernanceAssessment,
+    "ValuationPack": ValuationPack,
+    "IndependentBullCase": IndependentBullCase,
+    "IndependentBearCase": IndependentBearCase,
+    "ChallengerAssessment": ChallengerAssessment,
 }
 
 _EXPECTED_ROLES = {
@@ -92,6 +135,17 @@ _EXPECTED_ROLES = {
     "HoldingEvidenceUpdate": CommitteeInputRole.LIFECYCLE,
     "HoldingReviewPack": CommitteeInputRole.LIFECYCLE,
     "PositionActionProposal": CommitteeInputRole.LIFECYCLE,
+    "InvestorRequestEnvelope": CommitteeInputRole.STATE,
+    "ResearchTeamPlan": CommitteeInputRole.STATE,
+    "ResearchRoleOutput": CommitteeInputRole.STATE,
+    "ResearchRoleResult": CommitteeInputRole.STATE,
+    "CompanyFundamentalSnapshot": CommitteeInputRole.PRIMARY,
+    "FinancialQualityAssessment": CommitteeInputRole.FINANCIAL,
+    "GovernanceAssessment": CommitteeInputRole.PRIMARY,
+    "ValuationPack": CommitteeInputRole.PRIMARY,
+    "IndependentBullCase": CommitteeInputRole.SPECIALIST,
+    "IndependentBearCase": CommitteeInputRole.COUNTER_CASE,
+    "ChallengerAssessment": CommitteeInputRole.COUNTER_CASE,
 }
 
 _GENERATED_ARTIFACT_TYPES = {
@@ -125,7 +179,7 @@ class CommitteeExecution:
 
 @dataclass(frozen=True, slots=True)
 class _LoadedInputs:
-    by_type: dict[str, list[AStockModel]]
+    by_type: dict[str, list[BaseModel]]
     evidence_ids: set[str]
     claim_ids: set[str]
     skill_versions: dict[str, str]
@@ -204,7 +258,10 @@ class CommitteeService:
             verdict=prepared.decision.verdict,
             hard_blocks=prepared.decision.hard_blocks,
             counter_case_trigger_codes=prepared.triggers,
-            missing_counter_case=(bool(prepared.triggers) and prepared.counter_case is None),
+            missing_counter_case=(
+                bool(prepared.triggers) and prepared.counter_case is None
+                and not self._current_counter_case_ready(prepared.loaded)
+            ),
             investigation_reason_codes=sorted(task.reason_code for task in prepared.tasks),
             context_budget=prepared.decision.context_budget,
             created_at=request.assessment.as_of,
@@ -705,8 +762,7 @@ class CommitteeService:
         task_ids = sorted(task.task_id for task in tasks)
         evidence_ids = sorted(
             set(assessment.support_evidence_ids)
-            | set(assessment.expected_return_range.evidence_ids)
-            | set(assessment.downside_range.evidence_ids)
+            | assessment.return_basis_evidence_ids()
             | set(assessment.coverage.evidence_ids)
             | set(assessment.portfolio_risk.evidence_ids)
             | set(assessment.protocol.evidence_ids)
@@ -731,6 +787,7 @@ class CommitteeService:
             verdict=verdict,
             expected_return_range=assessment.expected_return_range,
             downside_range=assessment.downside_range,
+            qualitative_basis=assessment.qualitative_basis,
             confidence=assessment.confidence,
             hard_blocks=hard_blocks,
             needs_info_task_ids=task_ids,
@@ -864,12 +921,10 @@ class CommitteeService:
             )
         return rules, object_hash
 
-    def _load_and_validate_initial_inputs(
-        self,
-        request: CommitteeDecisionRequest,
-        rules: CommitteeRuleConfig,
-    ) -> _LoadedInputs:
-        by_type: dict[str, list[AStockModel]] = {}
+    def _registered_inputs_by_type(
+        self, request: CommitteeDecisionRequest,
+    ) -> dict[str, list[BaseModel]]:
+        by_type: dict[str, list[BaseModel]] = {}
         for reference in request.artifact_references:
             model_type = _INITIAL_ARTIFACT_MODELS.get(reference.artifact_type)
             if model_type is None:
@@ -885,11 +940,26 @@ class CommitteeService:
             model = model_type.model_validate_json(
                 self.object_store.get_bytes(reference.object_sha256)
             )
-            artifact_as_of = getattr(model, "as_of", None)
-            if artifact_as_of is not None and artifact_as_of > request.assessment.as_of:
-                raise ValueError("committee input as_of cannot be later than the decision as_of")
             by_type.setdefault(reference.artifact_type, []).append(model)
+        return by_type
 
+    def _load_and_validate_initial_inputs(
+        self,
+        request: CommitteeDecisionRequest,
+        rules: CommitteeRuleConfig,
+    ) -> _LoadedInputs:
+        by_type = self._registered_inputs_by_type(request)
+
+        if by_type.get("ResearchTeamPlan"):
+            return self._load_current_research_inputs(request, by_type)
+
+        for models in by_type.values():
+            for model in models:
+                artifact_as_of = getattr(model, "as_of", None)
+                if artifact_as_of is not None and artifact_as_of > request.assessment.as_of:
+                    raise ValueError(
+                        "committee input as_of cannot be later than the decision as_of"
+                    )
         for required in (
             "FrozenEvidencePack",
             "BaseCasePack",
@@ -1041,6 +1111,230 @@ class CommitteeService:
             skill_versions=dict(sorted(skill_versions.items())),
         )
 
+    def _load_current_research_inputs(
+        self,
+        request: CommitteeDecisionRequest,
+        by_type: dict[str, list[BaseModel]],
+    ) -> _LoadedInputs:
+        """Adapt registered team members; retain the same verdict and audit pipeline."""
+        required = (
+            *_CURRENT_MEMBER_ROLES, "InstitutionalDecisionContext",
+            "InvestorRequestEnvelope", "ResearchTeamPlan",
+        )
+        if any(len(by_type.get(name, ())) != 1 for name in required):
+            raise ValueError("current committee requires one member of every research role")
+        if request.assessment.scope is not CommitteeDecisionScope.NEW_CANDIDATE or any(
+            by_type.get(name)
+            for name in ("FrozenEvidencePack", "BaseCasePack", "SpecialistRoutePlan")
+        ):
+            raise ValueError("current research cannot mix legacy or holding committee inputs")
+        envelope = cast(InvestorRequestEnvelope, by_type["InvestorRequestEnvelope"][0])
+        plan = cast(ResearchTeamPlan, by_type["ResearchTeamPlan"][0])
+        context = cast(InstitutionalDecisionContext, by_type["InstitutionalDecisionContext"][0])
+        if request.assessment.request_id != envelope.request_id:
+            raise ValueError("current committee must bind the same investor request")
+        reused_plan = envelope.metadata.get("reused_research_plan_id")
+        if reused_plan is not None and reused_plan != plan.plan_id:
+            raise ValueError("frozen request specifies a different research plan")
+        if request.assessment.protocol.evidence_snapshot_id != context.context_id:
+            raise ValueError("current committee protocol must bind its decision context")
+        if request.assessment.protocol.skill_versions or request.member_bindings:
+            raise ValueError("team research cannot invent legacy skill executions or bindings")
+        if envelope.research_mode != "CURRENT":
+            raise ValueError("historical research requires the historical point-in-time workflow")
+        if plan.company_id is not None and plan.company_id != request.assessment.company_id:
+            raise ValueError("research plan company identity mismatch")
+        self._validate_current_role_bindings(request, by_type, plan)
+        valuation = cast(ValuationPack, by_type["ValuationPack"][0])
+        identities = {request.assessment.company_id}
+        anchor = valuation.market_price_anchor
+        if anchor is not None:
+            source = self._registry_row(anchor.source_artifact_id)
+            if source and source["type"] == "DatasetReleaseManifest":
+                if source["object_hash"] != anchor.source_object_hash:
+                    raise ValueError("current committee price source hash mismatch")
+                manifest = DatasetReleaseManifest.model_validate_json(
+                    self.object_store.get_bytes(anchor.source_object_hash)
+                )
+                market, separator, code = manifest.scope_key.partition(":")
+                if separator and market in {"XSHG", "XSHE", "BJSE"}:
+                    if request.assessment.company_id not in {code, manifest.scope_key}:
+                        raise ValueError("current committee price source company identity mismatch")
+                    identities.update({code, manifest.scope_key, f"{code}.{market}"})
+        evidence_ids: set[str] = set()
+        for name in (*_CURRENT_MEMBER_ROLES, "InstitutionalDecisionContext"):
+            model = by_type[name][0]
+            identity = getattr(model, "company_id", getattr(model, "instrument_id", None))
+            if identity not in identities:
+                raise ValueError("current committee member company identity mismatch")
+            evidence_ids.update(self._validate_current_member_sources(model))
+        self._validate_current_evidence(evidence_ids)
+        if not _assessment_evidence_ids(request.assessment).issubset(evidence_ids):
+            raise ValueError("committee assessment cites evidence outside the frozen artifact set")
+        if valuation.qualitative_basis is not None and request.assessment.qualitative_basis is None:
+            raise ValueError("qualitative valuation cannot authorize invented quantitative returns")
+        return _LoadedInputs(by_type, evidence_ids, set(context.claim_ids), {})
+
+    def _validate_current_role_bindings(
+        self,
+        request: CommitteeDecisionRequest,
+        by_type: dict[str, list[BaseModel]],
+        plan: ResearchTeamPlan,
+    ) -> None:
+        tasks = {task.task_id: task for task in plan.tasks}
+        outputs = [cast(ResearchRoleOutput, item) for item in by_type.get("ResearchRoleOutput", [])]
+        results = [cast(ResearchRoleResult, item) for item in by_type.get("ResearchRoleResult", [])]
+        references = {item.artifact_type: item for item in request.artifact_references
+                      if item.artifact_type in _CURRENT_MEMBER_ROLES}
+        plan_ref = next(ref for ref in request.artifact_references
+                        if ref.artifact_type == "ResearchTeamPlan")
+        if plan_ref.artifact_id != f"ResearchTeamPlan:{plan.plan_id}":
+            raise ValueError("committee requires the registered research plan identity")
+        result_refs = (ref for ref in request.artifact_references
+                       if ref.artifact_type == "ResearchRoleResult")
+        completed_outputs: dict[str, ResearchRoleResult] = {}
+        for ref, result in zip(result_refs, results, strict=True):
+            task = tasks.get(result.task_id)
+            if result.plan_id != plan.plan_id or task is None:
+                raise ValueError("current committee roles must be completed in the same plan")
+            verify_role_completion(self.state, self.object_store, plan_ref.object_sha256, task,
+                                   result, ref.artifact_id, ref.object_sha256)
+            for output_id in result.output_artifact_ids:
+                completed_outputs[output_id] = result
+        output_by_id = {
+            reference.artifact_id: output
+            for reference, output in zip(
+                (item for item in request.artifact_references
+                 if item.artifact_type == "ResearchRoleOutput"), outputs, strict=True,
+            )
+        }
+        members: dict[str, set[str]] = {}
+        for artifact_id, output in output_by_id.items():
+            task = tasks.get(output.task_id)
+            result = completed_outputs.get(artifact_id)
+            if (
+                result is None or result.task_id != output.task_id
+                or output.plan_id != plan.plan_id or task is None
+                or output.output_contract != task.output_contract
+                or not all(output.readiness_check_results.get(key) for key in task.readiness_checks)
+            ):
+                raise ValueError("current committee roles must be completed in the same plan")
+            record = self.state.artifact_record(artifact_id)
+            if (
+                record is None
+                or role_artifact_id(output, str(record["object_hash"])) != artifact_id
+                or plan_ref.object_sha256 not in record["input_hashes"]
+            ):
+                raise ValueError("current committee requires a registered team role output")
+            selected_ids = set(output.member_artifact_ids)
+            for ref in references.values():
+                if (
+                    ref.artifact_id in selected_ids
+                    and ref.object_sha256 not in record["input_hashes"]
+                ):
+                    raise ValueError("team role output lacks its registered member hash")
+            members.setdefault(task.role.value, set()).update(selected_ids)
+        for name, role in _CURRENT_MEMBER_ROLES.items():
+            if references[name].artifact_id not in members.get(role, set()):
+                raise ValueError("current committee member is outside its completed plan role")
+        context = cast(InstitutionalDecisionContext, by_type["InstitutionalDecisionContext"][0])
+        fundamental = references["CompanyFundamentalSnapshot"]
+        if (fundamental.artifact_id not in context.source_artifact_ids
+                or fundamental.object_sha256 not in context.source_object_hashes):
+            raise ValueError("current decision context does not bind the frozen fundamental member")
+        if not self._current_counter_case_ready(_LoadedInputs(by_type, set(), set(), {})):
+            raise ValueError("current committee requires distinct independent Bull/Bear/Challenger")
+
+    def _validate_current_member_sources(self, model: BaseModel) -> set[str]:
+        payload = model.model_dump(mode="json")
+        evidence_ids = _collect_evidence_ids(payload)
+        registered_hashes = []
+        for artifact_id in getattr(model, "source_artifact_ids", ()):
+            record = self._registry_row(artifact_id)
+            if record is None or not self.object_store.verify(str(record["object_hash"])):
+                raise ValueError("current committee member source hash mismatch")
+            registered_hashes.append(str(record["object_hash"]))
+        if sorted(registered_hashes) != sorted(getattr(model, "source_object_hashes", ())):
+            raise ValueError("current committee member source hash mismatch")
+        sources = set(getattr(model, "raw_fact_artifact_ids", ()))
+        for position in getattr(model, "positions", ()):
+            sources.update(position.evidence_artifact_ids)
+        for artifact_id in sources:
+            record = self._registry_row(artifact_id)
+            if record is None or not self.object_store.verify(str(record["object_hash"])):
+                raise ValueError("current committee member source is unavailable")
+        return evidence_ids
+
+    def _validate_current_evidence(self, evidence_ids: set[str]) -> None:
+        repository = EvidenceRepository(self.state)
+        for evidence_id in evidence_ids:
+            evidence = repository.get_evidence(evidence_id)
+            if (
+                evidence is None
+                or evidence.fact_status.value in {"UNVERIFIED", "CONFLICTED"}
+                or not self.object_store.verify(evidence.excerpt_object_sha256)
+            ):
+                raise ValueError("committee Evidence is unavailable or conflicted")
+
+    @staticmethod
+    def _current_counter_case_ready(loaded: _LoadedInputs) -> bool:
+        bulls = loaded.by_type.get("IndependentBullCase", [])
+        bears = loaded.by_type.get("IndependentBearCase", [])
+        challengers = loaded.by_type.get("ChallengerAssessment", [])
+        if not (len(bulls) == len(bears) == len(challengers) == 1):
+            return False
+        bull = cast(IndependentBullCase, bulls[0])
+        bear = cast(IndependentBearCase, bears[0])
+        challenger = cast(ChallengerAssessment, challengers[0])
+        return (
+            len({bull.independent_context_id, bear.independent_context_id,
+                 challenger.independent_context_id}) == 3
+            and not challenger.primary_final_label_visible
+            and not challenger.material_conflict_with_primary
+            and bool(bear.case and challenger.thesis_invalidation_conditions)
+        )
+
+    @staticmethod
+    def _research_input_blocks(loaded: _LoadedInputs) -> tuple[set[str], set[str]]:
+        reject: set[str] = set()
+        needs_info: set[str] = set()
+        if loaded.by_type.get("ResearchTeamPlan"):
+            fundamental = cast(
+                CompanyFundamentalSnapshot, loaded.by_type["CompanyFundamentalSnapshot"][0],
+            )
+            valuation = cast(ValuationPack, loaded.by_type["ValuationPack"][0])
+            if not fundamental.recommendation_ready():
+                needs_info.add("FUNDAMENTAL_RESEARCH_INCOMPLETE")
+            if valuation.status.value != "READY" or valuation.blocking_codes:
+                needs_info.add("VALUATION_RESEARCH_INCOMPLETE")
+            for name in ("FinancialQualityAssessment", "GovernanceAssessment"):
+                member = cast(
+                    FinancialQualityAssessment | GovernanceAssessment, loaded.by_type[name][0],
+                )
+                if member.critical_veto:
+                    reject.update(member.critical_veto_reasons)
+                    reject.add("FINANCIAL_CRITICAL_VETO" if name == "FinancialQualityAssessment"
+                               else "GOVERNANCE_CRITICAL_VETO")
+            return reject, needs_info
+        evidence_pack = cast(FrozenEvidencePack, loaded.by_type["FrozenEvidencePack"][0])
+        base = cast(BaseCasePack, loaded.by_type["BaseCasePack"][0])
+        memo = cast(ResearchMemoArtifact, loaded.by_type["ResearchMemoArtifact"][0])
+        if evidence_pack.open_conflict_ids:
+            needs_info.add("CORE_SOURCE_CONFLICT")
+        if evidence_pack.coverage_status is not ResearchCoverageStatus.COMPLETE:
+            needs_info.add("FROZEN_EVIDENCE_INCOMPLETE")
+        if any(gap.severity is ResearchGapSeverity.BLOCKING for gap in base.evidence_gaps):
+            needs_info.add("BLOCKING_RESEARCH_GAP")
+        if base.coverage_status is ResearchCoverageStatus.INSUFFICIENT:
+            needs_info.add("BASE_CASE_INSUFFICIENT")
+        if (
+            memo.coverage_status is SpecialistCoverageStatus.INSUFFICIENT
+            or memo.missing_selected_skill_ids
+        ):
+            needs_info.add("SPECIALIST_INPUT_INCOMPLETE")
+
+        return reject, needs_info
+
     def _counter_case_triggers(
         self,
         assessment: CommitteeAssessmentSnapshot,
@@ -1068,7 +1362,8 @@ class CommitteeService:
         ):
             triggers.add(CounterCaseTriggerCode.LOW_COVERAGE_DOMAIN)
         if (
-            assessment.expected_return_range.lower >= rules.high_potential_return_lower
+            assessment.expected_return_range is not None
+            and assessment.expected_return_range.lower >= rules.high_potential_return_lower
             and coverage.evidence_coverage
             < min(Decimal("1"), rules.min_evidence_coverage + rules.low_coverage_margin)
         ):
@@ -1123,6 +1418,28 @@ class CommitteeService:
             created_at=assessment.as_of,
         )
 
+    @staticmethod
+    def _portfolio_risk_rejections(
+        assessment: CommitteeAssessmentSnapshot, rules: CommitteeRuleConfig,
+        limits: tuple[Decimal, Decimal, Decimal],
+    ) -> set[str]:
+        single, industry, total = limits
+        reject: set[str] = set()
+        if assessment.requested_position > single:
+            reject.add("POSITION_CAP_EXCEEDED")
+        portfolio = assessment.portfolio_risk
+        if portfolio.post_decision_total_exposure > total:
+            reject.add("TOTAL_EXPOSURE_LIMIT_EXCEEDED")
+        if portfolio.post_decision_industry_exposure > industry:
+            reject.add("INDUSTRY_EXPOSURE_LIMIT_EXCEEDED")
+        if portfolio.max_abs_correlation > rules.max_abs_correlation:
+            reject.add("PORTFOLIO_CORRELATION_LIMIT_EXCEEDED")
+        if portfolio.portfolio_drawdown >= rules.max_portfolio_drawdown:
+            reject.add("PORTFOLIO_DRAWDOWN_FREEZE")
+        if portfolio.consecutive_loss_count >= rules.max_consecutive_losses:
+            reject.add("CONSECUTIVE_LOSS_FREEZE")
+        return reject
+
     def _verdict(
         self,
         assessment: CommitteeAssessmentSnapshot,
@@ -1144,19 +1461,28 @@ class CommitteeService:
             reject.add("MANUAL_EMERGENCY_STOP")
         if assessment.leverage_requested:
             reject.add("LEVERAGE_PROHIBITED")
-        if assessment.requested_position > rules.max_single_position:
-            reject.add("POSITION_CAP_EXCEEDED")
+        from astock.investor_orchestration.domain_contracts import is_current_allocation_research
+        from astock.investor_orchestration.full_research import equity_allocation_limits
+
+        assumptions: Mapping[str, Any] = {}
+        rank_advisory = False
+        if loaded.by_type.get("InvestorRequestEnvelope"):
+            envelope = cast(InvestorRequestEnvelope, loaded.by_type["InvestorRequestEnvelope"][0])
+            rank_advisory = (
+                rules.current_allocation_liquidity_rank_advisory
+                and is_current_allocation_research(envelope)
+                and assessment.scope is CommitteeDecisionScope.NEW_CANDIDATE
+            )
+            supplied = envelope.metadata.get("portfolio_assumptions", {})
+            if not isinstance(supplied, Mapping):
+                raise ValueError("portfolio assumptions must be a mapping")
+            assumptions = supplied
+        limits = equity_allocation_limits(
+            assumptions, rules.max_single_position, rules.max_industry_exposure,
+            rules.max_total_exposure,
+        )
+        reject.update(self._portfolio_risk_rejections(assessment, rules, limits))
         portfolio = assessment.portfolio_risk
-        if portfolio.post_decision_total_exposure > rules.max_total_exposure:
-            reject.add("TOTAL_EXPOSURE_LIMIT_EXCEEDED")
-        if portfolio.post_decision_industry_exposure > rules.max_industry_exposure:
-            reject.add("INDUSTRY_EXPOSURE_LIMIT_EXCEEDED")
-        if portfolio.max_abs_correlation > rules.max_abs_correlation:
-            reject.add("PORTFOLIO_CORRELATION_LIMIT_EXCEEDED")
-        if portfolio.portfolio_drawdown >= rules.max_portfolio_drawdown:
-            reject.add("PORTFOLIO_DRAWDOWN_FREEZE")
-        if portfolio.consecutive_loss_count >= rules.max_consecutive_losses:
-            reject.add("CONSECUTIVE_LOSS_FREEZE")
         if (
             assessment.scope is CommitteeDecisionScope.NEW_CANDIDATE
             and assessment.thesis_invalidated
@@ -1181,29 +1507,20 @@ class CommitteeService:
                 rules.min_specialist_coverage,
                 "SPECIALIST_COVERAGE_INSUFFICIENT",
             ),
-            (coverage.liquidity_score, rules.min_liquidity_score, "LIQUIDITY_INSUFFICIENT"),
         ):
             if value < threshold:
                 needs_info.add(code)
+        if coverage.liquidity_score < rules.min_liquidity_score:
+            if rank_advisory:
+                reasons.add("LIQUIDITY_RANK_BELOW_THRESHOLD")
+            else:
+                needs_info.add("LIQUIDITY_INSUFFICIENT")
         if assessment.key_fact_community_only:
             needs_info.add("COMMUNITY_ONLY_KEY_FACT")
 
-        evidence_pack = cast(FrozenEvidencePack, loaded.by_type["FrozenEvidencePack"][0])
-        base = cast(BaseCasePack, loaded.by_type["BaseCasePack"][0])
-        memo = cast(ResearchMemoArtifact, loaded.by_type["ResearchMemoArtifact"][0])
-        if evidence_pack.open_conflict_ids:
-            needs_info.add("CORE_SOURCE_CONFLICT")
-        if evidence_pack.coverage_status is not ResearchCoverageStatus.COMPLETE:
-            needs_info.add("FROZEN_EVIDENCE_INCOMPLETE")
-        if any(gap.severity is ResearchGapSeverity.BLOCKING for gap in base.evidence_gaps):
-            needs_info.add("BLOCKING_RESEARCH_GAP")
-        if base.coverage_status is ResearchCoverageStatus.INSUFFICIENT:
-            needs_info.add("BASE_CASE_INSUFFICIENT")
-        if (
-            memo.coverage_status is SpecialistCoverageStatus.INSUFFICIENT
-            or memo.missing_selected_skill_ids
-        ):
-            needs_info.add("SPECIALIST_INPUT_INCOMPLETE")
+        research_reject, research_missing = self._research_input_blocks(loaded)
+        reject.update(research_reject)
+        needs_info.update(research_missing)
 
         financial_models = loaded.by_type.get("FinancialIntegrityEvidencePack", [])
         if rules.financial_integrity_required and not financial_models:
@@ -1219,13 +1536,31 @@ class CommitteeService:
             }
             if severe_findings:
                 reject.add("FINANCIAL_INTEGRITY_SEVERE")
-            if (
-                financial.coverage_status is FinancialCoverageStatus.BLOCKED
-                or financial.evidence_gaps
-            ):
+            if financial.coverage_status is FinancialCoverageStatus.BLOCKED:
                 needs_info.add("FINANCIAL_EVIDENCE_GAP")
+            elif financial.evidence_gaps:
+                qualified = False
+                if (
+                    loaded.by_type.get("ResearchTeamPlan")
+                    and financial.coverage_status is FinancialCoverageStatus.PARTIAL
+                ):
+                    quality = cast(
+                        FinancialQualityAssessment, loaded.by_type["FinancialQualityAssessment"][0]
+                    )
+                    team = ResearchTeamService(project_root=Path(__file__).resolve().parents[3],
+                                               state=self.state, objects=self.object_store)
+                    qualified = team.reviewed_financial_member(
+                        financial, quality, loaded.evidence_ids
+                    )
+                if qualified:
+                    reasons.add("FINANCIAL_QUALITATIVE_REVIEW_WITH_DISCLOSED_GAPS")
+                else:
+                    needs_info.add("FINANCIAL_EVIDENCE_GAP")
         if triggers and counter_case is None:
-            needs_info.add("COUNTER_CASE_REQUIRED")
+            if self._current_counter_case_ready(loaded):
+                reasons.add("FROZEN_INDEPENDENT_BEAR_AND_CHALLENGER_REUSED")
+            else:
+                needs_info.add("COUNTER_CASE_REQUIRED")
         if counter_case is not None and counter_case.missing_evidence_codes:
             needs_info.update(
                 f"COUNTER_CASE_GAP:{code}" for code in counter_case.missing_evidence_codes
@@ -1250,6 +1585,15 @@ class CommitteeService:
             reasons.add("HOLDING_CONTINUES")
             return CommitteeVerdict.PAPER_HOLD, [], sorted(reasons)
 
+        if assessment.qualitative_basis is not None:
+            assert assessment.qualitative_verdict is not None
+            reasons.update({
+                "QUANTITATIVE_RETURN_NOT_ESTIMATED",
+                f"QUALITATIVE_VERDICT:{assessment.qualitative_verdict.value}",
+            })
+            return assessment.qualitative_verdict, [], sorted(reasons)
+        assert assessment.expected_return_range is not None
+        assert assessment.downside_range is not None
         if (
             assessment.expected_return_range.lower >= rules.min_expected_return_lower
             and abs(assessment.downside_range.lower) <= rules.max_downside_absolute
@@ -1504,7 +1848,7 @@ class CommitteeService:
     @staticmethod
     def _validate_investment_members(
         request: CommitteeDecisionRequest,
-        by_type: dict[str, list[AStockModel]],
+        by_type: dict[str, list[BaseModel]],
         deltas: list[SpecialistDelta],
     ) -> None:
         binding_by_role = {item.role: item for item in request.member_bindings}
@@ -1584,8 +1928,7 @@ def _collect_evidence_ids(value: object) -> set[str]:
 def _assessment_evidence_ids(assessment: CommitteeAssessment) -> set[str]:
     return (
         set(assessment.support_evidence_ids)
-        | set(assessment.expected_return_range.evidence_ids)
-        | set(assessment.downside_range.evidence_ids)
+        | assessment.return_basis_evidence_ids()
         | set(assessment.coverage.evidence_ids)
         | set(assessment.portfolio_risk.evidence_ids)
         | set(assessment.protocol.evidence_ids)

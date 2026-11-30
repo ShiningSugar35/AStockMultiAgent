@@ -49,18 +49,6 @@ capabilities:
     fixed_version_required: true
     optional_dependency: true
     exit_contract: Remove the optional extraction adapter; existing source acquisition routes remain intact.
-  - capability_id: docling
-    display_name: Docling
-    kind: PARSER
-    logical_capabilities: [document.structure.parse]
-    default_stage: SHADOW
-    maximum_stage: PRODUCTION_BACKUP
-    source_class_ceiling: UNKNOWN
-    completeness_ceiling: NOT_APPLICABLE
-    qualification_validity_days: 90
-    fixed_version_required: true
-    optional_dependency: true
-    exit_contract: Disable the optional parser and fall back to the existing PDF/DOCX parsing path.
   - capability_id: gdelt-news-api
     display_name: GDELT DOC API
     kind: API

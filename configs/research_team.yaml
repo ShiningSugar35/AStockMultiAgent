@@ -1,5 +1,5 @@
 schema_version: research-team-policy-v1
-policy_version: research-team-policy-v3
+policy_version: research-team-policy-v4
 execution:
   default_backend: CHAT_ORCHESTRATED
   background_service_required: false
@@ -56,6 +56,7 @@ recommendation_gate:
     - INDUSTRY_PROFILE
     - COMPANY_ECONOMICS
     - FINANCIAL_INTEGRITY
+    - GOVERNANCE_QUALITY
     - DRIVER_TREE
     - FORECAST_BULL_BASE_BEAR
     - VALUATION

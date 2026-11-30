@@ -6,7 +6,7 @@
 
 ## 前置边界
 
-- 真实券商执行永久禁用；真实交易只能由用户在券商端人工执行。
+- 本系统没有真实券商接口；既成真实交易由用户确认后记录到账户事件。
 - Continuous Monitor 只执行确定性采集、事件判断、typed rule 和已确认模拟订单回放；不会从自然语言猜交易阈值。
 - 新闻/社媒只作线索。公司关键事实必须回到交易所、CNINFO、监管机构、发行人公告/财报等更强来源。
 - 语义研究任务必须由可用 Research Agent 消费。若机器当前没有独立 Agent worker，任务持久排队，不能冒充已分析。
@@ -28,13 +28,13 @@
    - 开放 paper order：只对既有已确认订单运行 deterministic replay，fill 后再形成持仓变化事件。
 6. **研究闭环**：Research Agent 消费 pending task → 复核证据和受影响模块 → 更新正式冻结研究/交易计划 → `continuous-monitor-reviewed` → ack 已处理事件。
 7. **组合闭环**：持仓发生 fill、material thesis delta 或风险阈值变化时，调用 `$holding-monitor` / `$portfolio-manager`；组合层不能覆盖单股 REJECT/WATCH/NEEDS_INFO。
-8. **按需跟踪**：外部调度或手动触发复用 consented binding 与稳定 bucket；默认盘前 08:40、盘后 15:30 为配置参考。宿主按开闭市、距上次核验和已知事件选择本轮来源，覆盖区间从本持仓轮次或上次核验开始。闭市可只查新闻、产业/竞品、公告治理和政策。日线与 60m 独立核验，只给模型紧凑的量价、支撑阻力和波动摘要。原始新闻仍是线索。对照建仓时冻结的条件，按实质变化写回对应维度并由现有 outbox 去重。
+8. **按需跟踪**：外部调度或手动触发复用 consented binding 与稳定 bucket；默认盘前 08:40、盘后 15:30 为配置参考。宿主按开闭市、距上次核验和已知事件选择本轮来源，覆盖区间从本持仓轮次或上次核验开始。闭市可只查新闻、产业/竞品、公告治理和政策。默认D1满足波段/中长线判断，60m仅显式按需且预算内补充；小时失败不影响日线或独立研究，只提供紧凑量价/波动摘要。原始新闻仍是线索。对照建仓时冻结的条件，按实质变化写回对应维度并由现有 outbox 去重。
 9. **可选平台复核**：若 ChatGPT Scheduled Tasks 在当前账户/连接权限下可用，创建少量盘前、盘中、收盘后复核任务。每次运行都重新读取 canonical 持仓和正式观察集合，按 `max_subjects_per_run` 分批；只在 material change 时通知。任务创建/启用不能冒充某轮已经成功读取本机项目，实际运行证据单独核验。平台任务不得提交真实订单、创建模拟订单或执行 paper replay。
 
 ## Stop conditions
 
 - 单一 provider 故障：该 target/source 有界退避，其余来源和标的继续。
-- 官方事实无法验证：保留 NEEDS_INFO/不确定性，禁止用新闻替代。
+- 公开政策端点失败：转宿主Web核官方原件，接回同一任务；已得单篇可定性研究但不冒充全族枚举，未知未来效果保留条件。只有私人依赖才询问用户。
 - 60m 无法确定小时内成交路径：升级到 5m fallback；5m provider 按 `market.raw_5m` capability 独立熔断/切换。若只剩单一来源，结果保持 `SINGLE_SOURCE_5M` 降级语义；存在既有 canonical 且本轮任一 provider 失败时不得覆盖既有 canonical。仍不确定则不伪造 fill。
 - Agent worker 不可用：持续采集/规则/paper replay 继续，语义研究任务保持 PENDING，下一次 Agent 会话优先消费。
 - daemon lease stale：新实例允许接管；未 stale 时第二 owner 必须拒绝。

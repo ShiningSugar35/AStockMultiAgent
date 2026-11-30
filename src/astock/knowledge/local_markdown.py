@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from io import StringIO
 from itertools import islice
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
@@ -21,6 +21,11 @@ from astock.knowledge.repository import KnowledgeRepository
 from astock.schemas.evidence import SourceSnapshot
 from astock.schemas.knowledge import ZhihuContentCompleteness, ZhihuContentRecord, ZhihuContentType
 
+_MEDIA_MARKER = re.compile(
+    r"!\[|<\s*(?:img|video|audio|iframe|svg|picture)\b|^[ \t]*\[视频\]\(", re.I
+)
+_STANDALONE_IMAGE = re.compile(r"!\[[^\]\r\n]*\]\((?:<[^<>\r\n]+>|[^\s()]+)\)")
+
 
 class _Item(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
@@ -31,6 +36,9 @@ class _Item(BaseModel):
     format: Literal["markdown", "json_item"] = "markdown"
     completeness: Literal["COMPLETE", "NEEDS_REVIEW"]
     required_external_material: bool = Field(default=False, strict=True)
+    illustrative_media_lines: list[Annotated[int, Field(strict=True, gt=0)]] = Field(
+        default_factory=list
+    )
 
 
 class _Manifest(BaseModel):
@@ -143,17 +151,19 @@ def ingest_local_markdown(
         previous_end = item.end_line
         span = "".join(lines[item.start_line - 1:item.end_line])
         body, title = _body(span, item, manifest.source_id)
-        needs_media = bool(re.search(
-            r"!\[|<\s*(?:img|video|audio|iframe|svg|picture)\b", body, re.I
-        ))
-        complete = (
-            item.completeness == "COMPLETE" and not item.required_external_material
-            and not needs_media
-        )
+        illustrative = set(item.illustrative_media_lines)
+        has_media = False
+        unresolved_media = False
         paragraph_count += int(bool(title))
         paragraphs = []
         with StringIO(body, newline=None) as body_lines:
-            for line in body_lines:
+            for body_line, line in enumerate(body_lines, start=1):
+                if _MEDIA_MARKER.search(line):
+                    has_media = True
+                    if body_line in illustrative and _STANDALONE_IMAGE.fullmatch(line.strip()):
+                        illustrative.remove(body_line)
+                        continue
+                    unresolved_media = True
                 if not line.strip():
                     continue
                 paragraph_count += 1
@@ -161,13 +171,21 @@ def ingest_local_markdown(
                     raise ValueError("local import exceeds derived paragraph budget")
                 escaped = html.escape(line.removesuffix("\n"))
                 paragraphs.append(f"<p>{escaped}</p>")
+        if illustrative:
+            raise ValueError("illustrative media must identify standalone image lines in the body")
+        complete = (
+            item.completeness == "COMPLETE" and not item.required_external_material
+            and not unresolved_media and bool(paragraphs)
+        )
         derived = objects.put_bytes("\n".join(paragraphs).encode("utf-8"))
         metadata = objects.put_json({
             "source_id": manifest.source_id, "raw_snapshot_id": snapshot_id,
             "raw_sha256": original.sha256, "span": [item.start_line, item.end_line],
             "format": item.format, "content_id": item.content_id, "content_type": item.content_type,
             "representation": "DERIVED_ESCAPED_HTML", "body_sha256": derived.sha256,
-            "completeness": item.completeness, "missing_media": needs_media,
+            "completeness": item.completeness, "missing_media": has_media,
+            **({"illustrative_media_lines": sorted(set(item.illustrative_media_lines))}
+               if item.illustrative_media_lines else {}),
             "required_external_material": item.required_external_material,
         })
         locator = f"local-export:{manifest.source_id}/{item.content_type}/{item.content_id}"

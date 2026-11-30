@@ -320,6 +320,21 @@ class RegimeFeatureBuilder:
         }
         return RegimeFeatureBuildReport(report_hash=content_hash(report_body), **report_body)
 
+    @staticmethod
+    def _macro_period_frequency(key: str) -> str:
+        if re.fullmatch(r"[0-9]{4}-Q[1-4]", key):
+            return "quarter"
+        if re.fullmatch(r"[0-9]{4}-[0-9]{2}", key):
+            datetime.fromisoformat(key + "-01")
+            return "month"
+        if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", key):
+            datetime.fromisoformat(key)
+            return "day"
+        if re.fullmatch(r"[0-9]{4}", key):
+            datetime.fromisoformat(key + "-01-01")
+            return "year"
+        raise ValueError("macro observation period must use a canonical sortable format")
+
     def _visible_points(
         self,
         spec: RegimeSeriesSpec,
@@ -327,6 +342,17 @@ class RegimeFeatureBuilder:
         as_of: datetime,
         cache: dict[str, tuple[dict[str, Any], dict[str, Any]]],
     ) -> list[_Point]:
+        from astock.investor_orchestration.regime_reference_views import (
+            CanonicalRegimeReferenceViews,
+        )
+
+        locators = [
+            item for item in ids
+            if item not in cache and CanonicalRegimeReferenceViews.recognizes(item)
+        ]
+        if locators:
+            views = CanonicalRegimeReferenceViews(self.state, self.objects)
+            cache.update(views.load_many(locators))
         groups: dict[str, list[_Point]] = {}
         for artifact_id in dict.fromkeys(ids):
             if artifact_id not in cache:
@@ -419,23 +445,7 @@ class RegimeFeatureBuilder:
         if spec.artifact_type == "MacroObservation":
             # Release dates order vintages, not economic periods. A late January
             # revision must never become the latest February/March observation.
-            period_shapes = set()
-            for point in selected:
-                if re.fullmatch(r"[0-9]{4}-Q[1-4]", point.key):
-                    period_shapes.add("quarter")
-                elif re.fullmatch(r"[0-9]{4}-[0-9]{2}", point.key):
-                    datetime.fromisoformat(point.key + "-01")
-                    period_shapes.add("month")
-                elif re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", point.key):
-                    datetime.fromisoformat(point.key)
-                    period_shapes.add("day")
-                elif re.fullmatch(r"[0-9]{4}", point.key):
-                    datetime.fromisoformat(point.key + "-01-01")
-                    period_shapes.add("year")
-                else:
-                    raise ValueError(
-                        "macro observation period must use a canonical sortable format"
-                    )
+            period_shapes = {self._macro_period_frequency(point.key) for point in selected}
             if len(period_shapes) > 1:
                 raise ValueError("different macro frequencies must use separate series bindings")
             selected.sort(key=lambda item: item.key)

@@ -103,14 +103,22 @@ class FinancialSourceParquetStore:
         except (OSError, TypeError, UnicodeError, ValueError, json.JSONDecodeError):
             return False
 
-    def read_facts(self, descriptor: FinancialSourceFileDescriptor) -> list[FinancialFact]:
+    def read_facts(
+        self, descriptor: FinancialSourceFileDescriptor, *, historical_pit_id: str | None = None,
+    ) -> list[FinancialFact]:
         path = (self.root / descriptor.path).resolve()
         if not path.is_relative_to(self.root):
             raise ValueError("Financial fact path escapes Parquet root")
-        return [
-            FinancialFact.model_validate_json(raw)
-            for raw in pq.ParquetFile(path).read().column("record_json").to_pylist()
-        ]
+        records = pq.ParquetFile(path).read().column("record_json").to_pylist()
+        if historical_pit_id is None:
+            return [FinancialFact.model_validate_json(raw) for raw in records]
+        facts = []
+        for raw in records:
+            record = json.loads(raw)
+            if record.pop("pit_id", None) != historical_pit_id:
+                raise ValueError("Historical financial fact PIT does not match its release")
+            facts.append(FinancialFact.model_validate(record))
+        return facts
 
     def read_observations(
         self, descriptor: FinancialSourceFileDescriptor

@@ -13,6 +13,7 @@ from astock.core.state import StateStore
 from astock.market_data.reference import MarketReferenceService
 from astock.market_data.reference_storage import ReferenceParquetStore
 from astock.portfolio.service import PortfolioService, _Aligned, _History
+from astock.schemas.committee import CommitteeRuleConfig
 from astock.schemas.market import Market
 from astock.schemas.portfolio import (
     PortfolioAllocationMethod,
@@ -23,9 +24,14 @@ from astock.schemas.portfolio import (
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 NOW = datetime(2026, 7, 27, 8, 0, tzinfo=UTC)
+EXPOSURE_LIMITS = {
+    "max_single_position": "0.10",
+    "max_industry_exposure": "0.25",
+    "max_total_exposure": "0.80",
+}
 
 
-def _service(tmp_path: Path) -> PortfolioService:
+def _service(tmp_path: Path, **rule_overrides: str) -> PortfolioService:
     state = StateStore(tmp_path / "state.sqlite", PROJECT_ROOT / "migrations")
     state.migrate()
     objects = ObjectStore(tmp_path / "objects")
@@ -35,12 +41,9 @@ def _service(tmp_path: Path) -> PortfolioService:
         ReferenceParquetStore(tmp_path / "parquet"),
         PROJECT_ROOT / "tests" / "fixtures" / "reference",
     )
-    return PortfolioService(
-        state,
-        objects,
-        reference,
-        load_committee_rules(PROJECT_ROOT / "configs" / "committee_rules.yaml"),
-    )
+    configured = load_committee_rules(PROJECT_ROOT / "configs" / "committee_rules.yaml")
+    rules = CommitteeRuleConfig.model_validate({**configured.model_dump(), **rule_overrides})
+    return PortfolioService(state, objects, reference, rules)
 
 
 def _aligned() -> _Aligned:
@@ -154,7 +157,7 @@ def test_robust_weight_models_are_long_only_and_sum_to_one() -> None:
 
 
 def test_constraints_cap_single_group_and_total_exposure(tmp_path: Path) -> None:
-    service = _service(tmp_path)
+    service = _service(tmp_path, **EXPOSURE_LIMITS)
     companies = [f"60000{index}" for index in range(1, 7)]
     groups = {
         "600001": "A",
@@ -180,7 +183,7 @@ def test_constraints_cap_single_group_and_total_exposure(tmp_path: Path) -> None
 
 
 def test_all_four_methods_are_proposed_with_equal_weight_default(tmp_path: Path) -> None:
-    service = _service(tmp_path)
+    service = _service(tmp_path, **EXPOSURE_LIMITS)
     aligned = _aligned()
     groups = {
         "600001": "A",

@@ -70,7 +70,7 @@ breadth challenger 只允许：
 
 宽泛 CURRENT 荐股和新增组合请求只在用户明确要求 N 只时记录数量需求；没有显式数量时，minimum/target 为0，组合规模由合格供给、费用后整手可买性与风险决定。单股判断和既有持仓处置沿用各自范围。无论哪种请求，数量都不能授权凑数、降低公司质量或制造正期望。
 
-可建仓计数只接受同 request 的正式 `RecommendationResearchReceipt` 中正权重/正股数、报价有效且买入区间适用的证券。`WATCH`、过期报价、条件未满足和被财务/治理/委员会否决的标的不计入。显式数量未满足时，在当前预算内继续未研究候选或排重扩池；已知资金不足、合格供给不足及真实预算耗尽均保留原因和现金，不循环强求凑齐。
+可建仓计数只接受同 request 的正式 `RecommendationResearchReceipt` 中正权重/正股数、报价有效且买入区间适用的证券。`WATCH`、过期报价、条件未满足和被财务/治理/委员会否决的标的不计入。显式数量未满足时，在当前预算内继续未研究候选或排重扩池；已知资金不足、合格数量不足及真实预算耗尽均记录原因，不循环强求凑齐。数量缺口与现金分开：较少合格标的仍承接全部可投本金，未决范围继续按原需求扩池；只有无合格供给、费用和合法数量不可分配或用户显式约束才产生可解释余额。
 
 全市场判断仍需 receipt 绑定的正式 `ResearchSeedReport` 覆盖，局部样本不能证明全市场没有机会。Universe 或公开来源故障保持可恢复问题，不伪装成市场无机会。数量差额不会单独抹去已经通过质量与发布检查的有效结论；发布器保留 fulfilled/shortfall 与真实恢复边界，不能把观察名单当成正式组合。
 
@@ -115,7 +115,7 @@ EntryQuality 只回答“正式研究已经认可的公司，现在的价格位�
 - `NEUTRAL`；
 - `INSUFFICIENT_HISTORY`。
 
-Full Research 排序在公司预期收益、质量、估值之后才看 timing risk / EntryQuality，避免技术面凌驾于公司质量。Portfolio 仅用 policy-driven multiplier 缩放已 eligible 的初始仓位并保留更多现金；无 EntryQuality 的历史工件按兼容默认值继续运行。
+Full Research 排序在公司预期收益、质量、估值之后才看 timing risk / EntryQuality，避免技术面凌驾于公司质量。新 FullResearch 组合默认按 FULL_INVESTMENT 配置全部可投本金；EntryQuality 可用于研究评价和已合格标的排序，multiplier 保留在审计中，不默认减少本金配置。旧已冻结回执仍按原分数 Kelly / entry multiplier 语义重放；无 EntryQuality 的历史工件按兼容默认值解释。
 
 ## 4. 企业/人事情报
 

@@ -2,11 +2,10 @@
 from __future__ import annotations
 
 from decimal import Decimal
-from math import lcm
 from typing import NamedTuple
 
 from astock.paper_trading.ledger import _commission_for_gross, _round_fee
-from astock.schemas.full_research import ValuationScenario, initial_buy_shares
+from astock.schemas.full_research import ValuationScenario, buy_ticket_groups
 from astock.schemas.paper import ReplayFeeSchedule
 from astock.schemas.portfolio_decision import InstrumentTradingUnitRule
 
@@ -42,27 +41,26 @@ def scenario_kelly(scenarios: tuple[ValuationScenario, ...], cost_rate: Decimal)
 
 
 def research_buy_units(rule: InstrumentTradingUnitRule) -> tuple[int, int]:
-    """Intersect the strategy's board lots with the effective exchange declaration."""
-    step = lcm(100, rule.buy_lot_size)
+    """Use the effective market declaration minimum and increment."""
+    step = rule.buy_lot_size
     minimum = rule.minimum_buy_quantity or rule.buy_lot_size
     return (minimum + step - 1) // step * step, step
 
 
 def staged_buy_fee(
     shares: int, price: Decimal, minimum: int, step: int,
-    scenario_rate: Decimal, schedule: ReplayFeeSchedule | None,
+    scenario_rate: Decimal, schedule: ReplayFeeSchedule | None, maximum: int | None = None,
 ) -> Decimal:
     """Cover the estimated commission floor and transfer fee on each planned buy leg."""
     estimate = shares * price * scenario_rate
     if schedule is None:
         return estimate
-    first = initial_buy_shares(shares, minimum, step)
     fees_fen = 0
-    for amount in (first, shares - first):
-        if amount:
-            gross = _round_fee(price * amount * 100)
-            fees_fen += _commission_for_gross(gross, schedule)
-            fees_fen += _round_fee(Decimal(gross) * schedule.transfer_fee_rate)
+    for amount, count in buy_ticket_groups(shares, minimum, step, maximum):
+        gross = _round_fee(price * amount * 100)
+        ticket_fee = _commission_for_gross(gross, schedule)
+        ticket_fee += _round_fee(Decimal(gross) * schedule.transfer_fee_rate)
+        fees_fen += ticket_fee * count
     return max(estimate, Decimal(fees_fen) / 100)
 
 
@@ -70,35 +68,52 @@ class SizedPurchase(NamedTuple):
     shares: int
     fee: Decimal
     cost_rate: Decimal
-    kelly: Decimal
+    kelly: Decimal | None
     budget: Decimal
 
 
+def _declaration_floor(lots: int, minimum: int, step: int, maximum: int | None) -> int:
+    """Project onto feasible totals, including gaps between valid ticket counts."""
+    if lots * step < minimum:
+        return 0
+    if maximum is None:
+        return lots * step
+    capacity = maximum // step
+    minimum_lots = (minimum + step - 1) // step
+    if capacity < minimum_lots:
+        return 0
+    tickets = (lots + capacity - 1) // capacity
+    if lots < tickets * minimum_lots:
+        lots = (tickets - 1) * capacity
+    return lots * step
+
+
 def size_scenario_purchase(
-    *, scenarios: tuple[ValuationScenario, ...], price: Decimal, minimum: int, step: int,
-    maximum: int | None, cash: Decimal, adjusted_capital: Decimal, risk_weight: Decimal,
-    fraction: Decimal, fee_rate: Decimal, slippage_rate: Decimal,
+    *, scenarios: tuple[ValuationScenario, ...] | None, price: Decimal, minimum: int, step: int,
+    maximum: int | None, cash: Decimal, fee_rate: Decimal, slippage_rate: Decimal,
     schedule: ReplayFeeSchedule | None,
 ) -> SizedPurchase | None:
-    """Round down until the actual ticket fits its own fee-adjusted Kelly and cash budgets."""
-    rate = fee_rate + slippage_rate
-    ceiling = maximum
-    # Repricing only reduces quantity. Usually the first ticket already uses the modeled fee.
-    for _ in range(16):
-        kelly = scenario_kelly(scenarios, rate)
-        budget = min(cash, adjusted_capital * min(kelly * fraction, risk_weight))
-        shares = int(budget / (price * (1 + rate)))
-        shares = min(shares, ceiling if ceiling is not None else shares) // step * step
-        if shares < minimum:
-            return None
-        notional = price * shares
-        fee = staged_buy_fee(shares, price, minimum, step, fee_rate, schedule)
-        actual = fee / notional + slippage_rate
-        if actual != rate:
-            kelly = scenario_kelly(scenarios, actual)
-            budget = min(cash, adjusted_capital * min(kelly * fraction, risk_weight))
-        if notional * (1 + slippage_rate) + fee <= budget:
-            return SizedPurchase(shares, fee, actual, kelly, budget)
-        rate, ceiling = actual, shares - step
-    return None
+    """Find the largest affordable valid total in logarithmic time, including every ticket."""
+    upper = int(cash / price)
+    low = minimum // step
+    high = upper // step
+    best = None
+    while low <= high:
+        lots = (low + high) // 2
+        shares = _declaration_floor(lots, minimum, step, maximum)
+        if not shares:
+            low = lots + 1
+            continue
+        fee = staged_buy_fee(shares, price, minimum, step, fee_rate, schedule, maximum)
+        notional = shares * price
+        if notional * (1 + slippage_rate) + fee <= cash:
+            best = (shares, fee, fee / notional + slippage_rate)
+            low = lots + 1
+        else:
+            high = lots - 1
+    if best is None:
+        return None
+    shares, fee, rate = best
+    kelly = scenario_kelly(scenarios, rate) if scenarios is not None else None
+    return SizedPurchase(shares, fee, rate, kelly, cash)
 

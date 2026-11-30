@@ -10,7 +10,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Any
 
-from pydantic import ValidationError
+from pydantic import Field, ValidationError
 
 from astock.core.errors import AStockError, ProviderError, StorageError
 from astock.core.hashing import canonical_json_bytes, content_hash, sha256_bytes
@@ -67,6 +67,34 @@ from astock.schemas import (
     OfficialFinancialLineageKind,
 )
 from astock.schemas.financial_sources import FinancialProviderReportVersion
+
+
+class _HistoricalPitManifest(FinancialSourceReleaseManifest):
+    """The original v2 format included this identifier in the release identity."""
+
+    official_pit_id: str = Field(pattern=r"^pit:[0-9a-f]{64}$")
+
+
+def _pit_id(manifest: FinancialSourceReleaseManifest) -> str | None:
+    return manifest.official_pit_id if isinstance(manifest, _HistoricalPitManifest) else None
+
+
+def _parse_verified_release_identity(raw: bytes) -> FinancialSourceReleaseManifest:
+    payload = json.loads(raw)
+    if (
+        isinstance(payload, dict)
+        and payload.get("schema_version") == "financial-source-release-v2"
+        and "official_pit_id" in payload
+    ):
+        historical = _HistoricalPitManifest.model_validate_json(raw)
+        identity = {**_release_identity(historical), "official_pit_id": historical.official_pit_id}
+        manifest: FinancialSourceReleaseManifest = historical
+    else:
+        manifest = FinancialSourceReleaseManifest.model_validate_json(raw)
+        identity = _release_identity(manifest)
+    if content_hash(identity) != manifest.release_id:
+        raise ValueError("Financial release identity mismatch")
+    return manifest
 
 
 @dataclass(frozen=True)
@@ -685,7 +713,7 @@ class FinancialSourceService:
             manifest=manifest,
             facts=tuple(
                 fact for descriptor in manifest.certified_files
-                for fact in self.parquet.read_facts(descriptor)
+                for fact in self.parquet.read_facts(descriptor, historical_pit_id=_pit_id(manifest))
             ),
             observations=tuple(
                 item for descriptor in manifest.source_files
@@ -712,7 +740,7 @@ class FinancialSourceService:
             manifest = self._verified_manifest(row)
             facts = [
                 fact for descriptor in manifest.certified_files
-                for fact in self.parquet.read_facts(descriptor)
+                for fact in self.parquet.read_facts(descriptor, historical_pit_id=_pit_id(manifest))
             ]
         return FinancialAuditRequest(
             company_id=company_id,
@@ -773,9 +801,7 @@ class FinancialSourceService:
         raw = self.objects.get_bytes(str(row["manifest_object_hash"]))
         if sha256_bytes(raw) != str(row["manifest_object_hash"]):
             raise ValueError("Financial release manifest object hash mismatch")
-        manifest = FinancialSourceReleaseManifest.model_validate_json(raw)
-        if content_hash(_release_identity(manifest)) != manifest.release_id:
-            raise ValueError("Financial release identity mismatch")
+        manifest = _parse_verified_release_identity(raw)
         _verify_release_row(row, manifest)
         expected_inputs = json.dumps(
             [
@@ -874,7 +900,7 @@ class FinancialSourceService:
         facts = [
             fact
             for descriptor in manifest.certified_files
-            for fact in self.parquet.read_facts(descriptor)
+            for fact in self.parquet.read_facts(descriptor, historical_pit_id=_pit_id(manifest))
         ]
         if len(facts) != manifest.coverage.certified_fact_count:
             raise ValueError("Financial fact count mismatch")

@@ -3,11 +3,20 @@
 from datetime import date, timedelta
 from decimal import Decimal
 
+import pymupdf
 import pytest
 from pydantic import ValidationError
 
 from astock.candidates.discovery_features import build_discovery_features
-from astock.evidence.repository import EvidenceRepository
+from astock.documents import (
+    DocumentPageRepository,
+    DocumentRepository,
+    OfficialWebDocumentCaptureService,
+    PdfParseService,
+)
+from astock.evidence import ClaimEvidenceService, EvidenceRepository
+from astock.research.web_tools import WebToolExecutionService
+from astock.schemas import AgentSourceProposal, DocumentType, EvidenceGrade, FactStatus
 from astock.schemas.evidence import (
     Claim,
     ClaimEvidenceBundle,
@@ -30,6 +39,7 @@ from astock.schemas.policy_transmission import (
     OperatingDependency,
     PolicyEvent,
     PolicyMeasure,
+    PolicyResponsibility,
     TransmissionLink,
     contains_complete_statement,
 )
@@ -40,6 +50,7 @@ from astock.schemas.research_team import (
     ResearchRoleResult,
     ResearchTeamTaskState,
 )
+from astock.schemas.web_tools import WebToolRequest
 from tests.unit.test_discovery_features import fact, packet
 from tests.unit.test_research_team import (
     NOW,
@@ -50,6 +61,7 @@ from tests.unit.test_research_team import (
     _service,
     _typed_role_evidence,
 )
+from tests.unit.test_web_tools import ROOT, host, receipt
 
 
 @pytest.mark.parametrize("reload_frozen_plan", [False, True])
@@ -63,6 +75,8 @@ def test_empty_policy_labels_require_typed_members_and_allow_repair(tmp_path, re
         plan = loaded
     task = next(item for item in plan.tasks if item.task_id == "policy-regime")
     assert task.readiness_checks == []
+    _complete_task(team, state, objects, plan_id=plan.plan_id, task_id="cio-intent")
+    independent = team._task_checkpoint(plan.plan_id, "cio-intent")
     evidence_id = _typed_role_evidence(state, objects, suffix="policy effect remains uncertain")
     _register_output(state, objects, "untyped-market-policy")
     output = ResearchRoleOutput(
@@ -78,9 +92,102 @@ def test_empty_policy_labels_require_typed_members_and_allow_repair(tmp_path, re
     )
     _register_typed_component(state, objects, artifact_id="typed-market-policy", component=profile)
     repaired = output.model_copy(update={"member_artifact_ids": ["typed-market-policy"]})
+    missing = profile.model_copy(update={"missing_public_facts": ("预算由谁核定？",)})
+    _register_typed_component(state, objects, artifact_id="open-policy-gap", component=missing)
+    gap = team.register_role_output(output.model_copy(update={
+        "member_artifact_ids": ["open-policy-gap"],
+    }))
+    assert gap["status"] == "PUBLIC_FACT_MISSING"
+    assert gap["next_command"] == "web-tool-run"
+    assert gap["web_requests"][0]["operation"] == "SEARCH"
+    assert gap["web_requests"][0]["expected_fact"] == "预算由谁核定？"
+    assert "artifact_id" not in gap
+    web = WebToolExecutionService(ROOT, state, objects, clock=lambda: NOW)
+    capability = host(observed_at=NOW, expires_at=NOW + timedelta(minutes=10))
+    request = WebToolRequest.model_validate(gap["web_requests"][0])
+    handoff = web.run(request, capability)
+    assert handoff["host_call"]["tool_name"] == "search_web"
+    result = web.complete_host(receipt(handoff, observed_at=NOW, hits=[{
+        "url": "https://www.sse.com.cn/disclosure/listedinfo/example.pdf",
+        "title": "Budget decision",
+    }]))
+    assert result["billing"] == "INCLUDED" and not result["formal_use_allowed"]
+    assert web.run(request, capability)["result_hash"] == result["result_hash"]
+    # A search receipt has no formal authority. Model a separately admitted official original.
+    words = "The budget office approves the allocation."
+    recovered_id = _recover_policy_original(state, objects, result["results"][0]["url"], words)
+    quote = EvidenceQuote(evidence_id=recovered_id, excerpt=words)
+    measure = PolicyMeasure(
+        measure="test appropriation", issuer="budget office", applies_to="eligible projects",
+        instrument="FISCAL", tool="allocation", stage="ANNOUNCED",
+        events=(PolicyEvent(event="PUBLISHED", occurred_on=NOW.date(), source=quote),),
+        responsibilities=(PolicyResponsibility(
+            jurisdiction="test jurisdiction", actor="budget office", responsibility=words,
+            function="BUDGET_ALLOCATION", source_date=NOW.date(), source=quote,
+        ),), invalidation_condition="allocation revoked",
+    )
+    recovered = PolicyRegimeProfile(
+        as_of=NOW, summary="Authority identified; project awards remain uncertain.",
+        evidence_ids=[recovered_id], measures=(measure,),
+    )
+    _register_typed_component(state, objects, artifact_id="funding-authority", component=recovered)
+    restored = output.model_copy(update={
+        "member_artifact_ids": ["funding-authority"], "evidence_ids": [recovered_id],
+    })
+    accepted = team.register_role_output(restored)
+    assert accepted["status"] == "REGISTERED"
     assert team.register_role_output(repaired)["status"] == "REGISTERED"
+    team.register_role_result(ResearchRoleResult(
+        plan_id=plan.plan_id, task_id=task.task_id, state=ResearchTeamTaskState.COMPLETE,
+        independent_context_id="policy-recovery",
+        output_artifact_ids=[str(accepted["artifact_id"])],
+        evidence_ids=[recovered_id],
+    ))
+    assert task.task_id in team.status(plan.plan_id)["completed_tasks"]
+    assert team._task_checkpoint(plan.plan_id, "cio-intent") == independent
     assert team.get_plan(plan.plan_id) == plan
     assert team.status(plan.plan_id)["full_research_input_ready"] is False
+
+
+def _recover_policy_original(state, objects, url, words):
+    # Simulated separately downloaded response bytes; the host search returns only its URL.
+    with pymupdf.open() as pdf:
+        pdf.new_page().insert_text((72, 72), words)
+        raw = pdf.tobytes()
+    proposal = AgentSourceProposal.model_validate({
+        "requested_capability": "disclosure.document", "candidate_url": url,
+        "query": "issuer disclosure describing appropriation", "expected_fact": words,
+        "preferred_source_class": "PRIMARY_OFFICIAL_WEB", "formal_use": True,
+        "require_complete": False, "reason": "capture one exact official disclosure",
+    })
+    capture = OfficialWebDocumentCaptureService(state, objects).capture(
+        proposal, raw, title="Policy allocation disclosure", company_ids=["600000"],
+        published_at=NOW, observed_at=NOW, document_type=DocumentType.ANNOUNCEMENT,
+    )
+    documents, pages = DocumentRepository(state), DocumentPageRepository(state)
+    document = documents.get_model(capture.document_id)
+    snapshot = documents.snapshot(capture.snapshot_id)
+    assert document and snapshot and str(capture.source_url) == url
+    parsed = PdfParseService(objects, state, pages).parse(document, snapshot, ocr_enabled=False)
+    evidence = ClaimEvidenceService(objects, state, pages, documents, EvidenceRepository(state))
+    return evidence.create_page_evidence(
+        page_id=parsed.page_ids[0], char_start=0, char_end=len(words),
+        evidence_grade=EvidenceGrade.PRIMARY_OFFICIAL, fact_status=FactStatus.DIRECT,
+        entity_ids=["company:600000"],
+    ).evidence_id
+
+
+def test_policy_authority_needs_a_named_actor_in_the_original():
+    quote = EvidenceQuote(evidence_id="e1", excerpt="预算委员会在本财年负责拨款。")
+    values = dict(
+        jurisdiction="案例地区", responsibility="在本财年负责拨款", function="BUDGET_ALLOCATION",
+        source_date=NOW.date(), source=quote,
+    )
+    assert PolicyResponsibility(actor="预算委员会", **values).source == quote
+    translated = PolicyResponsibility(actor="Budget Committee", source_name="预算委员会", **values)
+    assert translated.source.excerpt == quote.excerpt
+    with pytest.raises(ValidationError, match="naming the actor"):
+        PolicyResponsibility(actor="未列名的执行机构", **values)
 
 
 def test_old_untyped_market_result_must_be_repaired_before_completion_or_replay(
@@ -161,13 +268,18 @@ def test_market_wide_policy_completes_without_a_fabricated_company(tmp_path):
     assert "policy-regime" in before
     assert "sector-comparison" not in before
     policy_task = next(task for task in plan.tasks if task.task_id == "policy-regime")
-    evidence_id = _typed_role_evidence(state, objects, suffix="market-wide policy published")
-    quote = EvidenceQuote(evidence_id=evidence_id, excerpt="market-wide policy published")
+    original = "The central bank published eligibility rules for the credit facility."
+    evidence_id = _typed_role_evidence(state, objects, suffix=original)
+    quote = EvidenceQuote(evidence_id=evidence_id, excerpt=original)
     measure = PolicyMeasure(
         measure="sector credit facility", issuer="central bank", executor="eligible lenders",
         applies_to="qualifying industry projects", instrument="CREDIT", tool="credit facility",
         stage="ANNOUNCED",
         events=(PolicyEvent(event="PUBLISHED", occurred_on=NOW.date(), source=quote),),
+        responsibilities=(PolicyResponsibility(
+            jurisdiction="test jurisdiction", actor="central bank", function="ELIGIBILITY",
+            responsibility="published eligibility rules", source_date=NOW.date(), source=quote,
+        ),),
         invalidation_condition="eligible projects or funded lending fail to materialize",
     )
     profile = PolicyRegimeProfile(
@@ -590,3 +702,57 @@ def test_interim_dso_and_unsustainable_cash_dividend_are_diagnostics():
         rows.extend([fact(field, amount, 2025, 12), fact(field, 10, 2025, 6), fact(field, 10)])
     coverage = packet(rows).feature("DIVIDEND_CASH_COVERAGE")
     assert coverage.value == Decimal("0.5") and coverage.status is Status.CALCULATED
+
+
+def test_policy_zero_evidence_gap_recovers_through_web_before_role_completion(tmp_path):
+    team, state, objects = _service(tmp_path)
+    plan = team.create_full_market_plan(as_of=NOW)
+    task = next(item for item in plan.tasks if item.task_id == "policy-regime")
+    _complete_task(team, state, objects, plan_id=plan.plan_id, task_id="cio-intent")
+    independent = team._task_checkpoint(plan.plan_id, "cio-intent")
+    checkpoint = team._task_checkpoint(plan.plan_id, task.task_id)
+    profile = PolicyRegimeProfile(
+        as_of=NOW, evidence_ids=[], missing_public_facts=("Which office approves this budget?",),
+        summary="No policy source returned usable evidence; recover the official decision.",
+    )
+    _register_typed_component(state, objects, artifact_id="no-policy-evidence", component=profile)
+    output = ResearchRoleOutput(
+        plan_id=plan.plan_id, task_id=task.task_id, output_contract=task.output_contract,
+        member_artifact_ids=["no-policy-evidence"], evidence_ids=[],
+        readiness_check_results={}, summary=profile.summary,
+    )
+    pending = team.register_role_output(output)
+    assert pending["status"] == "PUBLIC_FACT_MISSING" and "artifact_id" not in pending
+    assert team._task_checkpoint(plan.plan_id, task.task_id) == checkpoint
+    assert task.task_id not in team.status(plan.plan_id)["completed_tasks"]
+    with pytest.raises(ValidationError, match="requires evidence"):
+        PolicyRegimeProfile(as_of=NOW, evidence_ids=[], summary="No evidence but marked complete.")
+
+    web = WebToolExecutionService(ROOT, state, objects, clock=lambda: NOW)
+    request = WebToolRequest.model_validate(pending["web_requests"][0])
+    view = web.run(request, host(observed_at=NOW, expires_at=NOW + timedelta(minutes=5)))
+    result = web.complete_host(receipt(view, observed_at=NOW, hits=[{
+        "url": "https://www.sse.com.cn/disclosure/listedinfo/policy-gap.pdf",
+        "title": "Official budget decision",
+    }]))
+    evidence_id = _recover_policy_original(
+        state, objects, result["results"][0]["url"], "The budget office approves the allocation.",
+    )
+    resolved = PolicyRegimeProfile(
+        as_of=NOW, evidence_ids=[evidence_id], summary="The budget office approves the allocation.",
+    )
+    _register_typed_component(
+        state, objects, artifact_id="resolved-policy-evidence", component=resolved,
+    )
+    accepted = team.register_role_output(output.model_copy(update={
+        "member_artifact_ids": ["resolved-policy-evidence"], "evidence_ids": [evidence_id],
+        "summary": resolved.summary,
+    }))
+    assert accepted["status"] == "REGISTERED"
+    team.register_role_result(ResearchRoleResult(
+        plan_id=plan.plan_id, task_id=task.task_id, state=ResearchTeamTaskState.COMPLETE,
+        independent_context_id="zero-policy-evidence-recovery",
+        output_artifact_ids=[str(accepted["artifact_id"])], evidence_ids=[evidence_id],
+    ))
+    assert task.task_id in team.status(plan.plan_id)["completed_tasks"]
+    assert team._task_checkpoint(plan.plan_id, "cio-intent") == independent

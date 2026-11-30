@@ -22,6 +22,29 @@ class InstitutionalArtifactStatus(StrEnum):
     NEEDS_INFO = "NEEDS_INFO"
 
 
+class QualitativeResearchBasis(AStockModel):
+    """Evidence-backed judgment when a defensible numeric model is unavailable."""
+
+    method: str = Field(min_length=1)
+    rationale: str = Field(min_length=1)
+    quantitative_limitations: tuple[str, ...] = Field(min_length=1)
+    risks: tuple[str, ...] = Field(min_length=1)
+    invalidation_conditions: tuple[str, ...] = Field(min_length=1)
+    evidence_ids: tuple[str, ...] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def validate_basis(self) -> QualitativeResearchBasis:
+        values = (
+            self.method, self.rationale, *self.quantitative_limitations,
+            *self.risks, *self.invalidation_conditions, *self.evidence_ids,
+        )
+        if any(not value.strip() for value in values):
+            raise ValueError("qualitative research requires substantive reasons and evidence")
+        if self.evidence_ids != tuple(sorted(set(self.evidence_ids))):
+            raise ValueError("qualitative Evidence ids must be sorted and unique")
+        return self
+
+
 class InstitutionalClaimType(StrEnum):
     OBSERVED_FACT = "OBSERVED_FACT"
     DERIVED_FACT = "DERIVED_FACT"
@@ -1005,12 +1028,15 @@ class ValuationPack(AStockModel):
     company_id: str = Field(min_length=1)
     as_of: AwareDatetime
     archetype: CompanyArchetype
-    forecast_pack_artifact_id: str = Field(min_length=1)
-    forecast_pack_object_hash: str = Field(pattern=_SHA256)
+    forecast_pack_artifact_id: str | None = Field(min_length=1)
+    forecast_pack_object_hash: str | None = Field(pattern=_SHA256)
     status: InstitutionalArtifactStatus
-    results: list[ValuationScenarioResult] = Field(min_length=3, max_length=3)
-    value_range_low: Decimal
-    value_range_high: Decimal
+    results: list[ValuationScenarioResult] = Field(max_length=3)
+    value_range_low: Decimal | None
+    value_range_high: Decimal | None
+    qualitative_basis: QualitativeResearchBasis | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     market_implied_expectations: list[MarketImpliedExpectation]
     sensitivity_table: list[ValuationSensitivityPoint]
     driver_sensitivity: list[DriverSensitivityPoint] = Field(default_factory=list)
@@ -1025,10 +1051,31 @@ class ValuationPack(AStockModel):
 
     @model_validator(mode="after")
     def validate_pack(self) -> ValuationPack:
-        if {item.scenario for item in self.results} != set(ForecastScenario):
-            raise ValueError("valuation pack requires Bull, Base and Bear exactly once")
-        if self.value_range_high < self.value_range_low:
-            raise ValueError("valuation range is reversed")
+        if self.qualitative_basis is not None:
+            if self.results or any(value is not None for value in (
+                self.value_range_low, self.value_range_high,
+                self.forecast_pack_artifact_id, self.forecast_pack_object_hash,
+            )) or any((
+                self.sensitivity_table, self.driver_sensitivity, self.market_implied_expectations,
+            )):
+                raise ValueError("qualitative valuation cannot invent numeric forecast outputs")
+            if not set(self.qualitative_basis.evidence_ids) <= set(self.assumption_evidence_ids):
+                raise ValueError("qualitative valuation Evidence must be bound to the pack")
+            if not self.source_artifact_ids:
+                raise ValueError("qualitative valuation requires registered source lineage")
+        else:
+            if any(value is None for value in (
+                self.forecast_pack_artifact_id, self.forecast_pack_object_hash,
+                self.value_range_low, self.value_range_high,
+            )):
+                raise ValueError("quantitative valuation requires forecast and value ranges")
+            if len(self.results) != 3 or (
+                {item.scenario for item in self.results} != set(ForecastScenario)
+            ):
+                raise ValueError("valuation pack requires Bull, Base and Bear exactly once")
+            assert self.value_range_low is not None and self.value_range_high is not None
+            if self.value_range_high < self.value_range_low:
+                raise ValueError("valuation range is reversed")
         for values in (
             self.assumption_claim_ids,
             self.assumption_evidence_ids,
@@ -1166,8 +1213,11 @@ class InstitutionalDecisionContext(AStockModel):
     context_id: str = Field(min_length=1)
     company_id: str = Field(min_length=1)
     as_of: AwareDatetime
-    fundamental_model_bundle_artifact_id: str = Field(min_length=1)
-    fundamental_model_bundle_object_hash: str = Field(pattern=_SHA256)
+    fundamental_model_bundle_artifact_id: str | None = Field(min_length=1)
+    fundamental_model_bundle_object_hash: str | None = Field(pattern=_SHA256)
+    qualitative_basis: QualitativeResearchBasis | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     draft: InstitutionalDecisionContextDraft
     sampled_expectations: list[SampledExpectationComparison] = Field(default_factory=list)
     claim_ids: list[str]
@@ -1186,9 +1236,20 @@ class InstitutionalDecisionContext(AStockModel):
         ):
             if values != sorted(set(values)):
                 raise ValueError("institutional decision context lists must be sorted and unique")
-        if self.fundamental_model_bundle_artifact_id not in self.source_artifact_ids:
+        bundle_id = self.fundamental_model_bundle_artifact_id
+        bundle_hash = self.fundamental_model_bundle_object_hash
+        if (bundle_id is None) != (bundle_hash is None):
+            raise ValueError("institutional model bundle identity and hash must appear together")
+        if self.qualitative_basis is None and bundle_id is None:
+            raise ValueError("quantitative institutional decision requires a model bundle")
+        if self.qualitative_basis is not None and not (
+            self.source_artifact_ids and set(self.qualitative_basis.evidence_ids)
+            <= set(self.evidence_ids)
+        ):
+            raise ValueError("qualitative decision requires source lineage and bound Evidence")
+        if bundle_id is not None and bundle_id not in self.source_artifact_ids:
             raise ValueError("institutional decision context must bind its model bundle artifact")
-        if self.fundamental_model_bundle_object_hash not in self.source_object_hashes:
+        if bundle_hash is not None and bundle_hash not in self.source_object_hashes:
             raise ValueError("institutional decision context must bind its model bundle hash")
         return self
 
@@ -1288,6 +1349,7 @@ __all__ = [
     "InstitutionalResearchFinalizeRequest",
     "MarketImpliedExpectation",
     "MarketPriceAnchor",
+    "QualitativeResearchBasis",
     "SourceEpistemicMetadata",
     "TaxonomyStatus",
     "ValuationBuildRequest",

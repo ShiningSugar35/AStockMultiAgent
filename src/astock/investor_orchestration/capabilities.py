@@ -10,6 +10,7 @@ from typing import Any
 
 import yaml
 
+from astock.investor_orchestration.domain_contracts import is_current_allocation_research
 from astock.investor_orchestration.models import (
     CapabilityCoverageReceipt,
     CapabilityExecutionPlan,
@@ -321,6 +322,19 @@ def validate_request_permissions(request: InvestorRequestEnvelope) -> None:
         raise ValueError("request intent and side-effect permission are incompatible")
 
 
+def _research_account_node(
+    node: CapabilityNode, request: InvestorRequestEnvelope,
+) -> CapabilityNode:
+    update: dict[str, object] = {
+        "requirement": CapabilityRequirement.REQUIRED,
+        "side_effect": SideEffectClass.READ,
+    }
+    if request.side_effect is SideEffectClass.EA_PROVISIONAL:
+        update["side_effect"] = SideEffectClass.EA_PROVISIONAL
+        update["output_schema"] = "ExternalAccountOperationReceipt"
+    return node.model_copy(update=update)
+
+
 class CapabilityPlanner:
     def __init__(
         self,
@@ -379,20 +393,16 @@ class CapabilityPlanner:
                     )
                 }
             )
+        if is_current_allocation_research(request):
+            nodes["COMMITTEE"] = nodes["COMMITTEE"].model_copy(
+                update={"output_schema": "DecisionPack"}
+            )
         full_research_account_required = (
             request.normalized_intent is RequestIntent.FULL_RESEARCH_RECOMMENDATION
             and nodes["EXTERNAL_ACCOUNT"].requirement is CapabilityRequirement.REQUIRED
         )
         if full_research_account_required:
-            account_side_effect = (
-                SideEffectClass.EA_PROVISIONAL
-                if request.side_effect is SideEffectClass.EA_PROVISIONAL
-                else SideEffectClass.READ
-            )
-            account_update: dict[str, object] = {"side_effect": account_side_effect}
-            if account_side_effect is SideEffectClass.EA_PROVISIONAL:
-                account_update["output_schema"] = "ExternalAccountOperationReceipt"
-            nodes["EXTERNAL_ACCOUNT"] = nodes["EXTERNAL_ACCOUNT"].model_copy(update=account_update)
+            nodes["EXTERNAL_ACCOUNT"] = _research_account_node(nodes["EXTERNAL_ACCOUNT"], request)
         if request.side_effect in {
             SideEffectClass.READ,
             SideEffectClass.META,
@@ -592,6 +602,24 @@ class CapabilityExecutor:
         self.store = store
         self.verifier = RegisteredOutputVerifier(store) if store is not None else None
 
+    def _matches_registered_legacy_committee(
+        self, node: CapabilityNode, request: InvestorRequestEnvelope, plan: CapabilityExecutionPlan,
+    ) -> bool:
+        if (
+            self.store is None
+            or node.capability_id != "COMMITTEE"
+            or not is_current_allocation_research(request)
+            or node.output_schema != "ClassifiedTradeProtocol"
+        ):
+            return False
+        with self.store.connect() as connection:
+            stored = connection.execute(
+                "SELECT payload_json FROM capability_execution_plans "
+                "WHERE request_id=? AND plan_id=? AND plan_hash=?",
+                (request.request_id, plan.plan_id, plan.plan_hash),
+            ).fetchone()
+        return stored is not None and CapabilityExecutionPlan.model_validate_json(stored[0]) == plan
+
     def execute(
         self,
         plan: CapabilityExecutionPlan,
@@ -631,19 +659,13 @@ class CapabilityExecutor:
                 and request.normalized_intent is RequestIntent.FULL_RESEARCH_RECOMMENDATION
                 and node.requirement is CapabilityRequirement.REQUIRED
             ):
-                account_side_effect = (
-                    SideEffectClass.EA_PROVISIONAL
-                    if request.side_effect is SideEffectClass.EA_PROVISIONAL
-                    else SideEffectClass.READ
-                )
-                account_update: dict[str, object] = {
-                    "requirement": CapabilityRequirement.REQUIRED,
-                    "side_effect": account_side_effect,
-                }
-                if account_side_effect is SideEffectClass.EA_PROVISIONAL:
-                    account_update["output_schema"] = "ExternalAccountOperationReceipt"
-                expected = expected.model_copy(update=account_update)
-            if expected is None or node.output_schema != expected.output_schema:
+                expected = _research_account_node(expected, request)
+            if expected is None:
+                raise ValueError("execution plan changed a capability output contract")
+            if (
+                node.output_schema != expected.output_schema
+                and not self._matches_registered_legacy_committee(node, request, plan)
+            ):
                 raise ValueError("execution plan changed a capability output contract")
             if not set(expected.dependencies).issubset(node.dependencies):
                 raise ValueError("execution plan removed a capability dependency")

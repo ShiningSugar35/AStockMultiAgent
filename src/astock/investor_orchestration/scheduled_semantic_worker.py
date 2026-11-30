@@ -27,7 +27,7 @@ from astock.investor_orchestration.models import (
     StrictModel,
 )
 from astock.investor_orchestration.preflight import InvestorSessionPreflightService
-from astock.investor_orchestration.scheduled import ScheduledResearchService
+from astock.investor_orchestration.scheduled import ScheduledResearchService, scheduled_preflight_id
 from astock.investor_orchestration.scheduled_context import (
     ScheduledAnalysisContext,
     minimal_analysis_context,
@@ -356,15 +356,14 @@ class ScheduledSemanticWorkService:
             raise ValueError("scheduled semantic work policy binding changed")
         return binding, policy
 
-    @staticmethod
     def _investor_request(
-        request: ScheduledRunRequest,
+        self, request: ScheduledRunRequest,
         policy: ScheduledResearchPolicy,
         entity_ids: tuple[str, ...],
         report_map: dict[tuple[ScheduledDomain, str], ScheduledInputCoverageReport],
     ) -> InvestorRequestEnvelope:
         return InvestorRequestEnvelope(
-            request_id=f"scheduled:{request.run_id}",
+            request_id=scheduled_preflight_id(self.store, request.run_id, request.requested_at),
             question_time=request.requested_at,
             user_timezone=policy.market_timezone,
             market_timezone=policy.market_timezone,

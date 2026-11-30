@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from pydantic import BaseModel
 
+from astock.candidates.seeds import ResearchSeedService
 from astock.committee import CommitteeService, load_committee_rules
 from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore
@@ -21,21 +22,24 @@ from astock.external_accounts import ExternalAccountRepository
 from astock.financial_integrity import FinancialIntegrityService
 from astock.investor_orchestration.account_operations import ExternalAccountOperationReceiptService
 from astock.investor_orchestration.capabilities import CapabilityExecutionResult, CapabilityHandler
+from astock.investor_orchestration.domain_contracts import is_current_allocation_research
 from astock.investor_orchestration.full_research import FullResearchRecommendationService
 from astock.investor_orchestration.models import (
     CapabilityCoverageReceipt,
     DatePrecision,
     InvestorRequestEnvelope,
+    InvestorSessionPreflightReceipt,
     MarketRegimeFeatureSnapshot,
     PortfolioLane,
     SideEffectClass,
 )
 from astock.investor_orchestration.paper_operations import PaperPreparationReceiptService
 from astock.investor_orchestration.regime import MarketRegimeService
-from astock.investor_orchestration.scenarios import ScenarioContractRunner
+from astock.investor_orchestration.scenarios import BusinessScenario, ScenarioContractRunner
 from astock.investor_orchestration.service import InvestorOrchestrationService
 from astock.investor_orchestration.store import InvestorOrchestrationStore
 from astock.investor_orchestration.subjects import ResearchSubjectRegistryService
+from astock.investor_orchestration.utils import content_hash
 from astock.market_data.reference import MarketReferenceService
 from astock.market_data.reference_storage import ReferenceParquetStore
 from astock.portfolio.service import PortfolioService, _History
@@ -61,6 +65,7 @@ from astock.schemas import (
     CommitteePortfolioRiskState,
     CommitteeProtocolDraft,
     CommitteeRatioRange,
+    DecisionPack,
     DecisionReferenceStatus,
     EvidenceFreezeRequest,
     FinancialAuditRequest,
@@ -78,6 +83,7 @@ from astock.schemas import (
     ResearchMemoComposeRequestV2,
     SpecialistRoutePlan,
 )
+from astock.schemas.evidence import SourceSnapshot
 from astock.schemas.external_accounts import (
     ExternalAccountEvent,
     ExternalAccountEventDraft,
@@ -100,6 +106,7 @@ from astock.schemas.institutional_research import (
     InstitutionalDecisionContextBuildRequest,
     InstitutionalDecisionContextDraft,
     MarketPriceAnchor,
+    ValuationPack,
 )
 from astock.schemas.market import Market
 from astock.schemas.portfolio import PortfolioAnalysisRequest, PortfolioHoldingInput
@@ -111,6 +118,7 @@ from astock.schemas.research_runtime import (
     TradingPriceLimitRegime,
     TradingSpecialRegime,
 )
+from astock.schemas.research_seeds import ResearchSeedRequest
 from astock.schemas.research_team import (
     FullResearchInputReadinessRequest,
     PolicyRegimeProfile,
@@ -155,12 +163,11 @@ from tests.unit.test_paper_operations import (
 from tests.unit.test_research_team import (
     NOW as TEAM_NOW,
 )
-from tests.unit.test_research_team import (
-    _register_acquisition_report,
-    _register_seed_report,
-)
+from tests.unit.test_research_team import _register_acquisition_report
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+# Near the recorded base-case fair value, with downside beyond the committee limit.
+RECORDED_STOCK_PRICE = Decimal("20.00")
 
 
 @dataclass(frozen=True)
@@ -204,7 +211,7 @@ def _market_anchor(
     source_ref = objects.put_json(
         {
             "instrument_id": f"XSHG:{COMPANY}",
-            "price": "10.00",
+            "price": str(RECORDED_STOCK_PRICE),
             "observed_at": at.isoformat(),
             "recorded_boundary": True,
         }
@@ -217,7 +224,7 @@ def _market_anchor(
         input_hashes=[],
     )
     anchor = MarketPriceAnchor(
-        price=Decimal("10.00"),
+        price=RECORDED_STOCK_PRICE,
         observed_at=at,
         available_to_system_at=at,
         source_artifact_id=source_id,
@@ -762,6 +769,92 @@ def _recorded_etf_metrics(state: StateStore, objects: ObjectStore) -> str:
     )
 
 
+class _SyntheticSeedProvider:
+    """Finite software-test universe; no live or historical market observations."""
+
+    def __init__(self, state: StateStore, objects: ObjectStore) -> None:
+        self.state = state
+        self.objects = objects
+
+    def _snapshot(
+        self, source_id: str, label: str, payload: dict[str, object],
+    ) -> SourceSnapshot:
+        ref = self.objects.put_json(payload)
+        snapshot = SourceSnapshot(
+            snapshot_id=f"business-e2e:{label}:{ref.sha256}",
+            source_id=source_id,
+            object_sha256=ref.sha256,
+            fetched_at=TEAM_NOW,
+            available_to_system_at=TEAM_NOW,
+            source_url=f"https://example.invalid/business-e2e/{label}",
+            mime="application/json",
+            byte_size=ref.byte_size,
+            rights_status="PUBLIC_RESEARCH_FIXTURE",
+            created_at=TEAM_NOW,
+        )
+        self.state.register_snapshot(snapshot)
+        return snapshot
+
+    def fetch_seed_snapshot(
+        self, market: Market, *, live: bool = False,
+    ) -> tuple[dict[str, object], SourceSnapshot]:
+        assert not live
+        # Only COMPANY passes the unchanged default liquidity screen. Every
+        # synthetic master member nevertheless has a usable screening row.
+        symbol, amount, float_cap, turnover, master_source = {
+            Market.XSHG: (COMPANY, 100_000_000.0, 10_000_000_000.0, 1.0, "sse-official-reference"),
+            Market.XSHE: ("000001", 1_000_000.0, 1_000_000_000.0, 0.1, "szse-official-reference"),
+            Market.BJSE: ("920001", 1_000_000.0, 1_000_000_000.0, 0.1, "bse-official-reference"),
+        }[market]
+        rows = [{
+            "f12": symbol, "f14": f"合成测试{market.value}", "f2": 10.0,
+            "f6": amount, "f8": turnover, "f21": float_cap,
+        }]
+        fixture = {"synthetic_test_input": True, "live_market_observation": False}
+        raw: dict[str, object] = {
+            **fixture,
+            "rc": 0,
+            "data": {"total": len(rows), "diff": rows},
+            "_astock_request": {"market": market.value, "purpose": "RESEARCH_SEED_ONLY"},
+        }
+        master_rows = [{"code": row["f12"], "name": row["f14"]} for row in rows]
+        master = self._snapshot(master_source, f"{market.value}-master", {
+            **fixture,
+            "_astock_request": {"market": market.value},
+            "complete": True,
+            "total": len(master_rows),
+            "coverage_denominator": len(master_rows),
+            "rows": master_rows,
+        })
+        source = "business-e2e-synthetic-market"
+        numerator = self._snapshot(source, f"{market.value}-market", raw)
+        derived = {
+            **raw,
+            "coverage_denominator": len(master_rows),
+            "coverage_numerator": len(rows),
+            "market_snapshot_id": numerator.snapshot_id,
+            "market_snapshot_object_hash": numerator.object_sha256,
+            "coverage_proof_source_id": master.source_id,
+            "coverage_proof_capability": (
+                "instrument.bjse_coverage" if market is Market.BJSE else "instrument.master"
+            ),
+            "coverage_proof_snapshot_ids": [master.snapshot_id],
+            "coverage_proof_object_hashes": [master.object_sha256],
+            "coverage_proof_complete": True,
+        }
+        return derived, self._snapshot(source, f"{market.value}-reconciled", derived)
+
+    def fetch_industry_boards(
+        self, *, live: bool = False,
+    ) -> tuple[dict[str, object], SourceSnapshot]:
+        raise AssertionError("The market-only software fixture must not acquire industry boards")
+
+    def fetch_industry_constituents(
+        self, board_code: str, *, live: bool = False,
+    ) -> tuple[dict[str, object], SourceSnapshot]:
+        raise AssertionError("The market-only software fixture must not acquire constituents")
+
+
 def _full_market_readiness(
     team: ResearchTeamService,
     *,
@@ -779,13 +872,31 @@ def _full_market_readiness(
 ) -> str:
     """Complete the full-market DAG with registered canonical member artifacts."""
     plan = team.create_full_market_plan(as_of=TEAM_NOW, cpu_count=4, memory_gib=8)
-    universe_id = f"ResearchSeedReport:business-e2e:{plan.plan_id}"
-    _register_seed_report(
-        team.state,
-        team.objects,
-        artifact_id=universe_id,
-        full=True,
-    )
+    # Derive coverage and the exhausted cursor from the finite synthetic inputs,
+    # never from claimed counts or from the intentionally incomplete unit helper.
+    seed_report = ResearchSeedService(
+        project_root=PROJECT_ROOT,
+        state=team.state,
+        objects=team.objects,
+        provider=_SyntheticSeedProvider(team.state, team.objects),
+    ).generate(ResearchSeedRequest(
+        as_of=TEAM_NOW,
+        max_total_seeds=5,
+        max_market_seeds=5,
+        max_breadth_challenger_seeds=0,
+        max_long_horizon_value_seeds=0,
+        max_verified_discovery_seeds=0,
+        max_expert_seeds_per_author=0,
+        include_existing_candidates=False,
+        market_fetch_workers=1,
+        created_at=TEAM_NOW,
+    ))
+    assert seed_report.screening_denominator_complete
+    assert seed_report.remaining_market_candidate_count == 0
+    seed, = seed_report.seeds
+    assert seed.company_id == COMPANY and seed.market is Market.XSHG
+    assert seed.amount_cny == 100_000_000 and seed.market_liquidity_score is not None
+    universe_id = f"ResearchSeedReport:{seed_report.report_id}"
     members = {
         "cio-intent": company_research_id,
         "macro-regime": current_market_id,
@@ -1040,16 +1151,18 @@ def _lifecycle_artifacts(
     )
 
 
-def _committee_protocol(
+def _committee_artifact(
     state: StateStore,
     objects: ObjectStore,
     *,
     research_artifacts: dict[str, str],
     financial_id: str,
     evidence_id: str,
+    valuation_id: str,
     as_of: datetime,
+    mandate: InvestorRequestEnvelope | None = None,
 ) -> str:
-    """Run the real committee, then conservatively classify unresolved trading facts as WATCH."""
+    """Adjudicate frozen research and classify trading only for the trading contract."""
     rules = load_committee_rules(PROJECT_ROOT / "configs" / "committee_rules.yaml")
     if rules.effective_from > as_of:
         raise ValueError("committee rules are not yet effective for the recorded E2E cutoff")
@@ -1068,24 +1181,31 @@ def _committee_protocol(
     assert isinstance(memo, ResearchMemoArtifact)
     skill_versions = {item.skill_id: item.skill_version for item in route.selected}
     skill_versions["ResearchMemoComposer"] = memo.composer_version or "research-memo-composer-v1"
-    selected = [*research_artifacts.values(), financial_id]
+    valuation = load(valuation_id, ValuationPack)
+    assert isinstance(valuation, ValuationPack) and valuation.market_price_anchor is not None
+    price = valuation.market_price_anchor.price
+    returns = [item.per_share_value / price - 1 for item in valuation.results]
+    selected = [*research_artifacts.values(), financial_id, valuation_id]
+    if mandate is not None:
+        selected.append(f"InvestorRequestEnvelope:{content_hash(mandate.request_id)}")
     references = sorted(
         (committee.resolve_reference(artifact_id) for artifact_id in selected),
         key=lambda item: item.artifact_id,
     )
     assessment = CommitteeAssessment(
         company_id=COMPANY,
+        request_id=mandate.request_id if mandate is not None else None,
         scope=CommitteeDecisionScope.NEW_CANDIDATE,
         as_of=as_of,
         expected_return_range=CommitteeRatioRange(
-            lower=Decimal("0.12"),
-            upper=Decimal("0.25"),
+            lower=min(returns),
+            upper=max(returns),
             evidence_ids=[evidence_id],
             created_at=as_of,
         ),
         downside_range=CommitteeRatioRange(
-            lower=Decimal("-0.20"),
-            upper=Decimal("-0.05"),
+            lower=min(min(returns), Decimal("0")),
+            upper=Decimal("0"),
             evidence_ids=[evidence_id],
             created_at=as_of,
         ),
@@ -1154,6 +1274,8 @@ def _committee_protocol(
         )
     )
     decision_id = f"DecisionPack:{execution.decision.decision_id}"
+    if mandate is not None:
+        return decision_id
     protocol_id = f"TradeProtocol:{execution.protocol.protocol_id}"
     decision_record = state.artifact_record(decision_id)
     protocol_record = state.artifact_record(protocol_id)
@@ -1328,7 +1450,7 @@ def _seed_external_accounts(
 
     seeded: dict[str, ExternalAccountEvent] = {}
     for account_id, quantity, price, label in (
-        ("holding-read", 1000, "30", "holding-read"),
+        ("holding-read", 500, "25", "holding-read"),
         ("sell-date", 500, "10", "sell-date"),
         ("correction", 300, "12", "correction-original"),
         ("transfer-a", 1500, "10", "transfer-source"),
@@ -1776,12 +1898,13 @@ def _build_recorded_bank(root: Path) -> RecordedBank:
         decision_context_id=company_research_id,
     )
     portfolio_id, portfolio_history = _portfolio_report(root, state, objects)
-    committee_id = _committee_protocol(
+    committee_id = _committee_artifact(
         state,
         objects,
         research_artifacts=research_artifacts,
         financial_id=financial_id,
         evidence_id=evidence_id,
+        valuation_id=bundle.valuation_pack_artifact_id,
         as_of=question_time - timedelta(seconds=30),
     )
     full_market_id = _full_market_readiness(
@@ -1809,7 +1932,6 @@ def _build_recorded_bank(root: Path) -> RecordedBank:
         "EVENT_RESEARCH": role_ids["company-catalyst"],
         "FORECAST_VALUATION": bundle.valuation_pack_artifact_id,
         "RED_TEAM": role_ids["investment-red-team"],
-        "COMMITTEE": committee_id,
         "PORTFOLIO": portfolio_id,
         "HOLDING_REVIEW": holding_review_id,
         "FULL_MARKET": full_market_id,
@@ -1824,7 +1946,21 @@ def _build_recorded_bank(root: Path) -> RecordedBank:
         )
         for capability_id, artifact_id in artifact_by_capability.items()
     }
-    # Freeze the user request only after every recorded research artifact exists.
+
+    def adjudicate(
+        request: InvestorRequestEnvelope, _: InvestorSessionPreflightReceipt,
+    ) -> CapabilityExecutionResult:
+        artifact_id = committee_id
+        if is_current_allocation_research(request):
+            artifact_id = _committee_artifact(
+                state, objects, research_artifacts=research_artifacts, financial_id=financial_id,
+                evidence_id=evidence_id, valuation_id=bundle.valuation_pack_artifact_id,
+                as_of=request.analysis_as_of, mandate=request,
+            )
+        return CapabilityExecutionResult(artifact_ids=(artifact_id,))
+
+    handlers["COMMITTEE"] = adjudicate
+    # Freeze the user request only after the recorded research inputs exist.
     # This keeps the fixture PIT-causal instead of creating evidence after the decision cutoff.
     question_time = datetime.now(UTC)
     return RecordedBank(store, state, objects, question_time, handlers, portfolio_history)
@@ -1851,6 +1987,10 @@ READ_SCENARIO_IDS = (
 )
 
 
+def _holding_context(scenario: BusinessScenario) -> dict[str, bool]:
+    return {"full_research_holding_context": True} if "HOLDING_REVIEW" in scenario.required else {}
+
+
 @pytest.mark.parametrize("scenario_id", READ_SCENARIO_IDS)
 def test_recorded_read_scenarios_run_through_real_registered_domains(
     recorded_bank: RecordedBank,
@@ -1872,6 +2012,7 @@ def test_recorded_read_scenarios_run_through_real_registered_domains(
         raw_text=scenario.title,
         normalized_intent=scenario.intent,
         side_effect=SideEffectClass.READ,
+        metadata=_holding_context(scenario),
         entity_ids=(
             (COMPANY, "XSHG:510300") if scenario_id in {45, 91, 92, 93, 94} else (COMPANY,)
         ),
@@ -1888,6 +2029,14 @@ def test_recorded_read_scenarios_run_through_real_registered_domains(
             ).fetchone()
         assert row is not None
         coverage = CapabilityCoverageReceipt.model_validate_json(row[0])
+        committee_record = next(r for r in coverage.records if r.capability_id == "COMMITTEE")
+        decision_id, = committee_record.artifact_ids
+        decision_record = recorded_bank.state.artifact_record(decision_id)
+        assert decision_record is not None and decision_record["type"] == "DecisionPack"
+        decision = DecisionPack.model_validate_json(
+            recorded_bank.objects.get_bytes(decision_record["object_hash"])
+        )
+        assert "RISK_RETURN_THRESHOLD_NOT_MET" in decision.rationale_codes
         gate, = [r for r in coverage.records if r.capability_id == "FULL_RESEARCH_GATE"]
         receipt_id, = gate.artifact_ids
         service = FullResearchRecommendationService(recorded_bank.store)
@@ -1898,7 +2047,11 @@ def test_recorded_read_scenarios_run_through_real_registered_domains(
         assert frozen.portfolio.cash_weight == 1 and not frozen.portfolio.positions
         assert not frozen.execution_plans and not result.answer.actions
         assert "COMMITTEE_WATCH" in frozen.rejected_candidates[COMPANY]
-        assert "LIQUIDITY_EVIDENCE_UNAVAILABLE" in frozen.rejected_candidates[COMPANY]
+        assert not any(
+            marker in reason
+            for reason in frozen.rejected_candidates[COMPANY]
+            for marker in ("UNAVAILABLE", "INCOMPLETE", "MISSING")
+        )
         assert frozen.risk_audit.status == "PASS" and frozen.publication.status == "PUBLISH"
         assert frozen.publication.formal_recommendation_allowed
         assert not frozen.publication.instant_trade_parameters_allowed
@@ -1968,7 +2121,8 @@ def _assert_economic_postcondition(
     repository = ExternalAccountRepository(bank.state, bank.objects)
     if scenario_id == 12:
         projection = repository.projection("holding-read", as_of=bank.question_time)
-        assert projection.positions[0].quantity == 1000
+        assert projection.positions[0].quantity == 500
+        assert projection.positions[0].average_cost_cny == Decimal("25")
         return
     if scenario_id == 13:
         projection = repository.projection("holding-provisional", as_of=bank.question_time)
@@ -2114,7 +2268,7 @@ def test_recorded_economic_scenarios_preserve_lane_and_operation_contracts(
         entity_ids=(COMPANY,),
         account_id=ECONOMIC_ACCOUNTS.get(scenario_id),
         idempotency_key=f"business-e2e-{scenario_id}",
-        metadata={"scenario_id": scenario_id},
+        metadata={"scenario_id": scenario_id, **_holding_context(scenario)},
     )
     opposite_before = _economic_table_snapshot(
         economic_bank.state,

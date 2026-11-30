@@ -186,7 +186,7 @@ class FinancialPresentationService:
         self.sources.instruments.resolve(company_id, market, as_of=as_of)
         report = self.sources.official.get(
             company_id, market, period_end, period_type,
-            as_of=as_of, live=False, allow_network=False,
+            as_of=as_of, live=False, allow_network=False, visible_captures_only=True,
         )
         if report is None:
             raise ValueError("no verified offline official document capture for semantic recovery")

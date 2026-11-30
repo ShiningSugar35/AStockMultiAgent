@@ -16,6 +16,7 @@ from pydantic import AwareDatetime, Field, model_validator
 from astock.schemas.base import AStockModel
 from astock.schemas.continuous_monitoring import MonitorRuleRequest
 from astock.schemas.entry_quality import EntryQualityState
+from astock.schemas.institutional_research import QualitativeResearchBasis
 from astock.schemas.policy_transmission import (
     AttributedExpectation,
     EvidenceQuote,
@@ -355,11 +356,23 @@ class CompanyFundamentalSnapshot(AStockModel):
     ttm_reconstructed: bool
     metrics: dict[str, Decimal | None]
     growth_decomposition: dict[str, Decimal | None]
+    qualitative_basis: QualitativeResearchBasis | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     source_artifact_ids: tuple[str, ...] = Field(min_length=1)
     source_object_hashes: tuple[str, ...] = Field(min_length=1)
 
     @model_validator(mode="after")
     def validate_fundamental_coverage(self) -> CompanyFundamentalSnapshot:
+        if len(self.source_artifact_ids) != len(self.source_object_hashes):
+            raise ValueError("fundamental source artifact/hash lineage must be one-to-one")
+        if self.qualitative_basis is not None:
+            if not any(value is not None for value in self.metrics.values()):
+                raise ValueError("qualitative fundamentals require observed financial facts")
+            if (self.analyzed_complete_years > self.available_complete_years
+                    or self.analyzed_quarters > self.available_quarters):
+                raise ValueError("fundamental analysis cannot exceed available history")
+            return self
         required_metrics = {
             "revenue",
             "parent_net_profit",
@@ -426,7 +439,7 @@ class CompanyFundamentalSnapshot(AStockModel):
         return all(value is not None for value in self.growth_decomposition.values())
 
     def recommendation_ready(self) -> bool:
-        return (
+        return self.qualitative_basis is not None or (
             self.recommendation_history_complete()
             and self.recommendation_metrics_complete()
             and self.recommendation_growth_decomposition_complete()
@@ -444,9 +457,19 @@ class FinancialQualityAssessment(AStockModel):
     audit_opinion: str = Field(min_length=1)
     cash_conversion_quality: str = Field(min_length=1)
     evidence_ids: tuple[str, ...] = Field(min_length=1)
+    reviewed_gap_ids: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
+    qualitative_basis: QualitativeResearchBasis | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
 
     @model_validator(mode="after")
     def validate_accounting_checks(self) -> FinancialQualityAssessment:
+        if bool(self.reviewed_gap_ids) != bool(self.qualitative_basis):
+            raise ValueError("a bounded accounting review requires both native gaps and a basis")
+        if self.qualitative_basis and not set(self.qualitative_basis.evidence_ids).issubset(
+            self.evidence_ids
+        ):
+            raise ValueError("accounting review evidence must belong to the assessment")
         required = {
             "audit_opinion",
             "non_standard_opinion",
@@ -523,15 +546,18 @@ class RecommendationValuationSnapshot(AStockModel):
     schema_version: str = "recommendation-valuation-snapshot-v1"
     instrument_id: str = Field(min_length=1)
     method_family: str = Field(min_length=1)
-    methods: tuple[str, ...] = Field(min_length=2)
+    methods: tuple[str, ...] = Field(min_length=1)
     current_price: Decimal = Field(gt=0)
-    scenarios: tuple[ValuationScenario, ...] = Field(min_length=3, max_length=3)
+    scenarios: tuple[ValuationScenario, ...] = Field(max_length=3)
+    qualitative_basis: QualitativeResearchBasis | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     return_horizon_months: Decimal | None = Field(
         default=None, gt=0, exclude_if=lambda v: v is None
     )
-    expected_return_mean: Decimal
-    expected_return_downside: Decimal
-    margin_of_safety: Decimal
+    expected_return_mean: Decimal | None
+    expected_return_downside: Decimal | None
+    margin_of_safety: Decimal | None
     historical_percentile: Decimal | None = Field(default=None, ge=0, le=1)
     peer_relative_percentile: Decimal | None = Field(default=None, ge=0, le=1)
     entry_quality_state: EntryQualityState | None = None
@@ -544,6 +570,19 @@ class RecommendationValuationSnapshot(AStockModel):
     @model_validator(mode="after")
     def validate_valuation(self) -> RecommendationValuationSnapshot:
         normalized_methods = {item.strip().upper() for item in self.methods if item.strip()}
+        if len(self.source_artifact_ids) != len(self.source_object_hashes):
+            raise ValueError("valuation source artifact/hash lineage must be one-to-one")
+        numeric = (
+            self.expected_return_mean, self.expected_return_downside, self.margin_of_safety,
+        )
+        if self.qualitative_basis is not None:
+            if self.scenarios or any(value is not None for value in numeric):
+                raise ValueError("qualitative valuation cannot publish invented prices or returns")
+            if not normalized_methods:
+                raise ValueError("qualitative valuation requires an explicit research method")
+            return self
+        if any(value is None for value in numeric):
+            raise ValueError("quantitative valuation requires numeric expected return and margin")
         if len(normalized_methods) < 2:
             raise ValueError("valuation must use at least two distinct methods or lenses")
         if normalized_methods <= {"PE", "P/E"}:
@@ -588,16 +627,67 @@ class NewsEvent(AStockModel):
     confidence: Decimal = Field(ge=0, le=1)
     expected_direction: Literal["POSITIVE", "NEGATIVE", "MIXED", "NEUTRAL", "UNKNOWN"]
     impact_horizon: str = Field(min_length=1)
-    already_priced_probability: Decimal = Field(ge=0, le=1)
+    already_priced_probability: Decimal | None = Field(
+        default=None, ge=0, le=1, exclude_if=lambda value: value is None,
+    )
+    pricing_basis: str | None = Field(default=None, exclude_if=lambda value: value is None)
     summary: str = Field(min_length=1)
 
     @model_validator(mode="after")
     def validate_event_relations(self) -> NewsEvent:
+        if self.already_priced_probability is None and not (self.pricing_basis or "").strip():
+            raise ValueError("qualitative event assessment requires a pricing basis")
         if not self.category.strip():
             raise ValueError("news event category must be non-empty")
         for values in (self.related_entity_ids, self.person_names):
             if values != tuple(sorted(set(values))):
                 raise ValueError("news event relation values must be sorted and unique")
+        return self
+
+
+_BASE_NEWS_CATEGORIES = {
+    "earnings",
+    "orders",
+    "m_and_a",
+    "restructuring",
+    "buyback",
+    "insider_reduction",
+    "financing",
+    "major_contract",
+    "product",
+    "policy",
+    "litigation",
+    "investigation",
+    "safety_incident",
+    "management",
+    "industry_pricing",
+    "supply_chain",
+    "overseas_sanctions_trade",
+    "domestic_upstream_downstream_news",
+    "global_upstream_downstream_news",
+    "domestic_upstream_downstream_policy",
+}
+
+
+class CompanyNewsScope(AStockModel):
+    """The company's material exposures and the evidence used to select them."""
+
+    instrument_id: str = Field(min_length=1)
+    required_categories: tuple[str, ...] = Field(min_length=1)
+    required_windows_days: tuple[int, ...] = Field(min_length=1)
+    rationale: str = Field(min_length=1)
+    boundaries: str = Field(min_length=1)
+    evidence_ids: tuple[str, ...] = Field(min_length=1)
+    unresolved_material_facts: tuple[str, ...] = ()
+
+    @model_validator(mode="after")
+    def validate_scope(self) -> CompanyNewsScope:
+        if not {"earnings", "investigation", "litigation"} <= set(self.required_categories):
+            raise ValueError("material scope must include earnings, investigation and litigation")
+        if not set(self.required_windows_days) <= {7, 30, 90}:
+            raise ValueError("material scope windows must use the 7/30/90 day horizons")
+        if not self.rationale.strip() or not self.boundaries.strip():
+            raise ValueError("material scope requires an exposure rationale and search boundaries")
         return self
 
 
@@ -609,35 +699,16 @@ class NewsEventCoverage(AStockModel):
     source_classes_seen: tuple[EventEvidenceClass, ...]
     event_ids: tuple[str, ...]
     conflicts_resolved: bool
+    material_scopes: tuple[CompanyNewsScope, ...] = Field(
+        default=(), exclude_if=lambda value: not value,
+    )
 
     @model_validator(mode="after")
     def validate_news_coverage(self) -> NewsEventCoverage:
-        if set(self.covered_windows_days) != {7, 30, 90}:
-            raise ValueError("news research must cover 7/30/90 day windows")
-        required_categories = {
-            "earnings",
-            "orders",
-            "m_and_a",
-            "restructuring",
-            "buyback",
-            "insider_reduction",
-            "financing",
-            "major_contract",
-            "product",
-            "policy",
-            "litigation",
-            "investigation",
-            "safety_incident",
-            "management",
-            "industry_pricing",
-            "supply_chain",
-            "overseas_sanctions_trade",
-            "domestic_upstream_downstream_news",
-            "global_upstream_downstream_news",
-            "domestic_upstream_downstream_policy",
-        }
-        if not required_categories <= set(self.covered_categories):
-            raise ValueError("news research is missing mandatory event categories")
+        if not set(self.covered_windows_days) <= {7, 30, 90}:
+            raise ValueError("news research windows must use the 7/30/90 day horizons")
+        if any(not item.strip() for item in self.covered_categories):
+            raise ValueError("covered news categories cannot be blank")
         return self
 
 
@@ -655,6 +726,9 @@ class FactorSnapshot(AStockModel):
     profitability: Decimal | None = None
     crowding: Decimal | None = None
     dominant_exposures: tuple[str, ...] = ()
+    qualitative_basis: QualitativeResearchBasis | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
 
     def missing_dimensions(self) -> tuple[str, ...]:
         dimensions = (
@@ -672,7 +746,7 @@ class FactorSnapshot(AStockModel):
         return tuple(name for name in dimensions if getattr(self, name) is None)
 
     def recommendation_ready(self) -> bool:
-        return not self.missing_dimensions()
+        return self.qualitative_basis is not None or not self.missing_dimensions()
 
 
 class ChallengerAssessment(AStockModel):
@@ -685,13 +759,18 @@ class ChallengerAssessment(AStockModel):
     overlooked_bad_news: tuple[str, ...]
     valuation_fully_priced_risk: str = Field(min_length=1)
     thesis_invalidation_conditions: tuple[str, ...] = Field(min_length=1)
-    maximum_reasonable_downside: Decimal = Field(ge=0)
+    maximum_reasonable_downside: Decimal | None = Field(ge=0)
+    qualitative_basis: QualitativeResearchBasis | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     better_alternatives: tuple[str, ...] = ()
     material_conflict_with_primary: bool = False
     confidence_adjustment: Decimal = Decimal("0")
 
     @model_validator(mode="after")
     def validate_challenge_independence(self) -> ChallengerAssessment:
+        if (self.maximum_reasonable_downside is None) != (self.qualitative_basis is not None):
+            raise ValueError("unquantified downside requires an explicit qualitative challenge")
         if self.material_conflict_with_primary and self.confidence_adjustment >= 0:
             raise ValueError("material challenger conflict must reduce recommendation confidence")
         return self
@@ -709,6 +788,12 @@ class NewsEventResearchPack(AStockModel):
 
     @model_validator(mode="after")
     def validate_event_pack(self) -> NewsEventResearchPack:
+        if self.coverage.material_scopes:
+            scopes = self.coverage.material_scopes
+            if len(scopes) != 1 or scopes[0].instrument_id != self.instrument_id:
+                raise ValueError("news pack scope must bind the same instrument")
+            if not set(scopes[0].evidence_ids) <= set(self.evidence_ids):
+                raise ValueError("news scope requires pack-bound Evidence")
         if self.coverage.as_of != self.as_of:
             raise ValueError("event pack coverage as_of must match the pack")
         if set(self.coverage.event_ids) != {item.event_id for item in self.events}:
@@ -725,9 +810,17 @@ class NewsEventResearchPack(AStockModel):
         required_windows: tuple[int, ...] = (7, 30, 90),
         required_categories: tuple[str, ...] = (),
     ) -> bool:
+        categories = _BASE_NEWS_CATEGORIES | set(required_categories)
+        windows = set(required_windows)
+        if self.coverage.material_scopes:
+            scope = self.coverage.material_scopes[0]
+            if scope.unresolved_material_facts:
+                return False
+            categories = set(scope.required_categories)
+            windows = set(scope.required_windows_days)
         return (
-            self.coverage.covered_windows_days == required_windows
-            and set(required_categories) <= set(self.coverage.covered_categories)
+            windows <= set(self.coverage.covered_windows_days)
+            and categories <= set(self.coverage.covered_categories)
             and self.coverage.conflicts_resolved
             and bool(self.evidence_ids or self.source_artifact_ids)
         )
@@ -773,10 +866,13 @@ class CandidateRankingEntry(AStockModel):
     schema_version: str = "recommendation-candidate-ranking-v1"
     instrument_id: str = Field(min_length=1)
     industry_id: str = Field(min_length=1)
-    expected_return: Decimal
-    downside: Decimal = Field(ge=0)
+    expected_return: Decimal | None
+    downside: Decimal | None = Field(ge=0)
     quality: Decimal
-    valuation: Decimal
+    valuation: Decimal | None
+    qualitative_basis: QualitativeResearchBasis | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     catalyst: Decimal
     macro_fit: Decimal
     industry_fit: Decimal
@@ -796,6 +892,12 @@ class CandidateRankingEntry(AStockModel):
 
     @model_validator(mode="after")
     def validate_candidate(self) -> CandidateRankingEntry:
+        numeric = (self.expected_return, self.downside, self.valuation)
+        if self.qualitative_basis is not None:
+            if any(value is not None for value in numeric):
+                raise ValueError("qualitative ranking cannot invent return, downside or value")
+        elif any(value is None for value in numeric):
+            raise ValueError("quantitative ranking requires return, downside and value")
         if (self.accounting_critical_veto or self.governance_critical_veto) and self.eligible:
             raise ValueError("critical financial/governance veto cannot remain eligible")
         if self.eligible and not self.factor_snapshot.recommendation_ready():
@@ -806,8 +908,14 @@ class CandidateRankingEntry(AStockModel):
 
 
 class ScenarioSizingAudit(AStockModel):
-    scenario_kelly_weight: Decimal = Field(ge=0, le=1)
-    kelly_fraction: Decimal = Field(gt=0, le=1)
+    allocation_mode: Literal["FULL_INVESTMENT"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    allocation_basis: Literal["EQUAL_BUDGET_QUALIFIED_CANDIDATES"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    scenario_kelly_weight: Decimal | None = Field(ge=0, le=1)
+    kelly_fraction: Decimal | None = Field(gt=0, le=1)
     modeled_entry_cost_rate: Decimal = Field(ge=0)
     risk_budget_weight: Decimal = Field(gt=0, le=1)
     risk_multiplier: Decimal = Field(gt=0, le=1)
@@ -819,7 +927,38 @@ class ScenarioSizingAudit(AStockModel):
     )
     entry_multiplier: Decimal = Field(gt=0, le=1)
     budget_before_rounding: Decimal = Field(gt=0)
-    research_lot: int = Field(gt=0, multiple_of=100)
+    research_lot: int = Field(gt=0)
+
+    @model_validator(mode="after")
+    def validate_allocation_basis(self) -> ScenarioSizingAudit:
+        if self.allocation_basis is not None:
+            if self.allocation_mode != "FULL_INVESTMENT" or any(value is not None for value in (
+                self.scenario_kelly_weight, self.kelly_fraction,
+            )):
+                raise ValueError("qualitative allocation uses full budget without invented Kelly")
+        elif self.scenario_kelly_weight is None or self.kelly_fraction is None:
+            raise ValueError("scenario allocation requires both Kelly diagnostics")
+        return self
+
+
+def buy_ticket_groups(
+    target: int, minimum: int, step: int, maximum: int | None,
+) -> tuple[tuple[int, int], ...]:
+    """Group one allocation into the fewest valid declarations, without enumerating orders."""
+    if not target:
+        return ()
+    lots = target // step
+    tickets = 1
+    if maximum is not None:
+        capacity = maximum // step
+        if not capacity:
+            raise ValueError("declaration maximum is smaller than one increment")
+        tickets = max(tickets, (lots + capacity - 1) // capacity)
+    base, extra = divmod(lots, tickets)
+    if base * step < minimum or target % step:
+        raise ValueError("target cannot be split into valid declarations")
+    groups = ((base * step, tickets - extra), ((base + 1) * step, extra))
+    return tuple((quantity, count) for quantity, count in groups if count)
 
 
 def initial_buy_shares(target: int, minimum: int, step: int) -> int:
@@ -844,7 +983,19 @@ class PortfolioPositionPlan(AStockModel):
     estimated_slippage: Decimal = Field(ge=0)
     sizing: ScenarioSizingAudit | None = Field(default=None, exclude_if=lambda v: v is None)
 
+    def entry_ticket_groups(self) -> tuple[tuple[int, int], ...]:
+        rule = self.declaration_rule
+        if not (rule and self.sizing and self.sizing.allocation_mode == "FULL_INVESTMENT"):
+            return ()
+        return buy_ticket_groups(
+            self.target_shares, rule.minimum_buy_quantity or self.lot_size,
+            self.sizing.research_lot, rule.maximum_order_quantity,
+        )
+
     def initial_buy_quantity(self) -> int:
+        groups = self.entry_ticket_groups()
+        if groups:
+            return groups[0][0]
         minimum = (self.declaration_rule.minimum_buy_quantity
                    if self.declaration_rule else None) or self.lot_size
         step = self.sizing.research_lot if self.sizing is not None else self.lot_size
@@ -853,10 +1004,13 @@ class PortfolioPositionPlan(AStockModel):
     @model_validator(mode="after")
     def validate_lot(self) -> PortfolioPositionPlan:
         rule = self.declaration_rule
+        quantities = (self.target_shares,)
+        if rule and self.sizing and self.sizing.allocation_mode == "FULL_INVESTMENT":
+            quantities = tuple(quantity for quantity, _ in self.entry_ticket_groups())
         if rule is not None and (
-            rule.buy_lot_size != self.lot_size
-            or not rule.quantity_ranges(
-                sell=False, balance=0, lower=self.target_shares, upper=self.target_shares,
+            rule.buy_lot_size != self.lot_size or any(
+                not rule.quantity_ranges(sell=False, balance=0, lower=q, upper=q)
+                for q in quantities
             )
         ):
             raise ValueError("portfolio position violates frozen buy declaration")
@@ -910,6 +1064,7 @@ class PortfolioConstructionSnapshot(AStockModel):
             "BELOW_HORIZON_TARGET",
             "NO_ELIGIBLE_POSITIONS",
             "HORIZON_NOT_COMPARABLE",
+            "RETURN_NOT_QUANTIFIED",
         ]
         | None
     ) = Field(default=None, exclude_if=lambda value: value is None)
@@ -918,7 +1073,7 @@ class PortfolioConstructionSnapshot(AStockModel):
     cash: Decimal = Field(ge=0)
     cash_weight: Decimal = Field(ge=0, le=1)
     industry_weights: dict[str, Decimal]
-    factor_exposures: dict[str, Decimal]
+    factor_exposures: dict[str, Decimal | None]
     portfolio_beta: Decimal | None = None
     expected_volatility: Decimal | None = Field(default=None, ge=0)
     expected_shortfall: Decimal | None = Field(default=None, ge=0)
@@ -953,6 +1108,19 @@ class PortfolioConstructionSnapshot(AStockModel):
             self.return_objective_gap,
         )
         if all(value is None for value in (*base_objective_values, *horizon_objective_values)):
+            return self
+        if self.objective_status == "RETURN_NOT_QUANTIFIED":
+            if self.target_annual_return is None or self.annual_profit_target is None:
+                raise ValueError("unquantified objective still requires its user target")
+            if any(value is not None for value in (
+                self.expected_research_return, self.expected_research_profit,
+                self.modeled_downside_loss, *horizon_objective_values,
+            )):
+                raise ValueError(
+                    "unquantified returns cannot assert modeled profit or goal attainment"
+                )
+            if self.annual_profit_target != self.capital * self.target_annual_return:
+                raise ValueError("annual profit target differs from capital and user target")
             return self
         if any(value is None for value in base_objective_values):
             raise ValueError(
@@ -1071,9 +1239,28 @@ class ExecutionInstruction(AStockModel):
     event_exit_conditions: tuple[str, ...]
     monitor_rules: tuple[MonitorRuleRequest, ...] = Field(default=(), exclude_if=lambda v: not v)
     instant_quantity_allowed: bool
+    entry_ticket_groups: tuple[tuple[int, int], ...] = Field(default=(), exclude_if=lambda v: not v)
+
+    def quote_is_fresh_at(self, at: datetime) -> bool:
+        """Recheck an observed quote at use time without changing its frozen receipt."""
+        if at.utcoffset() is None:
+            raise ValueError("quote use time must be timezone aware")
+        age = (at - self.quote_observed_at).total_seconds()
+        return (
+            self.quote_fresh
+            and self.quote_available_to_system_at <= at
+            and 0 <= age <= self.quote_freshness_sla_seconds
+        )
 
     @model_validator(mode="after")
     def validate_execution(self) -> ExecutionInstruction:
+        if self.entry_ticket_groups and (
+            not self.instant_quantity_allowed
+            or any(q <= 0 or count <= 0 for q, count in self.entry_ticket_groups)
+            or self.entry_ticket_groups[0][0] != self.initial_shares
+            or sum(q * count for q, count in self.entry_ticket_groups) != self.target_shares
+        ):
+            raise ValueError("entry declarations must reconcile to the initial and total shares")
         if self.quote_available_to_system_at < self.quote_observed_at:
             raise ValueError("quote cannot be available before observation")
         if self.quote_fresh != (self.quote_age_seconds <= self.quote_freshness_sla_seconds):
@@ -1262,6 +1449,43 @@ class RecommendationResearchReceipt(AStockModel):
     input_artifact_hashes: dict[str, str]
     receipt_hash: str = Field(pattern=_SHA256)
 
+    def instant_trade_parameters_allowed_at(self, at: datetime) -> bool:
+        """Recheck the portfolio-wide quote permission without changing sealed facts."""
+        return (
+            self.publication.instant_trade_parameters_allowed
+            and bool(self.execution_plans)
+            and all(
+                plan.instant_quantity_allowed and plan.quote_is_fresh_at(at)
+                for plan in self.execution_plans
+            )
+        )
+
+    def _validate_execution_positions(self) -> None:
+        positions = {item.instrument_id: item for item in self.portfolio.positions}
+        if {item.instrument_id for item in self.execution_plans} != positions.keys():
+            raise ValueError("execution plans must exactly cover portfolio positions")
+        for plan in self.execution_plans:
+            groups = positions[plan.instrument_id].entry_ticket_groups()
+            if plan.instant_quantity_allowed and groups != plan.entry_ticket_groups:
+                raise ValueError("execution declarations differ from the frozen portfolio")
+
+    def _validate_holding_context(self, rankings: dict[str, CandidateRankingEntry]) -> None:
+        """Bind holding reviews to the request and its frozen ranked universe."""
+        holding_ids = [item.instrument_id for item in self.holding_reviews]
+        if len(holding_ids) != len(set(holding_ids)):
+            raise ValueError("holding decision snapshots must use unique instruments")
+        if (
+            self.request_contract.decision_context == "EXISTING_HOLDING"
+            and not self.holding_reviews
+        ):
+            raise ValueError("existing-holding Full Research requires a frozen holding review")
+        if self.holding_reviews and self.request_contract.decision_context != "EXISTING_HOLDING":
+            raise ValueError("holding reviews require EXISTING_HOLDING request context")
+        if set(holding_ids) - set(rankings):
+            raise ValueError(
+                "holding review instrument is absent from the ranked candidate universe"
+            )
+
     @model_validator(mode="after")
     def validate_receipt(self) -> RecommendationResearchReceipt:
         if (
@@ -1282,20 +1506,7 @@ class RecommendationResearchReceipt(AStockModel):
         rankings = {item.instrument_id: item for item in self.candidate_rankings}
         if set(rankings) - set(self.candidate_universe):
             raise ValueError("ranked candidate is absent from the frozen candidate universe")
-        holding_ids = [item.instrument_id for item in self.holding_reviews]
-        if len(holding_ids) != len(set(holding_ids)):
-            raise ValueError("holding decision snapshots must use unique instruments")
-        if (
-            self.request_contract.decision_context == "EXISTING_HOLDING"
-            and not self.holding_reviews
-        ):
-            raise ValueError("existing-holding Full Research requires a frozen holding review")
-        if self.holding_reviews and self.request_contract.decision_context != "EXISTING_HOLDING":
-            raise ValueError("holding reviews require EXISTING_HOLDING request context")
-        if set(holding_ids) - set(rankings):
-            raise ValueError(
-                "holding review instrument is absent from the ranked candidate universe"
-            )
+        self._validate_holding_context(rankings)
         for instrument, reasons in self.rejected_candidates.items():
             if instrument not in rankings or rankings[instrument].eligible:
                 raise ValueError("rejected candidate must match an ineligible ranking entry")
@@ -1340,24 +1551,39 @@ class RecommendationResearchReceipt(AStockModel):
             raise ValueError("ranked candidates lack industry context")
         fundamental_by_id = {item.instrument_id: item for item in self.fundamentals}
         industry_by_id = {item.industry_id: item for item in self.industries}
+        valuation_by_id = {item.instrument_id: item for item in self.valuations}
         for instrument_id in eligible:
-            if not fundamental_by_id[instrument_id].recommendation_ready():
+            valuation = valuation_by_id[instrument_id]
+            fundamental = fundamental_by_id[instrument_id]
+            if (rankings[instrument_id].qualitative_basis is None) != (
+                valuation.qualitative_basis is None
+            ):
+                raise ValueError("candidate and valuation research methods differ")
+            if valuation.qualitative_basis is None and not (
+                fundamental.recommendation_history_complete()
+                and fundamental.recommendation_metrics_complete()
+                and fundamental.recommendation_growth_decomposition_complete()
+            ):
                 raise ValueError(
-                    "eligible candidate lacks complete five-year/twelve-quarter fundamentals"
+                    "numeric valuation requires its complete quantitative fundamentals"
+                )
+            if not fundamental.recommendation_ready():
+                raise ValueError(
+                    "eligible candidate lacks evidenced quantitative or qualitative fundamentals"
                 )
             industry_id = rankings[instrument_id].industry_id
             if not industry_by_id[industry_id].recommendation_peer_coverage_complete():
                 raise ValueError("eligible candidate lacks five-peer industry coverage")
             if not rankings[instrument_id].factor_snapshot.recommendation_ready():
-                raise ValueError("eligible candidate lacks complete ten-factor coverage")
+                raise ValueError(
+                    "eligible candidate lacks evidenced quantitative or qualitative factor coverage"
+                )
         event_ids = {item.event_id for item in self.news_events}
         if set(self.news_coverage.event_ids) != event_ids or self.news_coverage.as_of != self.as_of:
             raise ValueError("news/event coverage differs from the frozen event set")
         if not self.news_coverage.conflicts_resolved:
             raise ValueError("unresolved news conflicts cannot enter a recommendation receipt")
-        portfolio_ids = {item.instrument_id for item in self.portfolio.positions}
-        if {item.instrument_id for item in self.execution_plans} != portfolio_ids:
-            raise ValueError("execution plans must exactly cover portfolio positions")
+        self._validate_execution_positions()
         if self.publication.formal_recommendation_allowed and not self.dag.publication_ready:
             raise ValueError("publication cannot outrun the mandatory research DAG")
         if (

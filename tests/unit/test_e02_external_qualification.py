@@ -14,7 +14,10 @@ from astock.core.hashing import canonical_json_bytes, sha256_bytes
 from astock.core.object_store import ObjectStore
 from astock.core.source_router import SourceAccessRouter
 from astock.core.state import StateStore
-from astock.external_capabilities import ExternalCapabilityService
+from astock.external_capabilities import (
+    ExternalCapabilityQualificationError,
+    ExternalCapabilityService,
+)
 from astock.external_capability_trials import (
     load_capability_qualification_evidence,
     register_capability_qualification_evidence,
@@ -211,9 +214,13 @@ def test_e02_skill_evidence_hashes_bind_actual_repo_contracts() -> None:
             assert source.sha256 == _canonical_text_sha256(source_path)
 
 
-def test_e02_all_tracked_evidence_materializes_through_canonical_m06(tmp_path: Path) -> None:
+def test_e02_evidence_registration_rejects_retired_candidates(tmp_path: Path) -> None:
     service, _state, objects = _service(tmp_path)
-    for capability_id in sorted(CANDIDATES):
+    with pytest.raises(
+        ExternalCapabilityQualificationError, match="unknown external capability: docling"
+    ):
+        register_capability_qualification_evidence(service, objects, EVIDENCE_ROOT / "docling.json")
+    for capability_id in sorted(CANDIDATES - {"docling"}):
         evidence_path = EVIDENCE_ROOT / f"{capability_id}.json"
         evidence = _load(capability_id)
         frozen_report = CapabilityQualificationReport.model_validate_json(

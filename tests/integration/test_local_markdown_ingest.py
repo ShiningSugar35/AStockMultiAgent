@@ -115,7 +115,7 @@ def test_local_export_builds_only_verified_arguments_with_original_lineage(
 @pytest.mark.parametrize("error", [
     "wrong_source", "outside", "missing", "changed_bytes", "overlap", "out_of_range",
     "duplicate_id", "malformed_json", "invented_body", "content_id", "author_source_id",
-    "content_type", "export_lines", "derived_paragraphs",
+    "content_type", "export_lines", "derived_paragraphs", "invalid_media_locator",
 ])
 def test_malformed_export_cannot_partially_publish_items(
     tmp_path, state, object_store, error,
@@ -147,6 +147,8 @@ def test_malformed_export_cannot_partially_publish_items(
             later["end_line"] = 10
         elif error == "duplicate_id":
             later.update(content_type="answers", content_id="recorded-answer")
+        elif error == "invalid_media_locator":
+            later["illustrative_media_lines"] = [2]
         elif error == "malformed_json":
             later["format"] = "json_item"
         else:
@@ -160,6 +162,62 @@ def test_malformed_export_cannot_partially_publish_items(
     assert not KnowledgeRepository(state).latest_content_records(
         "local:champion", ZhihuContentType.ANSWERS
     )
+
+
+@pytest.mark.parametrize(
+    ("body", "illustrative", "verified"),
+    [
+        ("完整文字论证。\n![图示](cover.jpg)", [2], True),
+        ("![只有图片](cover.jpg)", [1], False),
+        ("完整文字论证。\n![示意](a.jpg)\n![关键数据](b.jpg)", [2], False),
+    ],
+)
+def test_reviewed_illustrations_preserve_original_and_exclude_image_text(
+    tmp_path, state, object_store, body, illustrative, verified,
+):
+    export, manifest_path, manifest = _setup(tmp_path)
+    raw = json.dumps({"body": body}, ensure_ascii=False).encode()
+    export.write_bytes(raw)
+    manifest["expected_sha256"] = sha256_bytes(raw)
+    item = manifest["items"][0]
+    item.update(start_line=1, end_line=1, illustrative_media_lines=illustrative)
+    manifest["items"] = [item]
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    result = ingest_local_markdown(
+        project_root=tmp_path, state=state, objects=object_store,
+        export_path=export, manifest_path=manifest_path,
+    )
+    assert result["detail_verified_count"] == int(verified)
+    record, = KnowledgeRepository(state).latest_content_records(
+        "local:champion", ZhihuContentType.ANSWERS
+    )
+    meta = json.loads(object_store.get_bytes(record.metadata_sha256))
+    assert meta["illustrative_media_lines"] == illustrative and meta["missing_media"]
+    assert object_store.get_bytes(result["raw_sha256"]) == raw
+    derived = object_store.get_bytes(record.body_object_sha256).decode()
+    assert body.splitlines()[illustrative[0] - 1] not in derived
+    assert "cover.jpg" not in derived and "a.jpg" not in derived
+
+
+def test_video_thumbnail_is_not_a_verified_text_argument(tmp_path, state, object_store):
+    export, manifest_path, manifest = _setup(tmp_path)
+    raw = export.read_bytes().replace(
+        "![未取得图表](private.png)".encode(),
+        "[视频](<https://example.test/thumbnail.jpg>)".encode(),
+    )
+    export.write_bytes(raw)
+    manifest["expected_sha256"] = sha256_bytes(raw)
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    result = ingest_local_markdown(
+        project_root=tmp_path, state=state, objects=object_store,
+        export_path=export, manifest_path=manifest_path,
+    )
+    # The source's ordinary textual reference remains usable alongside the missing video.
+    assert result["detail_verified_count"] == result["needs_review_count"] == 1
+    video, = KnowledgeRepository(state).latest_content_records(
+        "local:champion", ZhihuContentType.ARTICLES
+    )
+    assert video.content_completeness is ZhihuContentCompleteness.LISTING_UNVERIFIED
 
 
 def test_authorized_new_bytes_keep_previous_version_and_missing_required_link_pending(

@@ -33,6 +33,7 @@ from astock.schemas import (
     ResearchMemoArtifact,
     SpecialistRoutePlan,
 )
+from astock.schemas.institutional_research import QualitativeResearchBasis
 from tests.helpers import FINANCIAL_GOLDEN_VALUES, make_financial_facts
 from tests.integration.test_phase4_integration import (
     _complete_chain,
@@ -574,3 +575,62 @@ def test_position_verdicts_recovery_and_audit_detect_index_tampering(
     finding_codes = audit["finding_codes"]
     assert isinstance(finding_codes, list)
     assert "BUNDLE_INPUT_INDEX_MISMATCH" in finding_codes
+
+
+def _qualitative_request(request, verdict=CommitteeVerdict.PAPER_ELIGIBLE):
+    basis = QualitativeResearchBasis(
+        method="EVIDENCE_BOUND_QUALITATIVE_REVIEW",
+        rationale="Synthetic test operating case with explicit risk acceptance.",
+        quantitative_limitations=("Forward returns cannot be estimated credibly.",),
+        risks=("Demand or cash collection may weaken.",),
+        invalidation_conditions=("The next official report refutes cash conversion.",),
+        evidence_ids=tuple(request.assessment.support_evidence_ids),
+        created_at=request.assessment.as_of,
+    )
+    assessment = CommitteeAssessment.model_validate({
+        **request.assessment.model_dump(mode="python"),
+        "expected_return_range": None,
+        "downside_range": None,
+        "qualitative_basis": basis,
+        "qualitative_verdict": verdict,
+    })
+    return request.model_copy(update={"assessment": assessment})
+
+
+@pytest.mark.parametrize("verdict", [
+    CommitteeVerdict.WATCH, CommitteeVerdict.REJECT, CommitteeVerdict.PAPER_ELIGIBLE,
+])
+def test_qualitative_committee_replays_explicit_judgment_without_numeric_threshold(
+    tmp_path, state, verdict,
+) -> None:
+    committee, quantitative, _ = _service_and_request(tmp_path, state)
+    request = _qualitative_request(quantitative, verdict)
+    before = _ledger_counts(state)
+    result = committee.decide(request)
+    assert result.decision.verdict is verdict
+    assert result.decision.expected_return_range is None
+    assert result.decision.downside_range is None
+    assert result.decision.qualitative_basis == request.assessment.qualitative_basis
+    assert "QUANTITATIVE_RETURN_NOT_ESTIMATED" in result.decision.rationale_codes
+    assert "RISK_RETURN_THRESHOLD_PASSED" not in result.decision.rationale_codes
+    assert committee.decide(request) == result
+    assert committee.audit(result.decision.decision_id)["status"] == "PASS"
+    assert _ledger_counts(state) == before
+
+
+def test_qualitative_committee_cannot_override_severe_financial_evidence(tmp_path, state) -> None:
+    committee, request, _ = _service_and_request(tmp_path, state, severe_financial=True)
+    result = committee.decide(_qualitative_request(request))
+    assert result.decision.verdict is CommitteeVerdict.REJECT
+    assert "FINANCIAL_INTEGRITY_SEVERE" in result.decision.hard_blocks
+
+
+def test_qualitative_committee_rejects_evidence_outside_frozen_inputs(tmp_path, state) -> None:
+    committee, request, _ = _service_and_request(tmp_path, state)
+    request = _qualitative_request(request)
+    basis = request.assessment.qualitative_basis
+    assert basis is not None
+    unbound = basis.model_copy(update={"evidence_ids": ("evidence:unbound",)})
+    assessment = request.assessment.model_copy(update={"qualitative_basis": unbound})
+    with pytest.raises(ValueError, match="outside the frozen artifact set"):
+        committee.decide(request.model_copy(update={"assessment": assessment}))

@@ -212,4 +212,8 @@ def test_high_goal_is_a_separate_condition_and_does_not_change_execution_authori
     assert executions[0].goal_entry_price_ceiling < executions[0].maximum_acceptable_price
     assert executions[0].instant_quantity_allowed
     assert executions[0].initial_shares is not None
-    assert max(p.target_weight for p in portfolio.positions) <= Decimal("0.25")
+    position, = portfolio.positions
+    assert position.sizing is not None
+    assert position.sizing.allocation_mode == "FULL_INVESTMENT"
+    assert position.sizing.budget_before_rounding == portfolio.capital == 100000
+    assert position.target_amount + portfolio.cash == portfolio.capital

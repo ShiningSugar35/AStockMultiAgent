@@ -21,6 +21,29 @@ def register_knowledge_storage_commands(
         paths, state, objects = services()
         return KnowledgeColdArchiveService(state, objects, runtime_root=paths.runtime)
 
+    @app.command("knowledge-sources-retire")
+    def retire_absorbed_sources(
+        source_id: Annotated[list[str] | None, typer.Option("--source-id")] = None,
+        confirm: Annotated[bool, typer.Option("--confirm")] = False,
+    ) -> None:
+        """Delete absorbed raw inputs; no cold copy is created."""
+        from astock.knowledge.source_retirement import KnowledgeSourceRetirementService
+
+        paths, state, objects = services()
+        emit(KnowledgeSourceRetirementService(paths, state, objects).retire(
+            confirm=confirm, source_ids=tuple(source_id or ()),
+        ))
+
+    @app.command("knowledge-sources-dispose")
+    def dispose_absorbed_objects(
+        manifest_hash: Annotated[str, typer.Argument()],
+    ) -> None:
+        """Resume GC of an already committed source retirement."""
+        from astock.knowledge.source_retirement import KnowledgeSourceRetirementService
+
+        paths, state, objects = services()
+        emit(KnowledgeSourceRetirementService(paths, state, objects).dispose_objects(manifest_hash))
+
     @app.command("knowledge-cold-archive-plan")
     def cold_archive_plan() -> None:
         plan = archive_service().plan()

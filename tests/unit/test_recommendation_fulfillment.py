@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from datetime import timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any, cast
+
+import pytest
 
 from astock.investor_orchestration.closure import (
     InvestmentClosureState,
@@ -19,7 +22,7 @@ from astock.investor_orchestration.recommendation_fulfillment import (
     RecommendationFulfillmentService,
     RecommendationFulfillmentState,
 )
-from tests.unit.test_full_research_recommendation import _build_receipt, _request
+from tests.unit.test_full_research_recommendation import NOW, _build_receipt, _request
 from tests.unit.test_investment_request_closure import _coverage, _plan
 
 
@@ -76,6 +79,19 @@ def test_only_current_immediate_formal_positions_count_as_actionable() -> None:
     assert immediate == ()
     assert len(conditional) == 3
     assert RecommendationFulfillmentService._actionable(stale) == ()
+    assert len(RecommendationFulfillmentService._research_allocations(stale)) == 3
+    for contract in (
+        stale.request_contract.model_copy(update={"current_recommendation": False}),
+        stale.request_contract.model_copy(update={"decision_context": "EXISTING_HOLDING"}),
+    ):
+        outside_scope = stale.model_copy(update={"request_contract": contract})
+        assert RecommendationFulfillmentService._research_allocations(outside_scope) == ()
+    unpublishable = stale.model_copy(update={
+        "publication": stale.publication.model_copy(update={
+            "formal_recommendation_allowed": False,
+        }),
+    })
+    assert RecommendationFulfillmentService._research_allocations(unpublishable) == ()
 
     fresh_but_outside_range = _build_receipt(
         service,
@@ -97,6 +113,46 @@ def test_only_current_immediate_formal_positions_count_as_actionable() -> None:
     )
     assert fresh_but_outside_range.execution_plans[0].instrument_id not in immediate
     assert fresh_but_outside_range.execution_plans[0].instrument_id in conditional
+
+
+def test_mixed_quote_publication_permission_reaches_fulfillment(monkeypatch) -> None:
+    request = _request("请推荐现在可买的股票", request_id="mixed-current-quotes")
+    producer = FullResearchRecommendationService()
+    fresh = _build_receipt(producer, request, candidate_count=2)
+    stale = _build_receipt(producer, request, candidate_count=2, stale_quote=True)
+    execution = (fresh.execution_plans[0], stale.execution_plans[1])
+    assert execution[0].quote_is_fresh_at(NOW)
+    assert not execution[1].quote_is_fresh_at(NOW)
+    publication = producer.publication_decision(
+        fresh.dag, fresh.source_snapshot, fresh.portfolio, fresh.risk_audit,
+        execution, fresh.candidate_rankings,
+    )
+    assert publication.formal_recommendation_allowed
+    assert not publication.instant_trade_parameters_allowed
+    receipt = fresh.model_copy(update={
+        "execution_plans": execution, "publication": publication,
+    })
+    coverage = _coverage(request, _plan(request))
+    coverage = coverage.model_copy(update={"records": tuple(
+        item.model_copy(update={
+            "status": CapabilityRunStatus.COMPLETED,
+            "artifact_ids": ("RecommendationResearchReceipt:mixed-current-quotes",),
+        }) if item.capability_id == "FULL_RESEARCH_GATE" else item
+        for item in coverage.records
+    )})
+    service = RecommendationFulfillmentService(cast(Any, None), cast(Any, None))
+    monkeypatch.setattr(service, "_receipt", lambda *_: receipt)
+    monkeypatch.setattr(service, "_seed_reports", lambda *_: (SimpleNamespace(
+        report_id="exhausted", formal_full_market_coverage_allowed=True,
+        screening_denominator_complete=True, excluded_company_ids=(),
+        remaining_market_candidate_count=0, seeds=(),
+    ),))
+    result = service.assess(request, coverage, at=NOW)
+    assert result is not None and result.satisfied
+    assert len(result.research_allocation_instruments) == 2
+    assert result.immediate_actionable_instruments == ()
+    assert result.actionable_instruments == ()
+    assert result.near_term_conditional_instruments == result.research_allocation_instruments
 
 
 def _fulfillment(
@@ -179,10 +235,11 @@ def test_three_actionable_names_still_require_a_formal_full_market_universe(
     partial = SimpleNamespace(
         report_id="partial-seeds",
         formal_full_market_coverage_allowed=False,
-        seeds=(),
+        excluded_company_ids=(), screening_denominator_complete=True,
+        remaining_market_candidate_count=None, seeds=(),
     )
     monkeypatch.setattr(fulfillment, "_seed_reports", lambda *_: (partial,))
-    blocked = fulfillment.assess(request, coverage)
+    blocked = fulfillment.assess(request, coverage, at=NOW)
     assert blocked is not None
     assert blocked.state is RecommendationFulfillmentState.RECOVER_FORMAL_UNIVERSE
     assert not blocked.satisfied
@@ -191,14 +248,231 @@ def test_three_actionable_names_still_require_a_formal_full_market_universe(
     formal = SimpleNamespace(
         report_id="formal-seeds",
         formal_full_market_coverage_allowed=True,
-        seeds=(),
+        excluded_company_ids=(), screening_denominator_complete=True,
+        remaining_market_candidate_count=0, seeds=(),
     )
     monkeypatch.setattr(fulfillment, "_seed_reports", lambda *_: (formal,))
-    ready = fulfillment.assess(request, coverage)
+    ready = fulfillment.assess(request, coverage, at=NOW)
     assert ready is not None
     assert ready.state is RecommendationFulfillmentState.SATISFIED
     assert ready.satisfied
     assert len(ready.actionable_instruments) == 3
+    formal.screening_denominator_complete = False
+    unscreened = fulfillment.assess(request, coverage, at=NOW)
+    assert unscreened and unscreened.state is RecommendationFulfillmentState.RECOVER_FORMAL_UNIVERSE
+    formal.screening_denominator_complete = True
+    unpriced = SimpleNamespace(
+        company_id="600099", seed_id="new-seed", current_price=None, research_priority_score=0.9
+    )
+    formal.seeds = (unpriced,)
+    formal.remaining_market_candidate_count = 5000
+    residual = fulfillment.assess(request, coverage, at=NOW)
+    assert residual and residual.satisfied
+    assert residual.next_action == "PUBLISH_VERIFIED_RECOMMENDATION"
+    capped_request = request.model_copy(update={
+        "metadata": {"portfolio_assumptions": {"max_single_weight": 0.25}},
+    })
+    capped = _build_receipt(FullResearchRecommendationService(), capped_request)
+    assert capped.portfolio.cash > Decimal("75000")
+    monkeypatch.setattr(fulfillment, "_receipt", lambda *_: capped)
+    capped_result = fulfillment.assess(capped_request, coverage, at=NOW)
+    assert capped_result and not capped_result.satisfied
+    assert capped_result.state is RecommendationFulfillmentState.EXPAND_EXISTING_SEEDS
+    assert capped_result.next_candidate_ids == ("600099",)
+    monkeypatch.setattr(fulfillment, "_receipt", lambda *_: receipt)
+    # The full-investment receipt already priced every additional unit of its basket.
+    # A remainder must not force deep research of an otherwise screened market.
+    legacy_positions = tuple(p.model_copy(update={
+        "sizing": p.sizing.model_copy(update={"allocation_mode": None}),
+    }) for p in receipt.portfolio.positions if p.sizing is not None)
+    legacy = receipt.model_copy(update={
+        "portfolio": receipt.portfolio.model_copy(update={"positions": legacy_positions}),
+    })
+    monkeypatch.setattr(fulfillment, "_receipt", lambda *_: legacy)
+    legacy_residual = fulfillment.assess(request, coverage, at=NOW)
+    assert legacy_residual and not legacy_residual.satisfied
+    assert legacy_residual.next_candidate_ids == ("600099",)
+    monkeypatch.setattr(fulfillment, "_receipt", lambda *_: receipt)
+    formal.screening_denominator_complete = False
+    unscanned = fulfillment.assess(request, coverage, at=NOW)
+    assert unscanned and not unscanned.satisfied
+    formal.screening_denominator_complete = True
+    monkeypatch.setattr(fulfillment, "_actionability", lambda *_, **__: ((), ("600001.XSHG",)))
+    conditional = fulfillment.assess(request, coverage, at=NOW)
+    assert conditional and conditional.satisfied and not conditional.actionable_instruments
+    assert len(conditional.research_allocation_instruments) == 3
+    assert conditional.near_term_conditional_instruments == ("600001.XSHG",)
+
+
+def test_semantic_quantity_bounds_preserve_legacy_range_and_reject_conflicts() -> None:
+    request = _request("最后挑出不超过4个标的，合计8万本金的投资组合")
+    assert "recommendation_minimum_count" not in request.model_dump()
+    legacy = type(request).model_validate({
+        **request.model_dump(),
+        "metadata": {
+            **request.metadata,
+            "recommendation_minimum_actionable": 0,
+            "recommendation_target_actionable": 4,
+        },
+    })
+    assert legacy.requested_stock_count() == 4
+    assert FullResearchRecommendationService().request_contract(legacy).requested_count == 4
+    assert RecommendationFulfillmentService._targets(legacy) == (0, 4)
+    for invalid in (
+        {"recommendation_count": 4, "recommendation_minimum_count": 5},
+        {"recommendation_minimum_count": 0},
+        {
+            "recommendation_count": 4, "recommendation_minimum_count": 0,
+            "metadata": {"recommendation_minimum_actionable": 4},
+        },
+    ):
+        with pytest.raises(ValueError, match="recommendation bounds"):
+            type(request).model_validate({**request.model_dump(), **invalid})
+
+
+@pytest.mark.parametrize("minimum, expected_satisfied", [(0, True), (4, False)])
+@pytest.mark.parametrize("total_cap", ["1", "0.5"])
+def test_at_most_four_preserves_full_budget_without_requiring_four_names(
+    monkeypatch, minimum: int, expected_satisfied: bool, total_cap: str,
+) -> None:
+    text = ("最后挑出不超过4个标的，合计8万本金的投资组合"
+            if minimum == 0 else "请挑出4个标的，合计8万本金的投资组合")
+    request = _request(text, request_id=f"upper-four-{minimum}")
+    request = type(request).model_validate({
+        **request.model_dump(), "recommendation_count": 4,
+        "recommendation_minimum_count": minimum,
+        "metadata": {
+            **request.metadata,
+            "portfolio_assumptions": {
+                "capital_rmb": "80000",
+                "max_total_equity_weight": total_cap,
+            },
+        },
+    })
+    plan = _plan(request)
+    coverage = _coverage(request, plan)
+    coverage = coverage.model_copy(update={"records": tuple(
+        item.model_copy(update={
+            "status": CapabilityRunStatus.COMPLETED,
+            "artifact_ids": ("RecommendationResearchReceipt:test",),
+        }) if item.capability_id == "FULL_RESEARCH_GATE" else item
+        for item in coverage.records
+    )})
+    receipt = _build_receipt(FullResearchRecommendationService(), request, candidate_count=2)
+    assert receipt.portfolio.capital == Decimal("80000")
+    assert len(receipt.portfolio.positions) == 2
+    if total_cap == "0.5":
+        assert receipt.portfolio.cash >= Decimal("40000")
+    service = RecommendationFulfillmentService(cast(Any, None), cast(Any, None))
+    monkeypatch.setattr(service, "_receipt", lambda *_: receipt)
+    more_supply = SimpleNamespace(
+        report_id="formal-more-supply", formal_full_market_coverage_allowed=True,
+        screening_denominator_complete=True, excluded_company_ids=(),
+        remaining_market_candidate_count=20,
+        seeds=(SimpleNamespace(
+            company_id="600099", seed_id="more-seed", current_price=None,
+            research_priority_score=0.9,
+        ),),
+    )
+    monkeypatch.setattr(service, "_seed_reports", lambda *_: (more_supply,))
+    result = service.assess(request, coverage, at=NOW)
+    assert result is not None
+    assert result.satisfied is expected_satisfied
+    if expected_satisfied:
+        assert result.next_action == "PUBLISH_VERIFIED_RECOMMENDATION"
+    else:
+        assert result.state is RecommendationFulfillmentState.EXPAND_EXISTING_SEEDS
+
+
+@pytest.mark.parametrize("mismatch", ["historical", "holding", "principal"])
+def test_exhausted_supply_cannot_hide_a_different_frozen_mandate(monkeypatch, mismatch) -> None:
+    request = _request("请推荐现在可买的股票", request_id="mandate-mismatch")
+    receipt = _build_receipt(FullResearchRecommendationService(), request)
+    contract = receipt.request_contract
+    if mismatch == "historical":
+        contract = contract.model_copy(update={"current_recommendation": False})
+    elif mismatch == "holding":
+        contract = contract.model_copy(update={"decision_context": "EXISTING_HOLDING"})
+    else:
+        contract = contract.model_copy(update={
+            "portfolio_assumptions": contract.portfolio_assumptions.model_copy(update={
+                "capital_rmb": Decimal("80000"),
+            }),
+        })
+    mismatched = receipt.model_copy(update={"request_contract": contract})
+    coverage = _coverage(request, _plan(request))
+    coverage = coverage.model_copy(update={"records": tuple(
+        item.model_copy(update={
+            "status": CapabilityRunStatus.COMPLETED,
+            "artifact_ids": ("RecommendationResearchReceipt:other-mandate",),
+        }) if item.capability_id == "FULL_RESEARCH_GATE" else item
+        for item in coverage.records
+    )})
+    service = RecommendationFulfillmentService(cast(Any, None), cast(Any, None))
+    monkeypatch.setattr(service, "_receipt", lambda *_: mismatched)
+    monkeypatch.setattr(service, "_seed_reports", lambda *_: (SimpleNamespace(
+        report_id="exhausted", formal_full_market_coverage_allowed=True,
+        screening_denominator_complete=True, excluded_company_ids=(),
+        remaining_market_candidate_count=0, seeds=(),
+    ),))
+    result = service.assess(request, coverage, at=NOW)
+    assert result is not None and not result.satisfied
+    assert result.state is RecommendationFulfillmentState.REFRESH_CURRENT_RESEARCH
+    assert result.actionable_instruments == ()
+
+
+@pytest.mark.parametrize("mixed_expiry", [False, True])
+def test_reused_receipt_loses_only_immediate_permission_after_quote_expiry(
+    monkeypatch, mixed_expiry: bool,
+) -> None:
+    request = _request("请推荐现在可买的股票", request_id="delayed-read")
+    producer = FullResearchRecommendationService()
+    receipt = _build_receipt(producer, request, candidate_count=2)
+    if mixed_expiry:
+        earlier = receipt.execution_plans[0]
+        earlier = type(earlier).model_validate({
+            **earlier.model_dump(),
+            "quote_observed_at": earlier.quote_observed_at - timedelta(seconds=1),
+            "quote_available_to_system_at": (
+                earlier.quote_available_to_system_at - timedelta(seconds=1)
+            ),
+        })
+        receipt = producer.seal_receipt({
+            **receipt.model_dump(),
+            "execution_plans": (earlier, receipt.execution_plans[1]),
+        })
+    execution = receipt.execution_plans[0]
+    assert execution.quote_fresh and execution.instant_quantity_allowed
+    expires_at = execution.quote_observed_at + timedelta(
+        seconds=execution.quote_freshness_sla_seconds,
+    )
+    coverage = _coverage(request, _plan(request))
+    coverage = coverage.model_copy(update={"records": tuple(
+        item.model_copy(update={
+            "status": CapabilityRunStatus.REUSED,
+            "artifact_ids": ("RecommendationResearchReceipt:delayed",),
+        }) if item.capability_id == "FULL_RESEARCH_GATE" else item
+        for item in coverage.records
+    )})
+    service = RecommendationFulfillmentService(cast(Any, None), cast(Any, None))
+    monkeypatch.setattr(service, "_receipt", lambda *_: receipt)
+    monkeypatch.setattr(service, "_seed_reports", lambda *_: (SimpleNamespace(
+        report_id="exhausted", formal_full_market_coverage_allowed=True,
+        screening_denominator_complete=True, excluded_company_ids=(),
+        remaining_market_candidate_count=0, seeds=(),
+    ),))
+    fresh = service.assess(request, coverage, at=expires_at)
+    stale = service.assess(request, coverage, at=expires_at + timedelta(microseconds=1))
+    assert fresh is not None and fresh.satisfied and fresh.actionable_instruments
+    assert stale is not None and stale.satisfied and not stale.actionable_instruments
+    assert stale.research_allocation_instruments == fresh.research_allocation_instruments
+    assert stale.near_term_conditional_instruments == fresh.actionable_instruments
+    if mixed_expiry:
+        assert receipt.execution_plans[1].quote_is_fresh_at(
+            expires_at + timedelta(microseconds=1),
+        )
+    assert receipt.publication.instant_trade_parameters_allowed
+    assert receipt.execution_plans[0].quote_fresh  # The original sealed fact stays immutable.
 
 
 def test_fulfillment_distinguishes_universe_recovery_from_more_candidates(monkeypatch) -> None:
@@ -229,10 +503,11 @@ def test_fulfillment_distinguishes_universe_recovery_from_more_candidates(monkey
     partial_report = SimpleNamespace(
         report_id="partial-seeds",
         formal_full_market_coverage_allowed=False,
-        seeds=(),
+        excluded_company_ids=(), screening_denominator_complete=True,
+        remaining_market_candidate_count=None, seeds=(),
     )
     monkeypatch.setattr(fulfillment, "_seed_reports", lambda *_: (partial_report,))
-    partial = fulfillment.assess(request, coverage)
+    partial = fulfillment.assess(request, coverage, at=NOW)
     assert partial is not None
     assert partial.state is RecommendationFulfillmentState.RECOVER_FORMAL_UNIVERSE
     assert partial.actionable_instruments == ()
@@ -245,10 +520,12 @@ def test_fulfillment_distinguishes_universe_recovery_from_more_candidates(monkey
     formal_report = SimpleNamespace(
         report_id="formal-seeds",
         formal_full_market_coverage_allowed=True,
+        excluded_company_ids=(), screening_denominator_complete=True,
+        remaining_market_candidate_count=4,
         seeds=(duplicate_seed, next_seed),
     )
     monkeypatch.setattr(fulfillment, "_seed_reports", lambda *_: (formal_report,))
-    more = fulfillment.assess(request, coverage)
+    more = fulfillment.assess(request, coverage, at=NOW)
     assert more is not None
     assert more.state is RecommendationFulfillmentState.EXPAND_EXISTING_SEEDS
     assert more.next_candidate_ids == ("600099",)
@@ -257,10 +534,50 @@ def test_fulfillment_distinguishes_universe_recovery_from_more_candidates(monkey
     assert all(len(value) == 6 and value.isdigit() for value in more.next_seed_exclusions)
 
     empty = SimpleNamespace(
-        report_id="formal-seeds", formal_full_market_coverage_allowed=True, seeds=()
+        report_id="formal-seeds", formal_full_market_coverage_allowed=True,
+        excluded_company_ids=(), screening_denominator_complete=True,
+        remaining_market_candidate_count=None, seeds=()
     )
     monkeypatch.setattr(fulfillment, "_seed_reports", lambda *_: (empty,))
-    exhausted = fulfillment.assess(request, coverage)
+    unproved = fulfillment.assess(request, coverage, at=NOW)
+    assert unproved and unproved.state is RecommendationFulfillmentState.GENERATE_NEXT_SEED_BATCH
+    gap = receipt.candidate_rankings[0].model_copy(update={
+        "rejection_reasons": ("FUNDAMENTAL_HISTORY_INCOMPLETE",)
+    })
+    incomplete = receipt.model_copy(update={
+        "candidate_rankings": (gap, *receipt.candidate_rankings[1:]),
+    })
+    monkeypatch.setattr(fulfillment, "_receipt", lambda *_: incomplete)
+    empty.remaining_market_candidate_count = 200
+    next_page = fulfillment.assess(request, coverage, at=NOW)
+    assert next_page and next_page.state is RecommendationFulfillmentState.GENERATE_NEXT_SEED_BATCH
+    empty.remaining_market_candidate_count = 0
+    refresh = fulfillment.assess(request, coverage, at=NOW)
+    assert refresh and refresh.state is RecommendationFulfillmentState.REFRESH_CURRENT_RESEARCH
+    monkeypatch.setattr(fulfillment, "_receipt", lambda *_: receipt)
+    exhausted = fulfillment.assess(request, coverage, at=NOW)
     assert exhausted is not None and exhausted.satisfied
     assert exhausted.actionable_instruments == ()
     assert exhausted.next_action == "PUBLISH_AVAILABLE_SUPPLY_AND_CASH"
+    first_page = SimpleNamespace(
+        report_id="page-one", screening_scope_hash="1" * 64,
+        formal_full_market_coverage_allowed=True, screening_denominator_complete=True,
+        excluded_company_ids=(), remaining_market_candidate_count=1,
+        seeds=(SimpleNamespace(company_id="600001"),),
+    )
+    last_page = SimpleNamespace(
+        report_id="page-two", screening_scope_hash=first_page.screening_scope_hash,
+        formal_full_market_coverage_allowed=True, screening_denominator_complete=True,
+        excluded_company_ids=("600001",), remaining_market_candidate_count=0,
+        seeds=(SimpleNamespace(company_id="600002"),),
+    )
+    monkeypatch.setattr(fulfillment, "_seed_reports", lambda *_: (last_page, first_page))
+    complete = fulfillment.assess(request, coverage, at=NOW)
+    assert complete and complete.satisfied
+    last_page.screening_scope_hash = "2" * 64
+    different = fulfillment.assess(request, coverage, at=NOW)
+    assert different and different.state is RecommendationFulfillmentState.GENERATE_NEXT_SEED_BATCH
+    last_page.screening_scope_hash = first_page.screening_scope_hash
+    first_page.remaining_market_candidate_count = 2
+    gap_page = fulfillment.assess(request, coverage, at=NOW)
+    assert gap_page and gap_page.state is RecommendationFulfillmentState.GENERATE_NEXT_SEED_BATCH

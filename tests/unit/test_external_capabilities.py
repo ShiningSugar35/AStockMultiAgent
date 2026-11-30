@@ -141,7 +141,6 @@ def test_registry_covers_supported_external_kinds_and_approved_candidates() -> N
     assert {
         "akshare",
         "arelle",
-        "docling",
         "playwright-mcp",
         "crawl4ai",
         "changedetection-io",
@@ -149,6 +148,7 @@ def test_registry_covers_supported_external_kinds_and_approved_candidates() -> N
         "report-visual-qa",
         "schema-drift-recorder",
     } <= ids
+    assert {"docling", "mineru"}.isdisjoint(ids)
 
 
 def test_external_capability_contract_has_no_real_broker_permission_gate() -> None:

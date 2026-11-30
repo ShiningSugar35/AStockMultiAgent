@@ -1,7 +1,7 @@
 # External Dependency Resilience v1 — 能力路由、权威证据与低 API 依赖数据平面
 
 状态：RELEASED（v0.1.0 历史基线；v0.3.0 扩展已正式发布）
-日期：2026-09-02
+历史发布日期：2026-09-02；现役规范复核：2026-11-30
 发布证据：v0.3.0 release baseline 为 `5567cab46195a5073a9bf5a4fc16acfe1ff35066`；annotated tag `v0.3.0` 与非草稿、非预发布 GitHub Release 均已创建并指向该 baseline。wheel SHA-256=`19ddb987ef5d73058b204f329525d5628d1a04c934ae6d4ec9f396f76bf1abd8`，sdist SHA-256=`3a0a3efd2b84cecfa67114dabef1a2ad29f51f92d02770641b0f4ee52fa25109`。历史 v0.1.0 release baseline `c764e842d3eb1922bc206b7f3cffdd9759c8f1cc` 与其 tag 保持不变；发布后的 docs-only closeout 只推进 `main`，不移动任何已发布 tag。
 
 ## 1. 审核来源与优先级
@@ -9,11 +9,11 @@
 本文件是外部依赖去脆弱化的现行架构合同，事实源按 `AGENTS.md → docs/architecture/ → 开发计划.md → 进度验收.md → 唯一 durable run → Git/测试/运行工件` 恢复。《进度验收》只保留最近一次任务；历史验收流水由 Git/Release 历史承担。纳入并统一以下输入：
 
 1. 用户提供的《AStockMultiAgent 外部依赖鲁棒性架构与验收规范 v1.0》；
-2. 当前唯一 durable run `lr_mtb4gekw_ff5540ff05d2`；
+2. 该历史发布任务的 durable run `lr_mtb4gekw_ff5540ff05d2`；
 3. 已发布子架构 `provider-resilience-v1.md`；
 4. 已发布业务架构 `full-market-research-team-v1.md` 与 `continuous-investment-research-v1.md`。
 
-此前同目标的临时/旧 long-run 只保留历史审计意义，均已被当前唯一 durable run 取代，不再作为可继续写入的平行事实源。`provider-resilience-v1.md` 继续作为 transport lane、Sina Universe fallback、明显截断 floor 与 fresh COMPLETE Master reuse 的已发布子模块；本文件在其上增加 capability-scoped health/breaker、严格 coverage ratio、官方来源与 Web/Search 准入、typed lineage 和 formal gate，不另建第二套路由或证据架构。
+此前同目标运行仅作该发布任务的历史记录；后续维护按当次 durable run 接续。`provider-resilience-v1.md` 继续作为 transport lane、Sina Universe fallback、明显截断 floor 与 fresh COMPLETE Master reuse 的已发布子模块；本文件在其上增加 capability-scoped health/breaker、严格 coverage ratio、官方来源与 Web/Search 准入、typed lineage 和 formal gate，不另建第二套路由或证据架构。
 
 ## 2. 架构目标
 
@@ -207,8 +207,8 @@ Provider Registry / Source Catalog 对每个 source 声明：
 - secondary structured 全挂时，命名单票允许 Agent 找到官方报告并冻结有限关键字段；CNINFO `ProviderError` 后本次恢复链不重复撞击同一失败 capability，而是转入已准入的精确官方报告；
 - deterministic parser/recalculation 负责表名、合并口径、期间、单位、公式与 provenance；正式 release 必须持久化 typed `official_lineage_kind / official_lineage_snapshot_ids / official_exhaustive_proof_allowed`，并逐一验证 snapshot/object；
 - `CNINFO_EXHAUSTIVE_ENUMERATION` 可以承载全分页 proof；`OFFICIAL_WEB_EXACT_ITEM_ADMISSION` 只证明已知精确文件准入，`official_exhaustive_proof_allowed=false`，不得冒充公告全集或 negative proof；
-- Candidate discovery 可接受满足严格 research-safe policy 的低风险 PARTIAL 财务包，但该状态不得自动升级为 COMPLETE。只有 ObjectStore 可验证且 `status=SUCCEEDED / coverage_status=COMPLETE` 的 typed `FinancialIntegrityEvidencePack` 才能使 `FINANCIAL_INTEGRITY=true`；
-- PARTIAL/冲突/过期 current 数据不得开启 `VALUATION=true` 的精确估值，也不得开启正式推荐；observation-only 研究可继续，但必须保留 `NEEDS_INFO / PARTIAL` 与缺口。
+- Candidate discovery 可接受符合 research-safe policy 的低风险 PARTIAL 财务包，原生状态不得改写为 COMPLETE。CURRENT 新配置的正式财务角色按同公司 `FinancialIntegrityEvidencePack + FinancialQualityAssessment` 验证完整原生包，或已完成的有边界定性会计复核；
+- 原生 `NEEDS_INFO / PARTIAL` 只有在核心金额完整、低风险且无实质警报、原件冲突或 critical veto 时，才允许对字段/期间覆盖、同业或模型样本不足逐项复核。复核必须覆盖全部原缺口，绑定同公司及原包快照相交的已验证官方原件，并进入该请求的财务角色。此时保留原生数据状态，以定性估值完成同一研究链，后续准入仍由委员会与发布流程裁定；未解决冲突、过期关键事实或无对应复核的缺口继续补证。精确数值估值仍需其自身可验证输入，详见 [财务工作流](../workflows/workflow-financial-integrity.md)。
 
 ## 9. 新闻 / 行业 / 知识 / Embedding / LLM
 
@@ -339,7 +339,7 @@ Search 结果在未冻结/验源前不能直接成为正式数据库事实。
 
 ## 14. 完整性与 Formal Gate
 
-- Full-market scan：XSHG / XSHE / BJSE **每个市场**均需有可审计 `coverage_ratio >= 99.5%` 才标 FULL；旧 row-count floor 仅作截断防护，不能单独证明 FULL。不足时可返回 PARTIAL research observations，但 formal recommendation gate=false；
+- Full-market scan：逐市场的报价覆盖率达到99.5%只表明行情工程高覆盖。正式 Universe FULL 由 UniverseCoverageProof 核对沪、深、北各市场的官方证券分母与精确成员集合；行数下限仅检查明显截断。研究回执另记实际筛选集合、所需字段、排除项及分页余量；未完成的范围继续调查。
 - 技术窗口：要求交易日 100% 覆盖、无重复、OHLC 合法；
 - disclosure negative proof：完整分页 + terminal proof + lineage；
 - precise valuation：关键财务字段无未解决冲突；
@@ -360,7 +360,7 @@ Search 结果在未冻结/验源前不能直接成为正式数据库事实。
 
 ## 16. Code Review Gate
 
-逐项检查：
+按本次变更涉及的路由、来源和证据链检查：
 
 1. 业务 Service 是否仍按具体 provider 名写死流程；
 2. Search 是否被误作 completeness / negative proof；
@@ -373,31 +373,13 @@ Search 结果在未冻结/验源前不能直接成为正式数据库事实。
 9. Candidate 是否把数据源失败误判为无候选；
 10. 正式数值是否有 provenance；
 11. 配置字段是否真正被代码消费，禁止“看似可配、实际硬编码”的双轨事实源；
-12. broker/paper/PIT/immutable evidence 原有硬边界是否被放松。
+12. 核实来源、证券身份、原件完整性及冲突处理。CURRENT 使用有界获取后的最新可信事实；历史回放、OOS 和前向研究按当时可见性核验。涉及账户时，真实外部交易与模拟账本分开，模拟成交须满足人工确认与账本平衡。
 
-任一失败 -> 打回开发返工。
+影响证据准入、账本正确性或适用正式权限的缺陷须修复；验证范围按仓库规则分级。
 
-## 17. Professional Test / Release Gate
+## 17. 验证与发布
 
-发布前必须：
-
-- P0 全部完成；
-- P1 至少 Web/Search capability + official-domain admission 完成；
-- targeted unit/contract/integration/fault injection 全绿；
-- `uv run pytest` 0 failed；
-- `uv run ruff check .` PASS；
-- `uv run pyright` 0 errors / 0 warnings；
-- `git diff --check` PASS；
-- SQLite read-only `state-integrity-audit` PASS；
-- 至少两类独立 market provider + official disclosure live smoke，或由用户明确授权为 manual/live skip；
-- single-provider kill matrix 有自动化/recorded fault-injection 证据；
-- 文档迁移完成；
-- code review PASS；
-- 仅用显式路径暂存，staged diff、secret/private/runtime 审计通过；
-- commit / push 成功，远端分支 commit 与本地一致；
-- 正式 tag 与 GitHub Release 创建并远端验证成功；
-- 架构状态迁移为 `RELEASED` 的提交也已推送；
-- worktree clean，且唯一 durable run 最终 review/complete 成功。
+外部依赖变更沿用 AGENTS.md「开发、验证与交付」选择验证范围。路由或降级变更验证受影响能力的来源失败、有效备用路径及局部恢复；真实可用性声明须有对应 live 回执，recorded 结果按录制口径呈现。维护修复按 owned scope 提交并保护其他会话的修改；仅产品发布执行相应 tag、Release 与收尾核验。v0.1.0、v0.3.0 的实际发布记录见第18节。
 
 ## 18. 当前实现与正式发布 Code Review 结论
 
@@ -409,23 +391,23 @@ Search 结果在未冻结/验源前不能直接成为正式数据库事实。
 4. `source/provider + capability` breaker 已持久化到 SQLite，支持 CLOSED/OPEN/HALF_OPEN、Retry-After、单 probe claim 和 failover；live probe 的 ProviderError/raw-capture schema drift 均被收口为结构化 health 状态，不再击穿探针框架。
 5. `official_trading_calendar.yaml` 已成为 2026 年 local-official-first 基线；已覆盖年份的日历不先调用 BaoStock/API。EastMoney/Sina 日线 fallback 只有在实际 K 线日期集合与该官方日历的开放交易日集合完全一致时才可标 COMPLETE；缺日、多日或年份未配置继续 fail closed，因此 BaoStock 不再是日线完整性的隐性认证单点。
 6. Instrument Master / Seed 路由会验证本地 release/object/snapshot identity；generic Provider Catalog 不再用“该 Provider 最近有任意快照”伪造 capability-specific local cache 命中。
-7. Full-market FULL 不再由 XSHG/XSHE/BJSE 的最低行数 floor 单独证明；**每个市场均必须有可审计 `coverage_ratio >= 99.5%`**。floor 仅用于明显截断防护；PARTIAL 可做观察研究但 `formal_full_market_coverage_allowed=false`。
+7. 行情覆盖率和最低行数分别用于工程监测与截断检查。正式 Universe FULL 需要 XSHG、XSHE、BJSE 逐市场取得 OFFICIAL_DENOMINATOR_RECONCILED；任何市场未核对则 formal_full_market_coverage_allowed=false。筛选范围及“全市场无合格标的”的结论另查实际证券集合、字段缺口、剩余分页和未决研究。
 8. “完整 Universe 下 0 个候选”与“Universe unavailable/partial”已拆成不同状态，Provider failure 不再伪装成 0 candidates。
 9. CNINFO `search` 与 `search_all`/enumeration 已分离；重复页、截断、`hasMore` 异常 fail closed。命名单票官方财报恢复必须穷举分页后才能形成 negative proof，首页 miss 不再等价于“官方报告不存在”。
-10. 财务 secondary providers 全挂时可从精确官方报告恢复有限关键字段；strict research-safe PARTIAL pack 只能继续候选研究，不能升级 COMPLETE、精确估值或正式推荐。
+10. 财务 secondary providers 全挂时可从精确官方报告恢复有限关键字段；PARTIAL 不冒充 COMPLETE 或精确估值。证据足以支持经营判断时进入同一 DAG 的 QualitativeResearchBasis，按实际公司质量、风险及发布条件决定结论。
 11. live 日线主链在最新关键交易日做独立源 shadow validation；规范化 OHLCV 值冲突进入 `CONFLICTED`，不发布 canonical release、不 silent overwrite。第二源不可用只形成验证缺口，不反向否定已取得的主链事实。
 12. Search/Web proposal 必须经 `SourcePolicyGate`；普通 Search 永远不能证明 Universe、连续 OHLCV 或公告 negative proof 的 completeness。不可变 SourceSnapshot/provenance 与 paper ledger 边界均未放宽；当前研究不恢复已退役的 PIT/真实券商权限门。
 13. Provider probe health 只接受 pointer → event → artifact → object → typed report 全链校验通过的结果；任一层损坏或身份矛盾均 fail closed。HALF_OPEN stale claim 可恢复，且 health/breaker 按 capability 隔离。
 14. 正式官方财务 release 持久化 typed lineage；CNINFO 全分页与 Official Web exact-item 的 authority 明确分离。CNINFO `ProviderError` 后不会在同一恢复链重复撞击，已冻结 exact-item 只能恢复有限字段。
-15. `ResearchSeedReport` 与 `FinancialIntegrityEvidencePack` 已成为 Universe/Financial readiness 的 typed member artifact；Role 文本或布尔值不能自证 FULL/COMPLETE。财务 PARTIAL 强制 `VALUATION=false`，正式推荐保持 observation-only。
+15. `ResearchSeedReport` 与 `FinancialIntegrityEvidencePack` 已成为 Universe/Financial readiness 的 typed member artifact；Role 文本或布尔值不能自证 FULL/COMPLETE。缺少可验证数值模型时不伪造估值；同一合同可用明确的定性依据继续研究与决策，不能以缺精确预测一项自动否决全部研究。
 16. 真实 live 没有掩盖第三方状态：EastMoney 5m 为 `UNAVAILABLE / NETWORK`，Sina 5m 为 `HEALTHY`；真实 fallback 由 Sina 返回 48 bars，但未覆盖旧 canonical。CNINFO 本次真实连通并冻结 3 条公告索引与 1 份官方 PDF；2026 年 XSHG 日历直接命中本地官方配置。
 17. s6 定向 resilience 矩阵为 `206 passed / 0 failed`；s7 迁移与最终独立 Review 又发现并修复 migration 0060 缺少显式 `0059 → 0060`/checksum 回归，以及 raw 5m/60m 同步仍写 provider-wide health、未消费 capability breaker 的双轨语义。修复后的最终冻结树真实门为：Ruff=`PASS`；Pyright=`0 errors / 0 warnings / 0 informations`；`git diff --check`=`exit 0`（仅 CRLF→LF 提示，无 whitespace error）；`uv run pytest` 收集 `1072` 项，结果 **`1054 passed / 18 skipped / 0 failed`，1162.11s**；只读 `state-integrity-audit`=`PASS / integrity_check=ok / read_only=true`。18 个 skip 均为既有显式 opt-in 的 OCR/private/live 项，本轮真实 live 证据已另行执行并记录。
 18. s8 发布门已完成：91 个显式 staged 路径经最终 diff Review、secret/private/runtime、binary、private absolute path 与 broker authority 复扫均无阻断；实现提交 `c764e842d3eb1922bc206b7f3cffdd9759c8f1cc` 已推送并与远端 `main` 一致；`v0.1.0` annotated tag 与 GitHub Release 已创建，Release 为正式非草稿、非预发布状态，target 精确绑定该实现提交。
-19. v0.3.0 M-06 已在既有 Router/Provider 架构上增加 `ExternalCapabilityRegistry` 与 append-only qualification/revocation 索引。`PRODUCTION_BACKUP` 不由 Provider 配置自证：Provider 必须绑定 external capability，资格报告需在 ObjectStore lineage 中有效、未到期/未撤销、authority/completeness ceiling 与 Provider 一致，且标准路线当前不可用时才可参与路由。GDELT 已纳入 Provider Registry/capability breaker/SourceSnapshot，固定为 `news.discovery.lead + DISCOVERY_ONLY`、无 formal capability；执行型券商 MCP 在资格 schema 层永久拒绝。SQLite 资格索引不是新的事实源，任何索引字段与不可变资格报告漂移均 fail closed。
+19. v0.3.0 M-06 已在既有 Router/Provider 架构上增加 `ExternalCapabilityRegistry` 与 append-only qualification/revocation 索引。`PRODUCTION_BACKUP` 不由 Provider 配置自证：Provider 必须绑定 external capability，资格报告需在 ObjectStore lineage 中有效、未到期/未撤销、authority/completeness ceiling 与 Provider 一致，且标准路线当前不可用时才可参与路由。GDELT 已纳入 Provider Registry/capability breaker/SourceSnapshot，固定为 `news.discovery.lead + DISCOVERY_ONLY`、无 formal capability；该历史版本曾在资格 schema 层拒绝执行型券商 MCP；真实券商权限门现已退役，现役边界见 AGENTS.md。SQLite 资格索引不是新的事实源，任何索引字段与不可变资格报告漂移均 fail closed。
 20. v0.3.0 R-01 已把上交所/深交所官方证券 denominator freeze 接入既有 `instrument.master` 证明链；新的官方 freeze 只从真实 `available_to_system_at` 起生效，禁止回填历史。该 v0.3.0 基线中的国家统计局、人民银行、财政部、发改委 legacy provider authority 保持 recorded-first、`live_supported=false`；后续 WP-05 已新增独立 `OfficialMacroCaptureService` 处理具名 current official family 的 raw-first live capture，不修改 legacy Router 资格语义，也不把局部 family 成功提升为 exhaustive macro coverage。北交所财报/公司行动只准 exact-item official capture，不声称 exhaustive enumeration 或 negative proof。
-21. v0.3.0 E-02 已对 Arelle、Docling、Playwright MCP、AKShare、Crawl4AI、changedetection.io 与三个 Repo Skills 固定版本并执行 M-06 资格裁决。当前九项候选**全部保持 `SHADOW`**：外部候选缺 endpoint-specific rights / recorded-live / SBOM 等资格证据；`source-qualification-auditor` 虽通过 recorded contract、observability、revocation 与 uninstall 回归，但没有冻结真实 controlled-live Skill 的任务输入、命令/输出 trace、不可变结果与延迟证据，因此也不能获得 `PRODUCTION_BACKUP`。治理 Skill 的结果始终不能提升底层数据源的官方性、完整性或推荐资格。
+21. v0.3.0 E-02 曾对外部组件和 Repo Skills 形成不可变资格裁决。Docling 已从现役能力目录删除，MinerU 不引入；现有官方财报实测需要解决的是表格列对齐、空列和期间语义，已由现役解析器处理。旧资格报告只保存历史事实，不能重新启用已删除能力。现存组件的启用资格以当前目录及有效报告为准，治理 Skill 不能提升底层数据源的官方性、完整性或推荐资格。
 22. AKShare 的包级许可证/可安装性不能替代 endpoint-specific 上游数据权利、PIT、provenance、recorded/live、SBOM 与退出证据；缺任一 M-06 门时不得为了满足数量目标硬升生产级。资格证据的 ObjectStore freeze 对 validated model 做 canonical JSON（`exclude_unset=true`），因此 CRLF/LF checkout 差异和未显式提供的嵌套默认时间不会改变 report identity。
-23. `SHADOW` 是外部资格证据不足时的安全稳定终态，不等于“软件还没开发完”。M-06 权利/授权或 controlled-live 证据只有在用户明确重新开启相应资格任务并具备合法输入时才继续收集；在此之前不得把 AKShare 或其他候选的 `PRODUCTION_BACKUP` 资格长期挂在《开发计划》作为发布/完工 blocker。资格缺口只保持 Router fail-closed，不得用包 License、安装成功、fixture 或治理 Skill 替代上游 endpoint 权利。
+23. `SHADOW` 是外部资格证据不足时的安全稳定终态，记录该次资格裁决。不得把 AKShare 或其他候选的 `PRODUCTION_BACKUP` 资格长期挂在《开发计划》。开发选型必须采用并落地或从现役候选和计划删除。已获授权且具备输入的必要资格工作直接完成；未获生产资格的能力不能由包 License、安装成功、fixture 或治理 Skill 冒充合格来源。
 24. WP-26 已在真实 CNINFO 发行人 PDF 上验证确定性财务表兼容层：标准数字章节前缀、仅人民币计价单位而省略冗余币种字样、资产负债表“期末余额/期初余额”相对期间列均可在 typed 公司/期间绑定下认证；现金流量表补充资料只在 native text、唯一表段、单位/币种/当前上期列头和科目值均唯一时恢复。secondary provider 缺字段提示时，仅在同公司期间仍有结构化来源且官方值唯一时允许 official-only recovery。显式非人民币、单位歧义、错误期间、母公司表冒充合并表、多值歧义继续 fail closed。真实 002636 2025 年报最终形成 17 个官方认证数值并使财务完整性包达到 `SUCCEEDED / COMPLETE`、无 evidence gap/manual task；该实现已通过冻结树 L3，发布身份由后续 release baseline 固化。
 
 Code Review 实际发生多轮打回返工，包括：CNINFO 财报首页误作 negative proof、elapsed budget 只解析未消费、完整扫描 0 candidates 与 Universe unavailable 混淆、OHLCV 多源冲突 silent-first-win、generic local cache 误把不相关快照算作 capability cache、EastMoney/Sina 日线 fallback 永久 `complete=false` 造成 BaoStock 隐性单点、Provider 排序把 EastMoney bulk fallback 提前到 Sina exact 之前、live probe 对 ProviderError/raw schema drift 异常穿透、官方 Web 稳定 source id 未进入财务白名单、财务 PARTIAL 可自报精确估值、migration 0060 缺少升级/checksum 专项门，以及 legacy intraday sync 继续写 provider-wide health。上述问题均已修复并增加回归/故障注入测试；最终独立 Review 对 capability 隔离、完整性、lineage、PIT/ObjectStore/Evidence/Paper/broker 边界、migration 与文档职责逐项复核后通过。

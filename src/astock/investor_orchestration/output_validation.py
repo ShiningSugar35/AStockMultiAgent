@@ -13,7 +13,10 @@ from astock import schemas
 from astock.core import artifact_reading
 from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore
-from astock.investor_orchestration.domain_contracts import DomainContractAudit
+from astock.investor_orchestration.domain_contracts import (
+    DomainContractAudit,
+    uses_current_research_evidence,
+)
 from astock.investor_orchestration.models import (
     CapabilityCoverageReceipt,
     CapabilityExecutionPlan,
@@ -29,11 +32,13 @@ from astock.investor_orchestration.store import InvestorOrchestrationStore
 from astock.investor_orchestration.utils import content_hash, utc_now
 from astock.research.institutional import require_active_institutional_inputs
 from astock.research.validation_cache import ResearchValidationCache
+from astock.schemas.full_research import RecommendationResearchReceipt
 
 _SCHEMA_MODULES = {
     "MarketPriceAnchor": "astock.schemas.institutional_research",
     "ClassifiedTradeProtocol": "astock.schemas.research_runtime",
     "ResearchRoleOutput": "astock.schemas.research_team",
+    "InvestorRequestEnvelope": "astock.investor_orchestration.models",
     "ResearchIntent": "astock.schemas.research_team",
     "CompanyResearchIntent": "astock.schemas.research_team",
     "PolicyRegimeProfile": "astock.schemas.research_team",
@@ -104,6 +109,7 @@ class RegisteredOutputVerifier:
                 {
                     "registered_output_verifier": inspect.getsource(type(self)),
                     "domain_contract_audit": inspect.getsource(DomainContractAudit),
+                    "research_evidence_clock": inspect.getsource(uses_current_research_evidence),
                     "artifact_reading": inspect.getsource(artifact_reading),
                 }
             )
@@ -139,12 +145,14 @@ class RegisteredOutputVerifier:
             return
         model = output_model(node.output_schema)
         policy_hash = content_hash(node.model_dump(mode="json"))
+        current = uses_current_research_evidence(request, node.capability_id)
         identity_scope = content_hash(
             {
                 "capability_id": node.capability_id,
                 "request_id": request.request_id,
                 "account_id": request.account_id,
                 "entity_ids": sorted(request.entity_ids),
+                "mandate": content_hash(request.model_dump(mode="json")),
             }
         )
         fact_state_hash = content_hash(
@@ -153,7 +161,11 @@ class RegisteredOutputVerifier:
                 "analysis_as_of": request.analysis_as_of,
             }
         )
+        current_sla = current and node.freshness_seconds is not None
         for artifact_id in artifact_ids:
+            if current_sla:
+                payload = self.load(artifact_id, model).model_dump(mode="json")
+                self._check_time(payload, freshness_seconds=node.freshness_seconds)
             record = self.state.artifact_record(artifact_id)
             if record is not None:
                 # Mutable premise eligibility is never inherited from an immutable cache proof.
@@ -194,7 +206,11 @@ class RegisteredOutputVerifier:
                 raise ValueError("output is not bound to the frozen decision input identity")
         output = self.load(artifact_id, model)
         payload = output.model_dump(mode="json")
-        self._check_time(payload, request.analysis_as_of, node.freshness_seconds)
+        cutoff = (
+            None if uses_current_research_evidence(request, node.capability_id)
+            else request.analysis_as_of
+        )
+        self._check_output_time(output, payload, cutoff, node.freshness_seconds)
         self._verify_linked_hashes(payload)
         if payload.get("request_id") not in (None, request.request_id):
             raise ValueError("output belongs to another request")
@@ -223,6 +239,22 @@ class RegisteredOutputVerifier:
             raise ValueError("output did not pass its domain-specific completion gate")
         DomainContractAudit(self).check(node, artifact_id, output, request)
 
+    @classmethod
+    def _check_output_time(
+        cls, output: BaseModel, payload: dict[str, Any], cutoff: datetime | None,
+        freshness_seconds: int | None,
+    ) -> None:
+        if cutoff is not None and isinstance(output, RecommendationResearchReceipt):
+            # Receipt assembly may follow the decision. Check its real registration clocks
+            # before applying the evidence cutoff to the source facts and all other fields.
+            cls._check_time(payload)
+            payload = output.model_dump(mode="json", exclude={
+                "request_contract": {"created_at": True, "portfolio_assumptions": {"created_at"}},
+                "source_manifest": {"__all__": {"created_at"}},
+                "source_snapshot": {"sources": {"__all__": {"created_at"}}},
+            })
+        cls._check_time(payload, cutoff, freshness_seconds)
+
     @staticmethod
     def _payload_mappings(payload: dict[str, Any]) -> list[dict[str, Any]]:
         mappings: list[dict[str, Any]] = []
@@ -231,13 +263,17 @@ class RegisteredOutputVerifier:
         while stack:
             value, depth = stack.pop()
             visited += 1
-            if depth > 64 or visited > 100_000:
+            if depth > 64 or len(value) > 100_000 or visited + len(stack) > 100_000:
                 raise ValueError("artifact lineage exceeds the bounded inspection budget")
             if isinstance(value, dict):
                 mappings.append(value)
-                stack.extend((item, depth + 1) for item in value.values())
-            elif isinstance(value, (list, tuple)):
-                stack.extend((item, depth + 1) for item in value)
+                children = value.values()
+            else:
+                children = value
+            # Scalar values are inspected by their parent. Only containers need traversal.
+            stack.extend(
+                (child, depth + 1) for child in children if isinstance(child, (dict, list, tuple))
+            )
         return mappings
 
     def _verify_reference(self, artifact_id: str, digest: str) -> None:
@@ -321,11 +357,9 @@ class RegisteredOutputVerifier:
     ) -> None:
         """Validate immutable visibility and freshness without restoring legacy PIT gates.
 
-        CURRENT research may acquire evidence after the original question, but it first
-        freezes registered inputs at a post-acquisition decision clock. Historical
-        registered execution keeps the request clock. Actual observation/availability
-        timestamps may not postdate that immutable clock; modeled future windows are not
-        inspected here.
+        Current allocation research admits verified post-question evidence. Historical
+        replay and execution validate the supplied clock. A modeled future event is
+        distinct from an observation or publication.
         """
 
         cutoff: datetime | None = None
@@ -348,9 +382,12 @@ class RegisteredOutputVerifier:
             "data_cutoff_at",
             "available_at",
             "available_to_system_at",
+            "captured_at",
+            "published_at",
             "observed_at",
             "created_at",
             "completed_at",
+            "question_time",
         )
         for part in RegisteredOutputVerifier._payload_mappings(payload):
             for key in fields:
@@ -360,6 +397,10 @@ class RegisteredOutputVerifier:
                 timestamp = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
                 if timestamp.tzinfo is None or timestamp.utcoffset() is None:
                     raise ValueError("output has an ambiguous timestamp")
+                if cutoff is None and timestamp > reference_time:
+                    raise ValueError(
+                        "output contains an observation later than the verification clock"
+                    )
                 if cutoff is not None and timestamp > cutoff:
                     raise ValueError(
                         "output contains data not available at its frozen analysis time"
@@ -408,8 +449,13 @@ class RegisteredOutputVerifier:
                 raise ValueError("preflight is not the persisted request receipt")
             expected = (preflight.receipt_id,)
         elif capability_id == "MARKET_REGIME":
-            snapshot = self.store.latest_valid_regime(preflight.as_of)
-            if snapshot is None or snapshot.snapshot_id != preflight.regime.snapshot_id:
+            if uses_current_research_evidence(request, capability_id):
+                snapshot = self.store.valid_regime_by_id(artifact_ids[0], utc_now())
+            else:
+                snapshot = self.store.latest_valid_regime(preflight.as_of)
+                if snapshot is not None and snapshot.snapshot_id != preflight.regime.snapshot_id:
+                    snapshot = None
+            if snapshot is None:
                 raise ValueError("no valid persisted market regime for this request")
             expected = (snapshot.snapshot_id,)
         elif capability_id == "SUBJECT_REGISTRY":

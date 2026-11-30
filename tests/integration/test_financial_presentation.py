@@ -363,6 +363,99 @@ def test_semantic_context_explicit_source_pages_stay_bounded(tmp_path, monkeypat
 
 
 
+def test_shadow_capture_selects_latest_visible_registered_version(tmp_path) -> None:
+    import pytest
+
+    sources = _service(tmp_path)
+    original = _capture_existing_annual(sources)
+    corrected = _capture_existing_annual(
+        sources, extra_cash_rows="更正金额 200", version_suffix="-corrected",
+        observed=original.observed_at + timedelta(hours=2),
+    )
+    engine = FinancialPresentationService(sources)
+
+    def context(at):
+        return engine.context(
+            "000001", PERIOD_END, FinancialPeriodType.ANNUAL, as_of=at,
+            market=Market.XSHE, allow_uncertified_capture=True,
+        )
+
+    with pytest.raises(ValueError, match="no verified offline official document capture"):
+        context(original.observed_at - timedelta(microseconds=1))
+    # The correction is already published, but its capture is not system-visible yet.
+    historical = context(corrected.observed_at - timedelta(microseconds=1))
+    latest = context(corrected.observed_at)
+    assert historical["official_snapshot_id"] == original.snapshot_id
+    assert latest["official_snapshot_id"] == corrected.snapshot_id
+    assert historical["official_source_hash"] != latest["official_source_hash"]
+    assert historical["release_id"] is latest["release_id"] is None
+    assert not latest["financial_facts_certified"]
+    assert sources.objects.verify(original.object_sha256)
+
+
+def test_same_publication_time_needs_a_unique_official_revision(tmp_path) -> None:
+    import pytest
+
+    # Both A/Z identity orders must select the explicitly revised report, even when
+    # the underlying original is fetched later. Without the marker, surface the conflict.
+    for folder, revised_id, original_id, title in (
+        ("forward", "-A", "-Z", "（更正后）"), ("reverse", "-Z", "-A", "（修订）"),
+        ("unresolved", "-A", "-Z", ""),
+    ):
+        directory = tmp_path / folder
+        directory.mkdir()
+        sources = _service(directory)
+        observed = datetime.now(UTC)
+        published = observed - timedelta(hours=2)
+        revised = _capture_existing_annual(
+            sources, extra_cash_rows="更正金额 200", observed=observed, published=published,
+            version_suffix=revised_id, title_suffix=title,
+        )
+        old = _capture_existing_annual(
+            sources, version_suffix=original_id, published=published,
+            observed=observed + timedelta(minutes=1),
+        )
+        engine = FinancialPresentationService(sources)
+        args = ("000001", Market.XSHE, PERIOD_END, FinancialPeriodType.ANNUAL, old.observed_at)
+        if not title:
+            with pytest.raises(ValueError, match="conflicting official captures"):
+                engine._captured_bound(*args)
+            continue
+        bound = engine._captured_bound(*args)
+        assert bound.report.snapshot.snapshot_id == revised.snapshot_id
+        assert bound.report.supersedes_document_id == old.document_id
+
+
+def test_shadow_capture_parses_only_the_selected_pdf(tmp_path, monkeypatch) -> None:
+    import pytest
+
+    sources = _service(tmp_path)
+    old = _capture_existing_annual(sources, content_override=b"%PDF-1.7\ninvalid original")
+    new = _capture_existing_annual(
+        sources, version_suffix="-corrected", observed=old.observed_at + timedelta(minutes=1),
+    )
+    parser = sources.official.parser
+    parse = parser.parse
+    parsed_ids = []
+
+    def count_parse(document, snapshot, **kwargs):
+        parsed_ids.append(snapshot.snapshot_id)
+        return parse(document, snapshot, **kwargs)
+
+    monkeypatch.setattr(parser, "parse", count_parse)
+    engine = FinancialPresentationService(sources)
+    args = ("000001", Market.XSHE, PERIOD_END, FinancialPeriodType.ANNUAL, new.observed_at)
+    bound = engine._captured_bound(*args)
+    assert bound.report.snapshot.snapshot_id == new.snapshot_id
+    assert parsed_ids == [new.snapshot_id]
+    assert bound.report.supersedes_document_id == old.document_id
+
+    sources.objects.path_for(new.object_sha256).write_bytes(b"corrupted selected PDF")
+    with pytest.raises(ValueError, match="selected official capture PDF integrity"):
+        engine._captured_bound(*args)
+    assert parsed_ids == [new.snapshot_id]
+
+
 def test_admitted_official_pdf_before_certification_is_safe_semantic_recovery(
     tmp_path, monkeypatch,
 ) -> None:
@@ -460,7 +553,7 @@ def test_admitted_official_pdf_before_certification_is_safe_semantic_recovery(
             "000001", PERIOD_END, FinancialPeriodType.ANNUAL,
             as_of=as_of, market=Market.XSHG, allow_uncertified_capture=True,
         )
-    with pytest.raises(ValueError, match="official capture identity/PIT"):
+    with pytest.raises(ValueError, match="no verified offline official document capture"):
         engine.context(
             "000001", PERIOD_END, FinancialPeriodType.ANNUAL,
             as_of=report.report.snapshot.available_to_system_at - timedelta(microseconds=1),

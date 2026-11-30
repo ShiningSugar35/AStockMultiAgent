@@ -538,6 +538,19 @@ def test_verified_discovery_release_enters_seed_funnel_without_generic_expert_up
     artifact_id = f"ResearchSeedReport:{report.report_id}"
     assert service.audit(artifact_id)["status"] == "PASS"
 
+    discovery_report = service.generate(ResearchSeedRequest(
+        as_of=NOW, max_market_seeds=0, max_breadth_challenger_seeds=0,
+        max_long_horizon_value_seeds=0, max_existing_candidate_seeds=0,
+        created_at=NOW,
+    ))
+    screened, = discovery_report.seeds
+    assert screened.origins == discovery_seed.origins
+    assert screened.seed_id != discovery_seed.seed_id
+    assert screened.market_liquidity_score == merged.market_liquidity_score
+    assert screened.amount_cny == 800_000_000 and screened.current_price == 20
+    assert screened.source_snapshot_ids and discovery_seed.source_snapshot_ids == []
+    assert service.audit(f"ResearchSeedReport:{discovery_report.report_id}")["status"] == "PASS"
+
 
 def test_retired_expert_overlay_priority_bonus_no_longer_changes_seed_priority(
     tmp_path: Path,
@@ -895,3 +908,27 @@ def test_excluded_companies_enable_a_disjoint_incremental_seed_batch(tmp_path: P
     assert second_ids
     assert second_ids.isdisjoint(first_ids)
     assert len(second_ids) == 2
+    assert first.screening_scope_hash and second.screening_scope_hash == first.screening_scope_hash
+
+    from astock.investor_orchestration.recommendation_fulfillment import _seed_pages_exhausted
+
+    pages = [first, second]
+    visited = set(first_ids) | second_ids
+    for _ in range(sum(first.screened_market_counts.values())):
+        if pages[-1].remaining_market_candidate_count == 0:
+            break
+        page = service.generate(ResearchSeedRequest(
+            as_of=NOW + timedelta(seconds=len(pages)), max_total_seeds=5, max_market_seeds=2,
+            max_breadth_challenger_seeds=0, max_long_horizon_value_seeds=0,
+            max_expert_seeds_per_author=0, include_existing_candidates=False,
+            excluded_company_ids=sorted(visited), created_at=NOW,
+        ))
+        assert page.screening_scope_hash == first.screening_scope_hash
+        assert {seed.company_id for seed in page.seeds} - visited
+        pages.append(page)
+        visited.update(seed.company_id for seed in page.seeds)
+    assert _seed_pages_exhausted(tuple(pages))
+    foreign = pages[-1].model_copy(update={"screening_scope_hash": "a" * 64})
+    assert not _seed_pages_exhausted((*pages[:-1], foreign))
+    missed = pages[-1].model_copy(update={"excluded_company_ids": []})
+    assert not _seed_pages_exhausted((*pages[:-1], missed))

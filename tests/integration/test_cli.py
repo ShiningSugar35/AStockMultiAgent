@@ -9,6 +9,7 @@ import pymupdf
 from typer.testing import CliRunner
 
 from astock.cli import app
+from astock.committee.config import load_committee_rules
 from astock.core.hashing import content_hash
 from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore
@@ -956,7 +957,8 @@ def test_committee_cli_schema_status_and_invalid_requests_fail_closed(
     schema = runner.invoke(app, ["committee-schema"])
     assert schema.exit_code == 0, schema.output
     schema_payload = json.loads(schema.output)
-    assert schema_payload["rules"]["rules_version"] == "committee-rules-v1"
+    rules = load_committee_rules(PROJECT_ROOT / "configs" / "committee_rules.yaml")
+    assert schema_payload["rules"]["rules_version"] == rules.rules_version
     assert schema_payload["external_access"] == {
         "api": False,
         "browser": False,

@@ -1000,6 +1000,8 @@ def test_balance_relative_period_headers_certify_current_column(tmp_path: Path) 
     page = official.pages[0]
     text = service.objects.get_bytes(page.text_object_sha256).decode("utf-8")
     changed_text = text.replace("2025年12月31日", "项目 期末余额 期初余额", 1)
+    # Both declared columns must be observable on the same row.
+    changed_text = changed_text.replace("资产总计 1000", "资产总计 1000 900", 1)
     _replace_page_text(service, page, changed_text)
 
     report = service.sync(
@@ -1561,23 +1563,30 @@ def test_financial_source_cli_live_without_as_of_preserves_capture_cutoff(
     assert captured["live"] is True
 
 
-def _capture_existing_annual(service: FinancialSourceService, *, extra_cash_rows: str = ""):
+def _capture_existing_annual(
+    service: FinancialSourceService, *, extra_cash_rows: str = "",
+    version_suffix: str = "", observed: datetime | None = None,
+    content_override: bytes | None = None,
+    title_suffix: str = "", published: datetime | None = None,
+):
     fixture = json.loads(
         (PROJECT_ROOT / "tests/fixtures/financial_sources/cninfo_reports_000001.json").read_text(
             encoding="utf-8"
         )
     )
-    observed = datetime.now(UTC)
+    observed = observed or datetime.now(UTC)
     proposal = AgentSourceProposal.model_validate({
         "requested_capability": "financial.official_document",
         "query": "exact annual report",
-        "candidate_url": "https://www.szse.cn/disclosure/listedinfo/offline-annual.pdf",
+        "candidate_url": f"https://www.szse.cn/disclosure/listedinfo/offline-annual{version_suffix}.pdf",
         "expected_fact": "2025 annual-report values",
         "preferred_source_class": SourceClass.PRIMARY_OFFICIAL_WEB,
         "formal_use": True, "require_complete": False,
         "reason": "reuse a captured original after the network budget is spent",
     })
-    content = base64.b64decode(fixture["reports"][0]["pdf_base64"], validate=True)
+    content = content_override or base64.b64decode(
+        fixture["reports"][0]["pdf_base64"], validate=True,
+    )
     if extra_cash_rows:
         import pymupdf
 
@@ -1590,10 +1599,10 @@ def _capture_existing_annual(service: FinancialSourceService, *, extra_cash_rows
     return OfficialWebDocumentCaptureService(service.state, service.objects).capture(
         proposal,
         content,
-        title="平安银行股份有限公司2025年年度报告",
-        company_ids=["000001"], published_at=observed - timedelta(days=1),
+        title=f"平安银行股份有限公司2025年年度报告{title_suffix}",
+        company_ids=["000001"], published_at=published or observed - timedelta(days=1),
         period_end=PERIOD_END, document_type=DocumentType.ANNUAL_REPORT,
-        disclosure_id="offline-annual-000001-2025", observed_at=observed,
+        disclosure_id=f"offline-annual-000001-2025{version_suffix}", observed_at=observed,
     )
 
 

@@ -1,6 +1,6 @@
 # AStockMultiAgent 文档治理与导航
 
-> 状态：CURRENT｜更新：2026-11-21
+> 状态：CURRENT｜更新：2026-11-30
 
 Markdown 说明目标、边界和取舍；机器合同与运行证据决定实际行为。每个主题保留唯一现行文档，按任务需要读取，不把导航当作必须全量加载的清单。
 
@@ -23,7 +23,7 @@ Markdown 说明目标、边界和取舍；机器合同与运行证据决定实�
 
 1. 根 README 只做产品入口，AGENTS 只放所有任务必需的规则；命令参数、字段、预算按需查 schema/config/CLI，不跨文档复制。
 2. Skill 保存触发条件、输入/输出与专业方法；Workflow 只保存跨能力依赖、并发、恢复和副作用，不要求一 Skill 对应一 Workflow。共享注册与恢复集中在角色映射，总控按需加载。
-3. 当前架构原位更新，明确实现、未实现、验证与准入差别。完全被吸收的旧审计/方案实际删除，不只加 SUPERSEDED 标签留重复正文。
+3. 当前架构原位更新，明确实现、未实现、验证与准入差别。开发选型须采用落地或明确删除，禁止观察项/WATCH及改名搁置；投资WATCH除外。完全被吸收的旧审计/方案实际删除，不只加SUPERSEDED标签；方法自足后原始知识按现有GC回收，保留必要定位与真正现役依赖。
 4. ADR 是历史决策例外，不删除旧决策；有效审计/许可证/来源绑定记录按真实引用保留。Git 保存源码/配置/文档历史，不替代业务数据库。
 5. 工作包通过独立 Review 与适用测试后，计划/机器索引同时移除；稳定事实迁入现役文档，最近证据写进度验收。自然样本/资格仅作运行 enablement。
 6. 同一路径唯一 writer；只暂存本任务路径，保留他人未提交内容。文档合同按实际语义和命令存在性验证，不为保留旧文本而恢复退役行为。
@@ -44,7 +44,7 @@ Markdown 说明目标、边界和取舍；机器合同与运行证据决定实�
 | 执行工作流 | [Workflow索引](workflows/README.md)、[Skill目录](../skills/README.md)、[业务问题矩阵](acceptance/business-question-capability-matrix-v1.md) |
 | 架构决策 | [ADR索引](adr/README.md)、[文档即代码](adr/0001-documentation-as-code-with-machine-contracts.md)、[市场状态风险覆盖层](adr/0002-market-regime-as-risk-overlay.md) |
 | 财报语义与CAS30版本路由（WP-78） | [列报语义、官方认证与逐发行人生产准入](architecture/financial-presentation-semantics-v1.md)、[Financial Integrity工作流](workflows/workflow-financial-integrity.md)；LLM原文提案仍为影子，只有独立复核的正式准则采用可选现役计算规则，不自动颁发事实/荐股权限 |
-| 本轮外部实践核查 | [优化来源证据](scouting/2026-11-21-system-optimization-evidence.md)，其余 scouting 仅在具体方法/审计引用时读取 |
+| 本轮外部实践核查 | [作者/门控/Agent实践评审](scouting/2026-11-29-agent-architecture-review.md)，含逐篇表、政策传导、D1、全额资金及恢复；其余scouting按具体引用读取 |
 
 ## 代码合同导航
 

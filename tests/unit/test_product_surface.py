@@ -99,4 +99,12 @@ def test_scheme_safety_boundary_disallows_model_risk_bypass_and_broker_gate_rest
     assert "彻底删除真实券商禁止字段、检查与规则" in rules
     assert "不新增券商执行功能" in rules
     assert "broker_execution_allowed" not in rules
-    assert "AI 不得通过 prompt、proposal、Skill 或 fallback 绕过这些边界" in rules
+    boundary = next(
+        (line for line in rules.splitlines() if line.lstrip().startswith("- 来源真实性")), "",
+    )
+    for required in (
+        "来源真实性、证券身份、对象完整性、事实冲突",
+        "数学/会计/账本平衡、模拟盘人工确认",
+        "公司质量/CriticalVeto及正式发布权限不可绕过",
+    ):
+        assert required in boundary

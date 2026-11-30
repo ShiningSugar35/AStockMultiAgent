@@ -173,6 +173,10 @@ def test_cross_source_same_fact_confirms_and_projects_typed_event(state, object_
     assert event.category == "key_personnel_external_appointment"
     assert event.person_names == ("张某",)
     assert event.relation_scope == "PUBLIC_OFFICE"
+    assert event.already_priced_probability is None
+    assert event.pricing_basis and "do not measure market pricing" in event.pricing_basis
+    with pytest.raises(ValueError, match="pricing basis"):
+        type(event).model_validate({**event.model_dump(), "pricing_basis": " "})
     assert event.evidence_class is EventEvidenceClass.OFFICIAL_FILING
     assert event.confidence == 1
 

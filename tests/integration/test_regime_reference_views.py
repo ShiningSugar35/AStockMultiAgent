@@ -18,6 +18,11 @@ import pytest
 from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore
 from astock.investor_orchestration.macro import MacroReleaseSpec, OfficialMacroCaptureService
+from astock.investor_orchestration.regime_features import (
+    RegimeFeatureBuilder,
+    RegimeFeaturePolicy,
+    RegimeSeriesSpec,
+)
 from astock.investor_orchestration.regime_reference_views import CanonicalRegimeReferenceViews
 from astock.investor_orchestration.store import InvestorOrchestrationStore
 from astock.market_data.reference import MarketReferenceService
@@ -94,6 +99,36 @@ def test_canonical_daily_provider_release_is_read_without_copying_fact_rows(cont
     }
     assert before == after
     assert before_files == after_files
+
+
+def test_feature_builder_consumes_release_rows_and_rejects_wrong_rows(context, monkeypatch) -> None:
+    _, state, objects, _, _, views, at, release = context
+    monkeypatch.setattr("astock.investor_orchestration.regime_features.utc_now", lambda: at)
+    ids = views.daily_locators("XSHG:600519", as_of=at)
+    spec = RegimeSeriesSpec(
+        series_id="daily-trend", family="trend", artifact_type="DailyBarObservation",
+        value_path=("close",), identity={"instrument_id": "XSHG:600519"},
+        observed_at_field="session_close_at", available_at_field="available_to_system_at",
+        observation_key_field="session_date", transform="RETURN", window=2,
+        stale_after_seconds=365 * 86400,
+    )
+    policy = RegimeFeaturePolicy(
+        version="fixture", history_tier="CORE_LONG_HISTORY", series=(spec,)
+    )
+    builder = RegimeFeatureBuilder(state, objects, policy)
+    report = builder.build(as_of=at, artifact_ids_by_series={spec.series_id: ids})
+    audit, = report.series_audits
+    assert audit.status == "READY" and audit.observation_count == len(ids)
+    assert set(audit.source_object_hashes) == {release.manifest_object_hash}
+    altered = ids[0].rsplit(":", 1)[0] + ":" + "0" * 64
+    with pytest.raises(ValueError, match="absent"):
+        builder.build(as_of=at, artifact_ids_by_series={spec.series_id: (altered,)})
+    other = spec.model_copy(update={"identity": {"instrument_id": "XSHE:600519"}})
+    wrong_market = RegimeFeatureBuilder(
+        state, objects, policy.model_copy(update={"series": (other,)})
+    )
+    with pytest.raises(ValueError, match="different bound identity"):
+        wrong_market.build(as_of=at, artifact_ids_by_series={spec.series_id: ids})
 
 
 def test_historical_locator_selection_does_not_use_the_current_head(context) -> None:

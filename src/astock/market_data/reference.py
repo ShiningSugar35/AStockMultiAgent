@@ -9,7 +9,7 @@ import time as _time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any, TypeVar
 from zoneinfo import ZoneInfo
@@ -32,6 +32,7 @@ from astock.core.source_resilience import (
 from astock.core.state import StateStore
 from astock.documents import DisclosureEnumerationProvider
 from astock.documents.repository import DocumentRepository
+from astock.market_data.official_actions import OfficialActionReview, verify_official_action_review
 from astock.market_data.official_calendar import (
     OfficialTradingCalendarResolver,
     load_official_trading_calendar,
@@ -594,13 +595,88 @@ class MarketReferenceService:
         start: date,
         end: date,
     ) -> bool:
-        if not records or market is Market.INDEX:
+        if not records:
             return False
-        expected = self.official_calendar.config.open_dates(market, start, end)
+        exchange = self.official_calendar.config.quote_exchange(market, records[0].symbol)
+        expected = self.official_calendar.config.open_dates(exchange, start, end)
         if not expected:
             return False
         observed = tuple(item.session_date for item in records)
         return observed == expected
+
+    def _previous_amount_disputes(
+        self, symbol: str, market: Market, start: date, end: date,
+    ) -> set[date]:
+        # These registered reason codes only locate sessions. The exact raw
+        # secondary is verified and compared again before changing a current row.
+        prefix = "DAILY_AMOUNT_CONFLICT_UNAVAILABLE:eastmoney-reference:"
+        with self.state.connect() as connection:
+            rows = connection.execute(
+                "SELECT DISTINCT reason.value FROM market_reference_release r "
+                "JOIN json_each(r.coverage_json, '$.reason_codes') reason "
+                "WHERE r.dataset_kind=? AND r.scope_key=? AND reason.value GLOB ?",
+                (ReferenceDatasetKind.DAILY_UNADJUSTED.value,
+                 f"{market.value}:{symbol}", prefix + "*"),
+            ).fetchall()
+        days = {date.fromisoformat(str(row[0]).removeprefix(prefix)) for row in rows}
+        return {day for day in days if start <= day <= end}
+
+    def _frozen_daily_window(
+        self, provider_id: str, symbol: str, market: Market, start: date, end: date,
+    ) -> list[DailyBarObservation]:
+        first, last = start.isoformat(), end.isoformat()
+        request: dict[str, object] = {
+            "symbol": symbol, "market": market.value, "start": first, "end": last,
+        }
+        if provider_id == "eastmoney-reference":
+            query = EastMoneyReferenceProvider.daily_query(symbol, market, first, last)
+            url = str(httpx.URL(EastMoneyReferenceProvider.daily_endpoint, params=query))
+            request.update(fqt=0, volume_unit="LOT_100_SHARES")
+            parse = _parse_eastmoney_daily
+        elif provider_id == "sina-reference":
+            query = SinaReferenceProvider.daily_query(symbol, market)
+            url = str(httpx.URL(SinaReferenceProvider.daily_endpoint, params=query))
+            request.update(scale=240, adjustment="NONE", volume_unit="SHARE")
+            parse = _parse_sina_daily
+        else:
+            return []
+        with self.state.connect() as connection:
+            rows = connection.execute(
+                "SELECT i.snapshot_id FROM source_snapshot_index i "
+                "JOIN source_snapshot_detail d ON d.snapshot_id=i.snapshot_id "
+                "WHERE i.source_id=? AND d.source_url=? AND i.fetch_status=? "
+                "ORDER BY i.availability_at DESC,i.snapshot_id DESC LIMIT 3",
+                (provider_id, url, FetchStatus.SUCCEEDED.value),
+            ).fetchall()
+        for row in rows:
+            snapshot = self.state.get_snapshot(str(row["snapshot_id"]))
+            if snapshot is None or snapshot.available_to_system_at > datetime.now(UTC):
+                continue
+            if (
+                snapshot.snapshot_id != f"{provider_id}:{snapshot.object_sha256}"
+                or not self.objects.verify(snapshot.object_sha256)
+            ):
+                raise ValueError("frozen daily shadow snapshot integrity failure")
+            try:
+                payload = json.loads(self.objects.get_bytes(snapshot.object_sha256))
+                if not isinstance(payload, dict):
+                    continue
+                payload["_astock_request"] = request
+                bars = parse(
+                    payload, snapshot.snapshot_id, snapshot.available_to_system_at,
+                    symbol, market, start, end,
+                )
+            except (ValueError, KeyError, TypeError):
+                continue
+            if bars:
+                return bars
+        return []
+
+    def _frozen_eastmoney_daily(
+        self, symbol: str, market: Market, session: date,
+    ) -> DailyBarObservation | None:
+        bars = self._frozen_daily_window("eastmoney-reference", symbol, market, session, session)
+        return bars[0] if len(bars) == 1 and bars[0].session_date == session else None
 
     def _validate_latest_daily_shadow(
         self,
@@ -640,15 +716,8 @@ class MarketReferenceService:
                     _EARLIEST_UTC,
                     [f"OHLCV_CONFLICTED:{primary_provider_id}:{provider_id}"],
                 )
-            detail = (
-                "VOLUME_QUANTIZED" if latest.volume != shadow.volume else "VALIDATED"
-            )
-            return (
-                False,
-                [],
-                _EARLIEST_UTC,
-                [f"OHLCV_SECONDARY_{detail}:{provider_id}"],
-            )
+            reasons = _reconcile_daily_auxiliary(primary_records, latest, shadow, provider_id)
+            return False, [], _EARLIEST_UTC, reasons
 
         validation_snapshots: list[str] = []
         validation_reasons: list[str] = []
@@ -733,10 +802,9 @@ class MarketReferenceService:
                     f"OHLCV_CONFLICTED:{primary_provider_id}:{step.provider_id}"
                 )
                 return True, validation_snapshots, validation_available, validation_reasons
-            detail = (
-                "VOLUME_QUANTIZED" if latest.volume != shadow.volume else "VALIDATED"
+            validation_reasons.extend(
+                _reconcile_daily_auxiliary(primary_records, latest, shadow, step.provider_id)
             )
-            validation_reasons.append(f"OHLCV_SECONDARY_{detail}:{step.provider_id}")
             return False, validation_snapshots, validation_available, validation_reasons
 
         validation_reasons.append("OHLCV_SECONDARY_VALIDATION_UNAVAILABLE")
@@ -1345,6 +1413,49 @@ class MarketReferenceService:
             failed=not records,
         )
 
+    def _reconcile_frozen_daily_sessions(
+        self,
+        symbol: str,
+        market: Market,
+        start: date,
+        end: date,
+        route: list[ReferenceRouteStep],
+        provider_id: str,
+        records: list[DailyBarObservation],
+        snapshot_ids: list[str],
+        reasons: list[str],
+    ) -> tuple[bool, datetime]:
+        available_at = _EARLIEST_UTC
+        latest_day = max(record.session_date for record in records)
+        disputed = self._previous_amount_disputes(symbol, market, start, end)
+        quantums = {step.provider_id: step.daily_volume_quantum_shares for step in route}
+        for record in records:
+            if record.session_date != latest_day and record.session_date not in disputed:
+                continue
+            frozen = self._frozen_eastmoney_daily(symbol, market, record.session_date)
+            if frozen is None:
+                if record.session_date in disputed:
+                    raise ValueError("previously disputed daily source cannot be verified")
+                continue
+            if (
+                frozen.source_snapshot_id in snapshot_ids
+                and record.session_date == latest_day
+            ):
+                continue
+            snapshot_ids.append(frozen.source_snapshot_id)
+            available_at = max(available_at, frozen.available_to_system_at)
+            reasons.append("DAILY_SECONDARY_FROZEN_SESSION_REUSED")
+            if _daily_bars_conflict(
+                record, frozen, primary_volume_quantum_shares=quantums[provider_id],
+                secondary_volume_quantum_shares=quantums["eastmoney-reference"],
+            ):
+                reasons.append(f"OHLCV_CONFLICTED:{provider_id}:eastmoney-reference")
+                return True, available_at
+            reasons.extend(_reconcile_daily_auxiliary(
+                records, record, frozen, "eastmoney-reference",
+            ))
+        return False, available_at
+
     def sync_daily(
         self,
         symbol: str,
@@ -1356,9 +1467,10 @@ class MarketReferenceService:
     ) -> ReferenceSyncReport:
         if end < start:
             raise ValueError("daily reference end precedes start")
-        expected = self.official_calendar.config.open_dates(market, start, end)
+        exchange = self.official_calendar.config.quote_exchange(market, symbol)
+        expected = self.official_calendar.config.open_dates(exchange, start, end)
         if expected == () and end <= datetime.now(UTC).astimezone(_SHANGHAI).date():
-            calendar = self.official_calendar.materialize(market, start, end)
+            calendar = self.official_calendar.materialize(exchange, start, end)
             if calendar is None:
                 raise ValueError("official calendar unexpectedly unavailable")
             _, snapshot = calendar
@@ -1444,13 +1556,6 @@ class MarketReferenceService:
                 records = step_records
                 complete = True
                 selected_step_index = step_index
-                if step_index > 0:
-                    reasons.append(
-                        _ROUTE_FALLBACK_CODES.get(
-                            step.operation,
-                            f"{step.provider_id.upper().replace('-', '_')}_FALLBACK_USED",
-                        )
-                    )
                 break
             self._source_failure(
                 provider_id,
@@ -1464,16 +1569,53 @@ class MarketReferenceService:
         if not complete and best_partial is not None:
             selected_step_index, selected_step, records = best_partial
             provider_id = selected_step.provider_id
-            if selected_step_index > 0:
-                reasons.append(
-                    _ROUTE_FALLBACK_CODES.get(
-                        selected_step.operation,
-                        f"{selected_step.provider_id.upper().replace('-', '_')}_FALLBACK_USED",
-                    )
+
+        if selected_step_index is not None and selected_step_index > 0:
+            selected_step = route[selected_step_index]
+            reasons.append(
+                _ROUTE_FALLBACK_CODES.get(
+                    selected_step.operation,
+                    f"{selected_step.provider_id.upper().replace('-', '_')}_FALLBACK_USED",
                 )
+            )
+
+        # Closed sessions already captured by both real providers can be re-evaluated
+        # after a transient outage. Keep the original bytes, identity and availability.
+        if live and not records and expected and not suspended_sessions:
+            recovered = {
+                step.provider_id: self._frozen_daily_window(
+                    step.provider_id, symbol, market, start, end,
+                )
+                for step in route if step.operation in {"eastmoney-daily", "sina-daily"}
+            }
+            if len(recovered) == 2 and all(
+                self._daily_window_complete(bars, market, start, end) for bars in recovered.values()
+            ):
+                provider_id, records = next(iter(recovered.items()))
+                observed_by_provider = recovered
+                selected_step_index = next(
+                    i for i, step in enumerate(route) if step.provider_id == provider_id
+                )
+                snapshot_ids.extend(bars[-1].source_snapshot_id for bars in recovered.values())
+                available_at = max(
+                    available_at, *(bars[-1].available_to_system_at for bars in recovered.values())
+                )
+                complete = True
+                reasons.append("DAILY_VERIFIED_SOURCE_WINDOW_REUSED")
 
         conflicted = False
         if live and complete and records and selected_step_index is not None:
+            for step in route[:selected_step_index]:
+                if step.provider_id in observed_by_provider:
+                    continue
+                frozen_window = self._frozen_daily_window(
+                    step.provider_id, symbol, market, start, end,
+                )
+                if self._daily_window_complete(frozen_window, market, start, end):
+                    observed_by_provider[step.provider_id] = frozen_window
+                    snapshot_ids.append(frozen_window[-1].source_snapshot_id)
+                    available_at = max(available_at, frozen_window[-1].available_to_system_at)
+                    reasons.append("DAILY_SECONDARY_FROZEN_WINDOW_REUSED")
             (
                 conflicted,
                 validation_snapshots,
@@ -1493,6 +1635,13 @@ class MarketReferenceService:
             snapshot_ids.extend(validation_snapshots)
             available_at = max(available_at, validation_available)
             reasons.extend(validation_reasons)
+            if not conflicted and provider_id != "eastmoney-reference" and any(
+                step.provider_id == "eastmoney-reference" for step in route
+            ):
+                conflicted, frozen_available = self._reconcile_frozen_daily_sessions(
+                    symbol, market, start, end, route, provider_id, records, snapshot_ids, reasons,
+                )
+                available_at = max(available_at, frozen_available)
 
         return self._release(
             command="sync-daily",
@@ -1511,22 +1660,22 @@ class MarketReferenceService:
             suspended_sessions=suspended_sessions,
         )
 
-    def sync_corporate_actions(
+    def _structured_action_hints(
         self,
+        hint_step: ReferenceRouteStep,
         symbol: str,
         market: Market,
         start: date,
         end: date,
         *,
-        live: bool = False,
-    ) -> ReferenceSyncReport:
+        live: bool,
+    ) -> tuple[list[CorporateActionObservation], SourceSnapshot | None, list[str], bool]:
         request = {
             "symbol": symbol,
             "market": market.value,
             "start": start.isoformat(),
             "end": end.isoformat(),
         }
-        hint_step = self.config.route("corporate_actions.structured_hint")[0]
         hint_provider_id = hint_step.provider_id
         envelope = None
         hint_snapshot = None
@@ -1613,7 +1762,49 @@ class MarketReferenceService:
                 SourceFailureClass.COVERAGE_INCOMPLETE,
                 live=live,
             )
+        return records, hint_snapshot, reasons, bao_failed
 
+    def sync_corporate_actions(
+        self,
+        symbol: str,
+        market: Market,
+        start: date,
+        end: date,
+        *,
+        live: bool = False,
+        official_review: OfficialActionReview | None = None,
+    ) -> ReferenceSyncReport:
+        if official_review is None and not live:
+            current = self.state.get_market_reference_release(
+                ReferenceDatasetKind.CORPORATE_ACTION.value, f"{market.value}:{symbol}",
+            )
+            if current and not _is_legacy_release_row(current):
+                manifest = self._verified_manifest(current)
+                coverage = manifest.coverage
+                if (coverage.official_action_review_snapshot_id
+                        and coverage.requested_start == start and coverage.requested_end == end):
+                    snapshot = self.state.get_snapshot(coverage.official_action_review_snapshot_id)
+                    assert snapshot is not None  # verified manifest includes the review
+                    payload = json.loads(self.objects.get_bytes(snapshot.object_sha256))
+                    official_review = OfficialActionReview.model_validate(payload["review"])
+        if official_review is not None:
+            records, snapshots, receipt = verify_official_action_review(
+                self.state, self.objects, official_review, symbol, market, start, end,
+            )
+            return self._release(
+                command="sync-corporate-actions",
+                dataset_kind=ReferenceDatasetKind.CORPORATE_ACTION,
+                scope_key=f"{market.value}:{symbol}", provider_id="cninfo-disclosures",
+                raw_snapshot_ids=snapshots, records=records,
+                requested_start=start, requested_end=end,
+                available_at=receipt.available_to_system_at, complete=True,
+                official_action_review_snapshot_id=receipt.snapshot_id,
+                reasons=["OFFICIAL_ENUMERATION_AND_IMPLEMENTATION_TERMS_REVIEWED"],
+            )
+        hint_step = self.config.route("corporate_actions.structured_hint")[0]
+        records, hint_snapshot, reasons, bao_failed = self._structured_action_hints(
+            hint_step, symbol, market, start, end, live=live,
+        )
         snapshot_ids = [hint_snapshot.snapshot_id] if hint_snapshot is not None else []
         available_at = (
             hint_snapshot.available_to_system_at if hint_snapshot is not None else datetime.now(UTC)
@@ -2381,6 +2572,22 @@ class MarketReferenceService:
             ):
                 raise ValueError("market-reference raw snapshot chain is invalid")
             raw_hashes.add(snapshot.object_sha256)
+        review_id = manifest.coverage.official_action_review_snapshot_id
+        if review_id:
+            review_snapshot = self.state.get_snapshot(review_id)
+            if (review_snapshot is None
+                    or review_snapshot.source_id != "corporate-action:official-window-review"):
+                raise ValueError("corporate-action release review snapshot is invalid")
+            record = json.loads(self.objects.get_bytes(review_snapshot.object_sha256))
+            review = OfficialActionReview.model_validate(record["review"])
+            sources = set(manifest.raw_snapshot_ids) - {review_id}
+            if (f"{review.market.value}:{review.symbol}" != manifest.scope_key
+                    or review.start != manifest.coverage.requested_start
+                    or review.end != manifest.coverage.requested_end
+                    or set(record["source_snapshot_ids"]) != sources
+                    or sum(review.start <= item.ex_date <= review.end for item in review.actions)
+                    != manifest.coverage.record_count):
+                raise ValueError("corporate-action review does not match release window/inputs")
         for reconciliation in manifest.market_coverage_reconciliations:
             if (
                 reconciliation.denominator_object_hash is not None
@@ -2417,6 +2624,7 @@ class MarketReferenceService:
         failed: bool = False,
         conflicted: bool = False,
         suspended_sessions: set[date] | None = None,
+        official_action_review_snapshot_id: str | None = None,
     ) -> ReferenceSyncReport:
         actual_dates = [_record_date(item) for item in records]
         assessment = None
@@ -2424,12 +2632,13 @@ class MarketReferenceService:
             dataset_kind is ReferenceDatasetKind.DAILY_UNADJUSTED
             and requested_start is not None and requested_end is not None
         ):
-            market = Market(scope_key.split(":", 1)[0])
+            market_code, symbol = scope_key.split(":", 1)
+            exchange = self.official_calendar.config.quote_exchange(Market(market_code), symbol)
             snapshots = [self.state.get_snapshot(item) for item in raw_snapshot_ids]
             valid = [item for item in snapshots if item is not None]
             suspended = suspended_sessions or set()
             expected_sessions = self.official_calendar.config.open_dates(
-                market, requested_start, requested_end,
+                exchange, requested_start, requested_end,
             )
             assessment = assess_daily_coverage(
                 expected_sessions=expected_sessions,
@@ -2456,7 +2665,7 @@ class MarketReferenceService:
             if records and conflicted
             else (
                 ReferenceCoverageStatus.COMPLETE
-                if records and complete
+                if complete and (records or official_action_review_snapshot_id)
                 else (
                     ReferenceCoverageStatus.PARTIAL
                     if records
@@ -2476,8 +2685,9 @@ class MarketReferenceService:
             status=status,
             reason_codes=list(dict.fromkeys(reasons)),
             dataset_assessment=assessment,
+            official_action_review_snapshot_id=official_action_review_snapshot_id,
         )
-        if not records or conflicted:
+        if (not records and not official_action_review_snapshot_id) or conflicted:
             return ReferenceSyncReport(
                 schema_version="reference-sync-report-v2",
                 created_at=available_at,
@@ -3430,6 +3640,7 @@ def _parse_eastmoney_daily(
                 low=low,
                 close=close,
                 previous_close=previous,
+                reported_price_decimals=data.get("decimal") if market is Market.INDEX else None,
                 volume=Decimal(values[5]) * Decimal("100"),
                 volume_unit=VolumeUnit.SHARE,
                 amount=Decimal(values[6]),
@@ -3496,11 +3707,23 @@ def _daily_bars_conflict(
         or primary.volume_unit is not secondary.volume_unit
     ):
         return True
-    if any(
-        getattr(primary, field) != getattr(secondary, field)
-        for field in ("open", "high", "low", "close")
+    coarse_bar, fine_bar = primary, secondary
+    if secondary.reported_price_decimals is not None and (
+        primary.reported_price_decimals is None
+        or secondary.reported_price_decimals < primary.reported_price_decimals
     ):
-        return True
+        coarse_bar, fine_bar = secondary, primary
+    for name in ("open", "high", "low", "close"):
+        observed, other = getattr(coarse_bar, name), getattr(fine_bar, name)
+        if observed == other:
+            continue
+        digits = coarse_bar.reported_price_decimals
+        if (
+            coarse_bar.market is not Market.INDEX or digits is None
+            or fine_bar.reported_price_decimals == digits or digits > 12
+            or observed != other.quantize(Decimal(1).scaleb(-digits), rounding=ROUND_HALF_UP)
+        ):
+            return True
     if primary.volume != secondary.volume:
         if primary_volume_quantum_shares == secondary_volume_quantum_shares:
             return True
@@ -3518,22 +3741,44 @@ def _daily_bars_conflict(
                 primary.volume,
                 primary_volume_quantum_shares,
             )
-        # A whole-lot source may differ from an exact-share source by rounding.
+        # A whole-lot source may differ by rounding, including a half-unit tie.
         # Reject a larger difference, a non-multiple, or incomparable precision.
         if (
             coarse_q % fine_q != 0
             or coarse % coarse_q != 0
             or fine % fine_q != 0
-            or abs(coarse - fine) >= Decimal(coarse_q) / 2
+            or abs(coarse - fine) > Decimal(coarse_q) / 2
         ):
             return True
-    if (
-        primary.amount is not None
-        and secondary.amount is not None
-        and (primary.amount != secondary.amount or primary.amount_unit is not secondary.amount_unit)
-    ):
-        return True
     return False
+
+
+def _reconcile_daily_auxiliary(
+    records: list[DailyBarObservation],
+    primary: DailyBarObservation,
+    shadow: DailyBarObservation,
+    shadow_provider: str,
+) -> list[str]:
+    detail = "VOLUME_QUANTIZED" if primary.volume != shadow.volume else "VALIDATED"
+    reasons = [f"OHLCV_SECONDARY_{detail}:{shadow_provider}"]
+    if any(
+        getattr(primary, key) != getattr(shadow, key) for key in ("open", "high", "low", "close")
+    ):
+        reasons.append(f"INDEX_PRICE_VALIDATED_AT_REPORTED_PRECISION:{shadow_provider}")
+    if primary.amount is None or shadow.amount is None:
+        return reasons
+    if primary.amount == shadow.amount and primary.amount_unit is shadow.amount_unit:
+        return reasons
+    # Keep both raw snapshots. Only the disputed session loses the optional amount.
+    identity = content_hash({
+        "primary": primary.observation_id, "shadow": shadow.observation_id,
+        "unavailable_field": "amount",
+    })
+    records[records.index(primary)] = primary.model_copy(
+        update={"amount": None, "observation_id": identity}
+    )
+    reasons.append(f"DAILY_AMOUNT_CONFLICT_UNAVAILABLE:{shadow_provider}:{primary.session_date}")
+    return reasons
 
 
 def _record_date(record: Any) -> date:

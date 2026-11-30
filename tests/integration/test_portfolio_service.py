@@ -268,6 +268,34 @@ def test_portfolio_analysis_persists_risk_metrics_and_audits(tmp_path: Path) -> 
     assert service.audit(artifact_id)["status"] == "PASS"
 
 
+def test_construction_continues_with_verified_peers_when_one_action_window_is_incomplete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, state, objects = _service(tmp_path)
+    original_history = service._history
+
+    def lookup(company_id: str, market: Market, **kwargs):
+        if company_id == "600003":
+            raise ValueError("corporate-action release does not cover observed return window")
+        return original_history(company_id, market, **kwargs)
+
+    monkeypatch.setattr(service, "_history", lookup)
+    codes = ["600001", "600002", "600003"]
+    result = service.construct(PortfolioConstructionRequest(
+        portfolio_id="action-coverage", as_of=NOW, target_total_exposure=0.20,
+        candidates=[PortfolioCandidateInput(
+            company_id=code,
+            classified_protocol_artifact_id=_approved_protocol(state, objects, code),
+            risk_group=code,
+        ) for code in codes],
+    ))
+    assert result.status is PortfolioAnalysisStatus.READY
+    assert result.admitted_company_ids == codes[:2]
+    assert result.rejected_company_ids == [codes[2]]
+    assert "600003:PORTFOLIO_CORPORATE_ACTION_REVIEW_REQUIRED" in result.warning_codes
+    assert all(codes[2] not in proposal.weights for proposal in result.proposals)
+
+
 def test_portfolio_construction_requires_approved_lineage_and_emits_four_proposals(
     tmp_path: Path,
 ) -> None:

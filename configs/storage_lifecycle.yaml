@@ -55,6 +55,17 @@ quality_run_evidence:
   scan_limit: 10000
 
 reviewed_scratch:
+  # Direct bridge children only, with a path-bound structured disposal review.
+  bridge_history_patterns:
+    - "wp[0-9]*"
+    - "*-debug-runtime"
+    - "gate-efficiency-*"
+    - "discovery-*-20*"
+    - "*-controlled-live-20*"
+    - "portfolio-acceptance-20*"
+    - "practical-portfolio-20*"
+    - "runtime-probes"
+    - "ruff-cache"
   retention_hours: 24
   patterns: ["*"]
   max_depth: 4

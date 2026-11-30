@@ -193,6 +193,10 @@ class SinaReferenceProvider(HttpProviderBase):
         }
         return payload, snapshot
 
+    @staticmethod
+    def daily_query(symbol: str, market: Market) -> dict[str, str | int]:
+        return {"symbol": _sina_symbol(symbol, market), "scale": 240, "ma": "no", "datalen": 1023}
+
     def fetch_daily(
         self,
         symbol: str,
@@ -206,12 +210,7 @@ class SinaReferenceProvider(HttpProviderBase):
         if live:
             response, _ = self._get(
                 self.daily_endpoint,
-                params={
-                    "symbol": provider_symbol,
-                    "scale": 240,
-                    "ma": "no",
-                    "datalen": 1023,
-                },
+                params=self.daily_query(symbol, market),
             )
         else:
             response = self._recorded_response(

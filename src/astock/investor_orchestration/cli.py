@@ -8,6 +8,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import httpx
 import typer
 import yaml
 
@@ -16,7 +17,7 @@ from astock.investor_orchestration.full_research import (
     FullResearchPolicy,
     FullResearchRecommendationService,
 )
-from astock.investor_orchestration.macro import OfficialMacroCaptureService
+from astock.investor_orchestration.macro import MacroWebSelection, OfficialMacroCaptureService
 from astock.investor_orchestration.models import (
     DatePrecision,
     InvestorRequestEnvelope,
@@ -411,6 +412,9 @@ def macro_capture(
     authority: str,
     release_family: str,
     live: bool = typer.Option(False, help="Explicitly call the official endpoint."),
+    run_id: str | None = typer.Option(None),
+    web_operation_id: str | None = typer.Option(None),
+    source_url: str | None = typer.Option(None),
     recorded_file: Path | None = typer.Option(None, exists=True, readable=True),
     database: Path | None = typer.Option(None),
 ) -> None:
@@ -421,12 +425,44 @@ def macro_capture(
         raise typer.BadParameter("choose live or recorded-file, not both")
     if not live and recorded_file is None:
         raise typer.BadParameter("recorded-file is required unless --live is explicit")
-    snapshot = service.capture(
-        spec,
-        live=live,
-        recorded_content=(None if recorded_file is None else recorded_file.read_bytes()),
+    if bool(web_operation_id) != bool(source_url) or (
+        (web_operation_id or source_url) and not (live and run_id)
+    ):
+        raise typer.BadParameter(
+            "Web recovery requires live, run-id, web-operation-id and source-url"
+        )
+    selection = (
+        MacroWebSelection(run_id, web_operation_id, source_url)
+        if run_id and web_operation_id and source_url else None
     )
-    _dump(snapshot)
+    try:
+        checked = service.capture_checked(
+            spec, live=live, web_selection=selection,
+            recorded_content=None if recorded_file is None else recorded_file.read_bytes(),
+        )
+    except (httpx.HTTPError, TimeoutError, ConnectionError) as exc:
+        if not live:
+            raise
+        recovery_id = run_id or f"macro-recovery:{uuid.uuid4().hex}"
+        _dump({
+            "status": "PUBLIC_FACT_MISSING", "request_id": recovery_id,
+            "next_command": "web-tool-run",
+            "web_requests": [
+                service.recovery_request(spec, recovery_id, source_url=source_url),
+            ],
+            "resume_command": (
+                "investor macro-capture --live --run-id --web-operation-id --source-url"
+            ),
+            "reason": type(exc).__name__,
+        })
+        return
+    if selection is not None:
+        _dump({
+            "capture_artifact_id": checked.capture_artifact_id,
+            "release": checked.release.model_dump(mode="json"),
+        })
+        return
+    _dump(checked.release)
 
 
 @app.command("schedule-policy-init")

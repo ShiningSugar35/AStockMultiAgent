@@ -1258,6 +1258,25 @@ def test_reference_acquisition_never_calls_health_unavailable_fallback(
     assert "BAOSTOCK_REFERENCE_HEALTH_UNAVAILABLE" in reasons
 
 
+def test_index_rounding_requires_declared_precision_and_keeps_real_conflicts() -> None:
+    from astock.market_data.reference import _daily_bars_conflict
+
+    identity = {"instrument_id": "INDEX:000300", "market": Market.INDEX, "symbol": "000300"}
+    fine = _daily_bar("sina-reference", "10.317").model_copy(update=identity)
+    coarse = _daily_bar("eastmoney-reference", "10.32").model_copy(
+        update={**identity, "reported_price_decimals": 2}
+    )
+    assert not _daily_bars_conflict(fine, coarse)
+    assert not _daily_bars_conflict(coarse, fine)
+    assert _daily_bars_conflict(coarse, fine.model_copy(update={"close": Decimal("10.314")}))
+    assert _daily_bars_conflict(coarse, fine.model_copy(update={"volume": fine.volume + 500}))
+    assert _daily_bars_conflict(coarse.model_copy(update={"reported_price_decimals": None}), fine)
+    assert _daily_bars_conflict(
+        coarse.model_copy(update={"market": Market.XSHG}),
+        fine.model_copy(update={"market": Market.XSHG}),
+    )
+
+
 def test_daily_volume_granularity_only_accepts_proven_lot_rounding() -> None:
     from astock.market_data.reference import _daily_bars_conflict
 
@@ -1275,11 +1294,36 @@ def test_daily_volume_granularity_only_accepts_proven_lot_rounding() -> None:
     assert not compare(fine, coarse, 1, 100)  # primary/shadow order must not matter
     assert compare(coarse, fine, 1, 1)  # undeclared quantization stays strict
     assert compare(coarse, fine.model_copy(update={'volume': Decimal('29851049')}), 100, 1)
-    assert compare(coarse, fine.model_copy(update={'volume': Decimal('29851050')}), 100, 1)
+    assert compare(coarse, fine.model_copy(update={'volume': Decimal('29851151')}), 100, 1)
+    for boundary in ('29851050', '29851150'):
+        rounded = fine.model_copy(update={'volume': Decimal(boundary)})
+        assert not compare(coarse, rounded, 100, 1)
+        assert not compare(rounded, coarse, 1, 100)
     assert compare(coarse.model_copy(update={'volume': Decimal('29851099')}), fine, 100, 1)
     assert compare(coarse, fine.model_copy(update={'high': Decimal('26.76')}), 100, 1)
     assert compare(coarse, fine.model_copy(update={'instrument_id': 'XSHE:002475'}), 100, 1)
-    assert compare(coarse, fine.model_copy(update={'amount': Decimal('1')}), 100, 1)
+    assert not compare(coarse, fine.model_copy(update={'amount': Decimal('1')}), 100, 1)
+
+
+@pytest.mark.parametrize("difference", [Decimal("0.05"), Decimal("0.36"), Decimal("1000000")])
+def test_daily_amount_disagreement_leaves_only_disputed_session_unknown(
+    difference: Decimal,
+) -> None:
+    from astock.market_data.reference import _reconcile_daily_auxiliary
+
+    previous = _daily_bar("tushare-reference", "10.50", date(2026, 8, 20))
+    current = _daily_bar("tushare-reference", "10.50", date(2026, 8, 21))
+    shadow = _daily_bar("eastmoney-reference", "10.50", date(2026, 8, 21))
+    assert current.amount is not None
+    shadow = shadow.model_copy(update={"amount": current.amount + difference})
+    records = [previous, current]
+    reasons = _reconcile_daily_auxiliary(records, current, shadow, "eastmoney-reference")
+    assert "DAILY_AMOUNT_CONFLICT_UNAVAILABLE:eastmoney-reference:2026-08-21" in reasons
+    assert records[0] is previous
+    assert records[1].amount is None
+    assert records[1].volume == current.volume
+    assert records[1].observation_id != current.observation_id
+    assert current.amount is not None and shadow.amount is not None
 
 
 def test_daily_shadow_accepts_declared_quantized_source(tmp_path: Path) -> None:
@@ -1291,12 +1335,28 @@ def test_daily_shadow_accepts_declared_quantized_source(tmp_path: Path) -> None:
         ReferenceParquetStore(tmp_path / 'parquet'),
         PROJECT_ROOT / 'tests' / 'fixtures' / 'reference',
     )
-    coarse = _daily_bar('eastmoney-reference', '10.50').model_copy(
-        update={'volume': Decimal('29851100')}
+    # Actual 002475 2026-11-27 values, frozen source hashes 4e06c7d5 / dfc4edb9.
+    # Eastmoney reports whole lots; Sina reports exact shares at the half-lot tie.
+    observed_at = datetime(2026, 11, 30, 6, 30, tzinfo=UTC)
+    coarse = DailyBarObservation(
+        created_at=observed_at,
+        observation_id=content_hash({'provider': 'eastmoney', 'session': '2026-11-27'}),
+        instrument_id='XSHE:002475', market=Market.XSHE, symbol='002475',
+        session_date=date(2026, 11, 27),
+        session_close_at=datetime(2026, 11, 27, 15, tzinfo=ZoneInfo('Asia/Shanghai')),
+        open=Decimal('46.50'), high=Decimal('50.65'),
+        low=Decimal('45.85'), close=Decimal('50.60'),
+        volume=Decimal('129516300'), volume_unit=VolumeUnit.SHARE,
+        amount=None, amount_unit=AmountUnit.CNY, adjustment_mode=AdjustmentMode.NONE,
+        source_snapshot_id='eastmoney-reference:snapshot',
+        available_to_system_at=observed_at,
     )
-    fine = _daily_bar('sina-reference', '10.50').model_copy(
-        update={'volume': Decimal('29851058')}
-    )
+    fine = DailyBarObservation.model_validate({
+        **coarse.model_dump(),
+        'observation_id': content_hash({'provider': 'sina', 'session': '2026-11-27'}),
+        'volume': Decimal('129516250'),
+        'source_snapshot_id': 'sina-reference:snapshot',
+    })
     route = [
         ReferenceRouteStep(
             provider_id='eastmoney-reference',
@@ -1308,10 +1368,83 @@ def test_daily_shadow_accepts_declared_quantized_source(tmp_path: Path) -> None:
     conflicted, _, _, reasons = service._validate_latest_daily_shadow(
         route=route, selected_step_index=0, primary_provider_id='eastmoney-reference',
         primary_records=[coarse], observed_by_provider={'sina-reference': [fine]},
-        attempted_provider_ids=set(), symbol='600519', market=Market.XSHG,
+        attempted_provider_ids=set(), symbol='002475', market=Market.XSHE,
     )
     assert not conflicted
     assert 'OHLCV_SECONDARY_VOLUME_QUANTIZED:sina-reference' in reasons
+
+
+def test_frozen_daily_shadow_uses_exact_request(tmp_path: Path) -> None:
+    from astock.providers.eastmoney_reference import EastMoneyReferenceProvider
+
+    state = StateStore(tmp_path / "state.sqlite", PROJECT_ROOT / "migrations")
+    state.migrate()
+    objects = ObjectStore(tmp_path / "objects")
+    service = MarketReferenceService(
+        state, objects, ReferenceParquetStore(tmp_path / "parquet"),
+        PROJECT_ROOT / "tests" / "fixtures" / "reference",
+    )
+    day = date(2026, 8, 21)
+    query = EastMoneyReferenceProvider.daily_query("300489", Market.XSHE, str(day), str(day))
+    raw = (
+        b'{"rc":0,"data":{"code":"300489","market":0,'
+        b'"klines":["2026-08-21,10,11,11,9,120,110000"]}}'
+    )
+    adapter = EastMoneyReferenceProvider(objects, state, tmp_path)
+
+    def capture(params: dict[str, str | int], body: bytes) -> None:
+        request = httpx.Request("GET", adapter.daily_endpoint, params=params)
+        adapter._persist_stable_response(httpx.Response(200, content=body, request=request))
+
+    capture({**query, "fqt": 1}, raw + b" ")
+    assert service._frozen_eastmoney_daily("300489", Market.XSHE, day) is None
+    capture(query, raw)
+    bar = service._frozen_eastmoney_daily("300489", Market.XSHE, day)
+    assert bar is not None and bar.amount == Decimal("110000")
+    assert service._frozen_eastmoney_daily("301123", Market.XSHE, day) is None
+    assert service._frozen_eastmoney_daily("300489", Market.XSHE, date(2026, 8, 20)) is None
+
+
+@pytest.mark.parametrize("matched,price_conflict", [(False, False), (True, False), (False, True)])
+def test_extended_window_rechecks_previously_disputed_daily_amount(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, matched: bool, price_conflict: bool,
+) -> None:
+    state = StateStore(tmp_path / "state.sqlite", PROJECT_ROOT / "migrations")
+    state.migrate()
+    service = MarketReferenceService(
+        state, ObjectStore(tmp_path / "objects"), ReferenceParquetStore(tmp_path / "parquet"),
+        PROJECT_ROOT / "tests" / "fixtures" / "reference",
+    )
+    first, second = date(2026, 8, 20), date(2026, 8, 21)
+    primary = [_daily_bar("tushare-reference", "10.50", day) for day in (first, second)]
+    secondary = _daily_bar("eastmoney-reference", "10.50", first)
+    if not matched:
+        secondary = secondary.model_copy(update={"amount": Decimal("1")})
+    if price_conflict:
+        secondary = secondary.model_copy(update={"close": Decimal("10.25")})
+    route = [
+        ReferenceRouteStep(provider_id="tushare-reference", operation="tushare-daily"),
+        ReferenceRouteStep(provider_id="eastmoney-reference", operation="eastmoney-daily"),
+    ]
+    monkeypatch.setattr(service, "_capability_route", lambda *a, **k: route)
+    monkeypatch.setattr(service, "_source_attempt_block_reason", lambda *a, **k: None)
+    monkeypatch.setattr(service, "_source_success", lambda *a, **k: None)
+    monkeypatch.setattr(
+        service, "_run_daily_route_step", lambda *a, **k: (primary, [], NOW, [], True)
+    )
+    monkeypatch.setattr(service, "_validate_latest_daily_shadow", lambda **k: (False, [], NOW, []))
+    monkeypatch.setattr(service, "_previous_amount_disputes", lambda *a: {first})
+    monkeypatch.setattr(service, "_frozen_eastmoney_daily",
+                        lambda symbol, market, day: secondary if day == first else None)
+    result: dict[str, object] = {}
+    monkeypatch.setattr(service, "_release", lambda **kwargs: result.update(kwargs))
+    service.sync_daily("600519", Market.XSHG, first, second, live=True)
+    assert result["conflicted"] is price_conflict
+    if not price_conflict:
+        assert primary[0].amount == (secondary.amount if matched else None)
+        assert primary[1].amount == Decimal("10000000")
+        snapshots = result["raw_snapshot_ids"]
+        assert isinstance(snapshots, list) and secondary.source_snapshot_id in snapshots
 
 
 def test_daily_quantum_config_requires_daily_int_shares() -> None:

@@ -34,7 +34,7 @@ Primary skill: `$candidate-scan`.
    - Observation-only = keep watching; do not promote via narrative.
    - `NEEDS_INFO` = internal automatic-recovery state, not “no candidates found” and not a user terminal. Repair/refetch canonical objects, exhaust provider fallbacks, then use bounded authoritative Web capture for public gaps; rerun the same promotion/scan lineage afterward.
    - `CURRENT_MARKET_SCAN_ZERO_ELIGIBLE_CANDIDATES` means the acquired Universe was usable but no name passed the seed filters; `CURRENT_MARKET_SEED_UNIVERSE_UNAVAILABLE` means the Universe itself could not be established. Never collapse these states.
-   - PARTIAL Universe may produce observation/research priority only. Full-market recommendation authority requires every XSHG/XSHE/BJSE `coverage_ratio >= 99.5%`; row-count floors are truncation guards, not FULL proof.
+   - PARTIAL supports observation and research prioritization. A 99.5% quote ratio measures engineering coverage. Formal Universe FULL requires reconciliation against the official instrument set for each of XSHG, XSHE and BJSE. Track the exact screened members, required fields, exclusions, remaining pages and unresolved research before claiming market-wide exhaustion. Row-count floors detect truncation.
    - The team gate accepts Universe coverage only from the exact ObjectStore-verified typed `ResearchSeedReport` member artifact. Agent prose, a generic artifact, a Search/Web result, or a manually asserted boolean cannot upgrade PARTIAL to FULL.
 
 6. **Deep research only on a bounded shortlist**

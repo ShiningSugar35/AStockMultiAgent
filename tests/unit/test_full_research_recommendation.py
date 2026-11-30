@@ -44,6 +44,13 @@ from astock.schemas.full_research import (
     SourceLineageEntry,
     ValuationScenario,
 )
+from astock.schemas.market import Market
+from astock.schemas.research_seeds import (
+    ResearchSeed,
+    ResearchSeedOrigin,
+    ResearchSeedReport,
+    ResearchSeedStatus,
+)
 
 NOW = datetime(2026, 9, 11, 1, 0, tzinfo=UTC)
 
@@ -475,11 +482,35 @@ def _sources(
     return tuple(result)
 
 
+def _register_seed_markets(
+    service: FullResearchRecommendationService, markets: dict[str, Market],
+) -> dict[str, str]:
+    assert service.state is not None and service.objects is not None
+    report = ResearchSeedReport(
+        report_id=f"allocation-seeds:{content_hash(markets)}", as_of=NOW, data_cutoff_at=NOW,
+        status=ResearchSeedStatus.READY, profiles=[], seeds=[ResearchSeed(
+            seed_id=f"seed:{market}:{symbol}", company_id=symbol, market=market, name=symbol,
+            origins=[ResearchSeedOrigin.MARKET], research_priority_score=0.8, current_price=10,
+            reason_codes=["ALLOCATION_TEST"], created_at=NOW,
+        ) for symbol, market in markets.items()], source_snapshot_ids=[], source_object_hashes=[],
+        warning_codes=[], market_seed_count=len(markets), expert_seed_count=0,
+        existing_candidate_seed_count=0, created_at=NOW,
+    )
+    ref = service.objects.put_json(report.model_dump(mode="json"))
+    artifact_id = f"ResearchSeedReport:{report.report_id}"
+    service.state.register_artifact(
+        artifact_id=artifact_id, artifact_type="ResearchSeedReport",
+        schema_version=report.schema_version, object_hash=ref.sha256, input_hashes=[],
+    )
+    return {artifact_id: ref.sha256}
+
+
 def _build_receipt(
     service: FullResearchRecommendationService,
     request: InvestorRequestEnvelope,
     *,
     candidate_count: int = 1,
+    seed_markets: dict[str, Market] | None = None,
     stale_quote: bool = False,
     missing_family: SourceFamily | None = None,
     open_conflict: bool = False,
@@ -505,7 +536,10 @@ def _build_receipt(
         )
     source_snapshot = service.current_source_snapshot(request, sources, conflicts=conflicts)
 
-    codes = tuple(f"600{index + 1:03d}.XSHG" for index in range(candidate_count))
+    codes = tuple(seed_markets) if seed_markets else tuple(
+        f"600{index + 1:03d}.XSHG" for index in range(candidate_count)
+    )
+    candidate_count = len(codes)
     holding_reviews = ()
     if holding_action is not None:
         holding_reviews = (
@@ -556,7 +590,9 @@ def _build_receipt(
     )
     candidates = service.apply_candidate_vetoes(candidates, financials, governance)
     valuations = tuple(_valuation(code) for code in codes)
-    portfolio = service.build_portfolio(contract, candidates, valuations)
+    portfolio = service.build_portfolio(
+        contract, candidates, valuations, security_markets=seed_markets,
+    )
     risk = service.audit_portfolio_risk(
         portfolio,
         portfolio_beta=Decimal("0.9"),
@@ -605,6 +641,11 @@ def _build_receipt(
     rejected = {
         item.instrument_id: item.rejection_reasons for item in candidates if not item.eligible
     }
+    input_hashes = {
+        item.artifact_id: item.object_hash for item in sources if item.artifact_id is not None
+    }
+    if seed_markets:
+        input_hashes.update(_register_seed_markets(service, seed_markets))
     receipt = service.seal_receipt(
         {
             "request_id": request.request_id,
@@ -638,11 +679,7 @@ def _build_receipt(
             "model_versions": {"fundamental": "v1", "valuation": "v1", "factor": "v1"},
             "code_version": "test-tree",
             "config_versions": {"full_research": service.policy.policy_id},
-            "input_artifact_hashes": {
-                item.artifact_id: item.object_hash
-                for item in sources
-                if item.artifact_id is not None
-            },
+            "input_artifact_hashes": input_hashes,
         }
     )
     return receipt
@@ -742,7 +779,7 @@ def test_non_decision_research_does_not_force_full_research() -> None:
     assert request.normalized_intent is RequestIntent.RESEARCH
 
 
-def test_full_research_star_entry_intersects_exchange_minimum_and_research_board_lots():
+def test_full_research_star_entry_uses_exchange_minimum_and_one_share_increment():
     service = FullResearchRecommendationService()
     contract = service.request_contract(_request("推荐现在可以买的股票"))
     code = "688001.XSHG"
@@ -752,8 +789,9 @@ def test_full_research_star_entry_intersects_exchange_minimum_and_research_board
     position, = snapshot.positions
     assert position.declaration_rule is not None
     assert position.declaration_rule.minimum_buy_quantity == 200 and position.lot_size == 1
-    assert position.target_shares >= 200 and position.target_shares % 100 == 0
-    assert position.initial_buy_quantity() >= 200 and position.initial_buy_quantity() % 100 == 0
+    assert position.target_shares >= 200 and snapshot.cash < Decimal("10.02")
+    assert position.initial_buy_quantity() >= 200
+    assert position.sizing and position.sizing.research_lot == 1
     with pytest.raises(ValidationError, match="rounded research budget"):
         PortfolioPositionPlan.model_validate({**position.model_dump(), "target_shares": 399})
 
@@ -994,7 +1032,9 @@ def test_same_factor_concentration_blocks_nominally_diversified_portfolio() -> N
     service = FullResearchRecommendationService()
     receipt = _build_receipt(
         service,
-        _request("选5只股票"),
+        _request("选5只股票").model_copy(update={
+            "metadata": {"portfolio_assumptions": {"max_factor_abs_exposure": 0.65}}
+        }),
         candidate_count=5,
         dominant_exposure="HIGH_BETA",
     )
@@ -1063,6 +1103,37 @@ def test_legacy_news_categories_remain_readable_but_do_not_satisfy_current_polic
     assert not pack.recommendation_ready(
         required_categories=tuple(sorted(new_categories))
     )
+
+
+def test_scoped_news_readiness_requires_bound_evidence_and_material_coverage() -> None:
+    event, complete = _news()
+    categories = ("earnings", "investigation", "litigation", "product")
+    instrument = event.instrument_id or "600001.XSHG"
+    scope = {
+        "instrument_id": instrument, "required_categories": categories,
+        "required_windows_days": (7, 30), "evidence_ids": ("evidence:issuer",),
+        "rationale": "Product approval changes the issuer's commercialization timetable.",
+        "boundaries": "Issuer disclosures and regulator releases for the specified windows.",
+    }
+    def projected(checked: tuple[str, ...], **changes: object) -> NewsEventResearchPack:
+        coverage = NewsEventCoverage.model_validate({
+            **complete.model_dump(), "covered_windows_days": (7, 30),
+            "covered_categories": checked, "material_scopes": [{**scope, **changes}],
+        })
+        return NewsEventResearchPack(
+            instrument_id=instrument, as_of=coverage.as_of, events=(event,),
+            coverage=coverage, evidence_ids=("evidence:issuer",),
+        )
+
+    assert projected(categories).recommendation_ready()
+    assert not projected(categories[:-1]).recommendation_ready()
+    assert not projected(
+        categories, unresolved_material_facts=("Conflicting FDA status",)
+    ).recommendation_ready()
+    with pytest.raises(ValidationError, match="pack-bound Evidence"):
+        projected(categories, evidence_ids=("evidence:unbound",))
+    with pytest.raises(ValidationError, match="same instrument"):
+        projected(categories, instrument_id="other")
 
 
 def test_missing_factor_dimension_cannot_be_zero_filled_or_remain_buy_eligible() -> None:
@@ -1223,10 +1294,10 @@ def test_ranked_replacements_and_dynamic_capital_cover_all_in_costs() -> None:
     codes = ["600001.XSHG", "600002.XSHG", "600003.XSHG", "600004.XSHG"]
     candidates = [_candidate(code, _factor(code), industry_id=code) for code in codes]
     values = [_valuation(code) for code in codes]
-    # One lot costs over 12,500 but fits the larger principal's single-name allowance.
+    # One lot exceeds the smaller principal but fits the larger allocation.
     pricey = values[0].model_copy(update={
-        "current_price": Decimal("150"),
-        "scenarios": tuple(s.model_copy(update={"per_share_value": s.per_share_value * 15})
+        "current_price": Decimal("550"),
+        "scenarios": tuple(s.model_copy(update={"per_share_value": s.per_share_value * 55})
                            for s in values[0].scenarios),
     })
     values[0] = pricey
@@ -1303,17 +1374,17 @@ def test_minimum_commission_prevents_a_boundary_lot_purchase() -> None:
     code = "600001.XSHG"
     candidate = _candidate(code, _factor(code))
     valuation = _valuation(code)
-    tight = service.request_contract(_request("本金4010元，请推荐股票"))
+    tight = service.request_contract(_request("本金1005元，请推荐股票"))
     assert not service.build_portfolio(tight, [candidate], [valuation]).positions
-    funded = service.request_contract(_request("本金4100元，请推荐股票"))
+    funded = service.request_contract(_request("本金1010元，请推荐股票"))
     result = service.build_portfolio(funded, [candidate], [valuation])
     position, = result.positions
     assert position.target_shares == 100
     assert position.estimated_cost == Decimal("5.01")
-    assert result.cash == Decimal("3094.19")
+    assert result.cash == Decimal("4.19")
 
 
-def test_small_order_net_edge_must_support_its_own_fractional_kelly_budget() -> None:
+def test_positive_edge_uses_available_capital_even_with_small_kelly() -> None:
     service = FullResearchRecommendationService()
     contract = service.request_contract(_request("本金145000元，请推荐股票"))
     code = "600001.XSHG"
@@ -1328,9 +1399,319 @@ def test_small_order_net_edge_must_support_its_own_fractional_kelly_budget() -> 
         update={"scenarios": scenarios, "expected_return_mean": Decimal(".009")}
     )
     result = service.build_portfolio(contract, [_candidate(code, _factor(code))], [valuation])
-    # Positive net edge, but commission on a 1,000-yuan ticket cuts its quarter-Kelly
-    # budget below the minimum lot. A size based solely on 20bp would buy 100 shares.
-    assert result.positions == () and result.cash == Decimal("145000")
+    position, = result.positions
+    assert position.sizing and position.sizing.allocation_mode == "FULL_INVESTMENT"
+    assert position.target_shares == 14400
+    assert 0 <= result.cash < 1000
+
+
+@pytest.mark.parametrize("principal", [50000, 100000, 500000])
+@pytest.mark.parametrize("candidate_count", [1, 3])
+def test_fully_funded_basket_cannot_buy_an_additional_unit(
+    principal: int, candidate_count: int,
+) -> None:
+    from astock.paper_trading.replay import load_fee_schedule
+    from astock.portfolio.research_sizing import research_buy_units, staged_buy_fee
+
+    service = FullResearchRecommendationService()
+    receipt = _build_receipt(
+        service, _request(f"本金{principal}元，请推荐股票"), candidate_count=candidate_count,
+    )
+    assert len(receipt.portfolio.positions) == candidate_count
+    fees = load_fee_schedule(service.project_root / "configs" / "fee_rules.yaml")
+    for position in receipt.portfolio.positions:
+        assert position.declaration_rule is not None
+        minimum, step = research_buy_units(position.declaration_rule)
+        next_shares = position.target_shares + step
+        next_cost = next_shares * position.reference_price * Decimal("1.0008") + staged_buy_fee(
+            next_shares, position.reference_price, minimum, step, Decimal(".0012"), fees,
+            position.declaration_rule.maximum_order_quantity,
+        )
+        assert next_cost > position.target_amount + receipt.portfolio.cash
+    spent = sum(p.target_amount for p in receipt.portfolio.positions)
+    assert spent + receipt.portfolio.cash == principal
+    assert any(
+        p.sizing is not None
+        and p.sizing.budget_before_rounding >= p.target_amount + receipt.portfolio.cash
+        for p in receipt.portfolio.positions
+    )
+    if principal == 100000 and candidate_count == 3:
+        # No second-pass share increase is affordable, but its attempted budget is frozen.
+        assert {p.target_shares for p in receipt.portfolio.positions} == {3300}
+        assert all(p.sizing is not None and p.sizing.budget_before_rounding == (
+            p.target_amount + receipt.portfolio.cash
+        ) for p in receipt.portfolio.positions)
+
+
+def test_full_investment_mode_cannot_relabel_a_restricted_prior_allocation() -> None:
+    service = FullResearchRecommendationService()
+    restricted = _request("本金10万元，请推荐股票").model_copy(update={
+        "metadata": {"portfolio_assumptions": {"max_single_weight": 0.25}},
+    })
+    receipt = _build_receipt(service, restricted)
+    assert receipt.portfolio.cash > Decimal("75000")
+    payload = receipt.model_dump()
+    payload["request_contract"]["portfolio_assumptions"]["user_constraints"] = {}
+    with pytest.raises(ValueError, match="full-investment allocation differs"):
+        service.seal_receipt(payload)
+
+
+def test_new_receipt_rejects_empty_affordable_bare_symbol_portfolio(tmp_path: Path) -> None:
+    store = InvestorOrchestrationStore(tmp_path / "state.sqlite")
+    store.initialize()
+    service = FullResearchRecommendationService(store)
+    receipt = _build_receipt(
+        service, _request("本金10万元，请推荐股票"), seed_markets={"600001": Market.XSHG},
+    )
+    payload = receipt.model_dump()
+    empty = service.build_portfolio(receipt.request_contract, (), receipt.valuations)
+    payload["portfolio"] = empty.model_dump()
+    payload["execution_plans"] = ()
+    payload["publication"]["instant_trade_parameters_allowed"] = False
+    with pytest.raises(ValueError, match="full-investment allocation differs"):
+        service.seal_receipt(payload)
+
+
+@pytest.mark.parametrize(("principal", "all_ineligible"), [(100000, True), (500, False)])
+def test_legitimate_empty_bare_symbol_receipts_still_seal(
+    tmp_path: Path, principal: int, all_ineligible: bool,
+) -> None:
+    store = InvestorOrchestrationStore(tmp_path / "state.sqlite")
+    store.initialize()
+    service = FullResearchRecommendationService(store)
+    receipt = _build_receipt(
+        service, _request(f"本金{principal}元，请推荐股票"),
+        seed_markets={"600001": Market.XSHG}, all_ineligible=all_ineligible,
+    )
+    assert not receipt.portfolio.positions and receipt.portfolio.cash == principal
+    assert service.verify_receipt(receipt)["status"] == "PASS"
+
+
+def test_bare_symbol_replay_uses_frozen_markets_for_unfunded_candidates(tmp_path: Path) -> None:
+    store = InvestorOrchestrationStore(tmp_path / "state.sqlite")
+    store.initialize()
+    service = FullResearchRecommendationService(store)
+    markets = {"600001": Market.XSHG, "000002": Market.XSHE}
+    receipt = _build_receipt(service, _request("本金10万元，请推荐股票"), seed_markets=markets)
+    assert {p.instrument_id for p in receipt.portfolio.positions} == set(markets)
+    payload = receipt.model_dump()
+    omitted = service.build_portfolio(
+        receipt.request_contract, receipt.candidate_rankings[:1], receipt.valuations,
+        security_markets=markets,
+    )
+    quote = next(s for s in receipt.source_manifest if s.family == SourceFamily.MARKET_PRICE)
+    payload["portfolio"] = omitted.model_dump()
+    payload["execution_plans"] = service.execution_plans(
+        NOW, omitted, receipt.valuations, {p.instrument_id: quote for p in omitted.positions},
+    )
+    with pytest.raises(ValueError, match="full-investment allocation differs"):
+        service.seal_receipt(payload)
+
+
+@pytest.mark.parametrize("broken_lineage", ["missing", "different_hash"])
+def test_bare_symbol_replay_requires_frozen_seed_lineage(
+    tmp_path: Path, broken_lineage: str,
+) -> None:
+    store = InvestorOrchestrationStore(tmp_path / "state.sqlite")
+    store.initialize()
+    service = FullResearchRecommendationService(store)
+    receipt = _build_receipt(
+        service, _request("本金10万元，请推荐股票"), seed_markets={"600001": Market.XSHG},
+    )
+    payload = receipt.model_dump()
+    hashes = payload["input_artifact_hashes"]
+    seed_id = next(key for key in hashes if key.startswith("ResearchSeedReport:"))
+    if broken_lineage == "missing":
+        del hashes[seed_id]
+    else:
+        hashes[seed_id] = "f" * 64
+    with pytest.raises(ValueError, match="seed.*(market|lineage)"):
+        service.seal_receipt(payload)
+
+
+def test_allocation_budget_cannot_hide_an_explicit_cap() -> None:
+    service = FullResearchRecommendationService()
+    restricted = _request("本金10万元，请推荐股票").model_copy(update={
+        "metadata": {"portfolio_assumptions": {"max_single_weight": 0.25}},
+    })
+    receipt = _build_receipt(service, restricted)
+    payload = receipt.model_dump()
+    payload["portfolio"]["positions"][0]["sizing"]["budget_before_rounding"] = Decimal("100000")
+    with pytest.raises(ValueError, match="full-investment allocation differs"):
+        service.seal_receipt(payload)
+
+
+@pytest.mark.parametrize("removed_field", ["sizing", "allocation_mode"])
+def test_new_receipt_cannot_omit_full_investment_audit(removed_field: str) -> None:
+    service = FullResearchRecommendationService()
+    restricted = _request("本金10万元，请推荐股票").model_copy(update={
+        "metadata": {"portfolio_assumptions": {"max_single_weight": 0.25}},
+    })
+    receipt = _build_receipt(service, restricted)
+    payload = receipt.model_dump()
+    payload["request_contract"]["portfolio_assumptions"]["user_constraints"] = {}
+    for position in payload["portfolio"]["positions"]:
+        if removed_field == "sizing":
+            position.pop("sizing")
+        else:
+            position["sizing"].pop("allocation_mode")
+    for plan in payload["execution_plans"]:
+        plan.pop("entry_ticket_groups", None)
+    with pytest.raises(ValueError, match="new recommendation receipts require full-investment"):
+        service.seal_receipt(payload)
+
+
+def test_registered_legacy_allocation_receipt_still_replays(tmp_path: Path) -> None:
+    store = InvestorOrchestrationStore(tmp_path / "state.sqlite")
+    store.initialize()
+    service = FullResearchRecommendationService(store)
+    restricted = _request("本金10万元，请推荐股票").model_copy(update={
+        "metadata": {"portfolio_assumptions": {"max_single_weight": 0.25}},
+    })
+    current = _build_receipt(service, restricted)
+    payload = current.model_dump(exclude={"receipt_id", "receipt_hash"})
+    positions = {}
+    for position in payload["portfolio"]["positions"]:
+        position["sizing"].pop("allocation_mode")
+        positions[position["instrument_id"]] = PortfolioPositionPlan.model_validate(position)
+    for plan in payload["execution_plans"]:
+        plan.pop("entry_ticket_groups", None)
+        plan["initial_shares"] = positions[plan["instrument_id"]].initial_buy_quantity()
+    digest = content_hash(payload)
+    legacy = RecommendationResearchReceipt.model_validate({
+        **payload, "receipt_id": f"RecommendationResearchReceipt:{digest}", "receipt_hash": digest,
+    })
+    assert service.state is not None and service.objects is not None
+    stored = service.objects.put_json(legacy.model_dump(mode="json"))
+    service.state.register_artifact(
+        artifact_id=legacy.receipt_id, artifact_type="RecommendationResearchReceipt",
+        schema_version=legacy.schema_version, object_hash=stored.sha256,
+        input_hashes=sorted(set(legacy.input_artifact_hashes.values())),
+    )
+
+    loaded, replay = service.load_and_replay(legacy.receipt_id)
+    position, = loaded.portfolio.positions
+    assert position.sizing is not None and position.sizing.allocation_mode is None
+    assert loaded.portfolio.cash > Decimal("75000")
+    assert replay["status"] == "PASS"
+
+
+def test_full_investment_public_projection_explains_residual_without_kelly_discount() -> None:
+    service = FullResearchRecommendationService()
+    receipt = _build_receipt(service, _request("本金10万元，请推荐股票"))
+    projected = VerifiedAnswerProjector._full_research_decision(
+        cast(Any, SimpleNamespace(outputs={"FULL_RESEARCH_GATE": (receipt,)}))
+    )
+    reasons = " ".join(projected["reasons"])
+    assert "整笔本金全部投资" in reasons and "取整前预算100000元" in reasons
+    assert "申报单位、费用及明确配置限制计算后的余款" in reasons
+    assert "取其25%" not in reasons and "情景凯利仓位" not in reasons
+    position, = receipt.portfolio.positions
+    assert position.sizing is not None
+    legacy = receipt.model_copy(update={"portfolio": receipt.portfolio.model_copy(update={
+        "positions": (position.model_copy(update={
+            "sizing": position.sizing.model_copy(update={"allocation_mode": None}),
+        }),),
+    })})
+    old_projection = VerifiedAnswerProjector._full_research_decision(
+        cast(Any, SimpleNamespace(outputs={"FULL_RESEARCH_GATE": (legacy,)}))
+    )
+    assert any("取其25%" in item for item in old_projection["reasons"])
+
+
+def test_second_pass_reprices_small_edge_after_other_name_fails_quality() -> None:
+    service = FullResearchRecommendationService()
+    contract = service.request_contract(_request("本金10000元，请推荐股票"))
+    first, second = "600001.XSHG", "600002.XSHG"
+    candidates = [_candidate(code, _factor(code)) for code in (first, second)]
+    candidates[0] = candidates[0].model_copy(update={"expected_return": Decimal("0.00205")})
+    valuations = [
+        _valuation(first),
+        _valuation(second).model_copy(update={"margin_of_safety": Decimal("0")}),
+    ]
+    result = service.build_portfolio(contract, candidates, valuations)
+    position, = result.positions
+    assert position.instrument_id == first and position.target_shares == 900
+    assert result.cash < 1000
+    assert result.allocation_exclusions == {second: "VALUATION_OR_SAFETY_MARGIN"}
+
+
+@pytest.mark.parametrize(("principal", "tickets"), [(2000000, 2), (5000000, 5)])
+def test_star_single_ticket_maximum_does_not_cap_portfolio(principal: int, tickets: int) -> None:
+    from astock.schemas.full_research import buy_ticket_groups
+
+    service = FullResearchRecommendationService()
+    code = "688001.XSHG"
+    contract = service.request_contract(_request(f"本金{principal}元，请推荐股票"))
+    portfolio = service.build_portfolio(
+        contract, [_candidate(code, _factor(code))], [_valuation(code)],
+    )
+    position, = portfolio.positions
+    groups = buy_ticket_groups(position.target_shares, 200, 1, 100000)
+    assert sum(count for _, count in groups) == tickets
+    assert all(200 <= shares <= 100000 for shares, _ in groups)
+    assert sum(shares * count for shares, count in groups) == position.target_shares
+    assert position.initial_buy_quantity() == groups[0][0]
+    assert portfolio.cash < Decimal("10.02")
+    assert position.target_amount + portfolio.cash == principal
+
+
+@pytest.mark.parametrize(("minimum", "step", "maximum", "cash", "expected"), [
+    (200, 1, 250, "3000", 250),
+    (200, 1, 250, "4000", 400),
+    (200, 1, 250, "5500", 500),
+    (200, 100, 250, "3000", 200),
+    (200, 100, 250, "4000", 400),
+    (250, 100, 350, "5500", 300),
+    (200, 100, 199, "10000", None),
+])
+def test_sizing_skips_gaps_between_valid_ticket_totals(
+    minimum: int, step: int, maximum: int, cash: str, expected: int | None,
+) -> None:
+    from astock.portfolio.research_sizing import size_scenario_purchase
+    from astock.schemas.full_research import buy_ticket_groups
+
+    purchase = size_scenario_purchase(
+        scenarios=_valuation("688001.XSHG").scenarios, price=Decimal("10"),
+        minimum=minimum, step=step, maximum=maximum, cash=Decimal(cash),
+        fee_rate=Decimal(0), slippage_rate=Decimal(0), schedule=None,
+    )
+    if expected is None:
+        assert purchase is None
+        return
+    assert purchase is not None and purchase.shares == expected
+    groups = buy_ticket_groups(purchase.shares, minimum, step, maximum)
+    assert all(minimum <= quantity <= maximum and quantity % step == 0
+               for quantity, _ in groups)
+    assert sum(quantity * count for quantity, count in groups) == expected
+    assert purchase.shares * 10 + purchase.fee <= Decimal(cash)
+
+
+def test_main_board_full_investment_enters_in_one_declaration() -> None:
+    service = FullResearchRecommendationService()
+    receipt = _build_receipt(service, _request("本金10万元，请推荐股票"))
+    position, = receipt.portfolio.positions
+    plan, = receipt.execution_plans
+    assert plan.initial_shares == plan.target_shares == position.target_shares
+    assert plan.entry_ticket_groups == ((position.target_shares, 1),)
+
+
+def test_residual_cash_does_not_change_weight_limit_denominator() -> None:
+    from astock.schemas.research_seeds import ResearchSeedOrigin
+    from tests.unit.test_candidate_promotion import _seed
+
+    service = FullResearchRecommendationService()
+    request = _request("本金10000元，请推荐股票").model_copy(update={
+        "metadata": {"portfolio_assumptions": {"max_single_weight": 0.3}}
+    })
+    contract = service.request_contract(request)
+    seed = _seed("600001", origins=[ResearchSeedOrigin.MARKET]).model_copy(
+        update={"current_price": 5.0}
+    )
+    assert not service.unaffordable_seeds(contract, [seed], available_cash=Decimal("1000"))
+    assert service.unaffordable_seeds(
+        contract, [seed], available_cash=Decimal("500"),
+    ) == {seed.seed_id}
 
 
 def test_priced_seed_over_the_single_name_budget_skips_provider_work(tmp_path: Path) -> None:
@@ -1351,10 +1732,10 @@ def test_priced_seed_over_the_single_name_budget_skips_provider_work(tmp_path: P
     request = _request("本金5万，请推荐股票", request_id="budget-50k")
     intake.request_contract(request)
     seed = _seed("688001", origins=[ResearchSeedOrigin.MARKET]).model_copy(
-        update={"current_price": 65.0}
+        update={"current_price": 265.0}
     )
     registered = _register_single_seed_report(state, objects, seed, "priced-seed")
-    # A single 200-share STAR declaration costs 13,000 before fees; budget is 12,500.
+    # A minimum STAR declaration costs 53,000 before fees and exceeds the full 50,000.
     unavailable = cast(Any, object())
     service = ResearchSeedPromotionService(
         project_root=PROJECT_ROOT, state=state, objects=objects, reference=unavailable,

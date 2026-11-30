@@ -187,6 +187,10 @@ def register_source_audit_commands(app: typer.Typer) -> None:
                     "request": request.model_dump(mode="json"),
                     "degradation_reasons": list(checkpoint["degradation_reasons"]),
                     "final_receipt_id": checkpoint["final_receipt_id"],
+                    **(ScheduledSourcePreparationService(store).policy_recovery_actions(request)
+                       if request.source_coverage_artifact_ids and checkpoint["status"] in {
+                           "READY", "PENDING_INPUTS",
+                       } else {}),
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -200,17 +204,22 @@ def register_source_audit_commands(app: typer.Typer) -> None:
         live: Annotated[bool, typer.Option("--live")] = False,
         family: Annotated[list[ScheduledInputFamily] | None, typer.Option("--family")] = None,
         industry_term: Annotated[list[str] | None, typer.Option("--industry-term")] = None,
+        hourly_context: Annotated[bool, typer.Option("--hourly-context")] = False,
+        policy_capture: Annotated[list[str] | None, typer.Option("--policy-capture")] = None,
         database: Annotated[Path | None, typer.Option()] = None,
     ) -> None:
-        """Capture the host-selected families and freeze their checked interval."""
+        """Capture selected families or attach verified policy originals to the same run."""
         store = _existing_store(database)
+        service = ScheduledSourcePreparationService(store)
         try:
-            result = ScheduledSourcePreparationService(store).prepare_pending(
+            result = service.prepare_pending(
                 binding_id,
                 schedule_bucket,
                 live=live,
                 families=tuple(family) if family else None,
                 industry_terms=tuple(industry_term or ()),
+                hourly_context=hourly_context,
+                policy_captures=tuple(policy_capture or ()),
             )
         except (ValueError, AStockError, OSError, ScheduledRunInProgress) as exc:
             raise typer.BadParameter(str(exc)) from exc
@@ -218,6 +227,7 @@ def register_source_audit_commands(app: typer.Typer) -> None:
             json.dumps(
                 {
                     "status": "SOURCES_STAGED",
+                    **service.policy_recovery_actions(result.request),
                     "binding_id": binding_id,
                     "schedule_bucket": schedule_bucket,
                     "source_report_ids": result.source_report_ids,
@@ -242,6 +252,7 @@ def register_source_audit_commands(app: typer.Typer) -> None:
         live: Annotated[bool, typer.Option("--live")] = False,
         family: Annotated[list[ScheduledInputFamily] | None, typer.Option("--family")] = None,
         industry_term: Annotated[list[str] | None, typer.Option("--industry-term")] = None,
+        hourly_context: Annotated[bool, typer.Option("--hourly-context")] = False,
         database: Annotated[Path | None, typer.Option()] = None,
     ) -> None:
         """Prepare every currently pending bucket for one consented local binding."""
@@ -258,6 +269,7 @@ def register_source_audit_commands(app: typer.Typer) -> None:
                     live=live,
                     families=tuple(family) if family else None,
                     industry_terms=tuple(industry_term or ()),
+                    hourly_context=hourly_context,
                 )
             except (ValueError, AStockError, OSError, ScheduledRunInProgress) as exc:
                 failures.append(
@@ -271,6 +283,7 @@ def register_source_audit_commands(app: typer.Typer) -> None:
             prepared.append(
                 {
                     "schedule_bucket": request.schedule_bucket,
+                    **service.policy_recovery_actions(result.request),
                     "source_report_ids": result.source_report_ids,
                     "evidence_cutoff": result.evidence_cutoff.isoformat(),
                     "logical_external_call_budget": result.logical_external_call_budget,

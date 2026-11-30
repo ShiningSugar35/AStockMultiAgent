@@ -90,7 +90,7 @@ def _valuation() -> RecommendationValuationSnapshot:
     )
 
 
-def test_entry_quality_only_scales_already_eligible_initial_weight() -> None:
+def test_entry_quality_keeps_eligible_single_position_fully_invested() -> None:
     service = FullResearchRecommendationService()
     request = InvestorRequestEnvelope.model_validate(
         {
@@ -105,19 +105,25 @@ def test_entry_quality_only_scales_already_eligible_initial_weight() -> None:
     )
     contract = service.request_contract(request)
     valuation = _valuation()
-    base, extended = (
-        service.build_portfolio(contract, [_candidate(state)], [valuation]).positions[0]
+    portfolios = [
+        service.build_portfolio(contract, [_candidate(state)], [valuation])
         for state in (None, EntryQualityState.EXTENDED)
-    )
+    ]
+    base, extended = (portfolio.positions[0] for portfolio in portfolios)
 
     assert base.sizing is not None and extended.sizing is not None
-    assert base.sizing.budget_before_rounding == 250000
-    assert extended.sizing.budget_before_rounding == 125000
-    assert (base.target_shares, extended.target_shares) == (24900, 12400)
-    assert (base.target_amount, extended.target_amount) == (249498, 124248)
-    assert (base.target_weight, extended.target_weight) == (
-        Decimal("0.249498"), Decimal("0.124248"),
-    )
+    assert base.sizing.entry_multiplier == 1
+    assert extended.sizing.entry_multiplier == Decimal("0.5")
+    for portfolio in portfolios:
+        position, = portfolio.positions
+        assert position.sizing is not None
+        assert position.sizing.allocation_mode == "FULL_INVESTMENT"
+        assert position.sizing.budget_before_rounding == portfolio.capital == 1000000
+        assert position.target_shares == 99800
+        assert position.target_amount == 999996
+        assert position.target_weight == Decimal("0.999996")
+        assert portfolio.cash == 4
+        assert position.target_amount + portfolio.cash == portfolio.capital
 
     watch = _candidate(EntryQualityState.ATTRACTIVE_DISLOCATION).model_copy(
         update={"eligible": False, "rejection_reasons": ("COMMITTEE_WATCH",)}

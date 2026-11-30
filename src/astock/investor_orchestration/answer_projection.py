@@ -8,11 +8,14 @@ its request, preflight and coverage, and reject any changed public field.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
 from pydantic import BaseModel
 
+from astock.evidence.repository import EvidenceRepository
+from astock.investor_orchestration.domain_contracts import uses_current_research_evidence
 from astock.investor_orchestration.models import (
     CapabilityCoverageReceipt,
     CapabilityExecutionPlan,
@@ -23,7 +26,7 @@ from astock.investor_orchestration.models import (
     RequestIntent,
 )
 from astock.investor_orchestration.output_validation import RegisteredOutputVerifier, output_model
-from astock.investor_orchestration.utils import content_hash
+from astock.investor_orchestration.utils import content_hash, utc_now
 from astock.research.capital_privacy import (
     CapitalDisclosureError,
     requested_personal_detail_categories,
@@ -290,33 +293,63 @@ def _full_research_no_buy(
     }
 
 
+def _position_sizing_reason(position: Any) -> str:
+    sizing = position.sizing
+    budget = _decimal(sizing.budget_before_rounding)
+    cost = _decimal(position.estimated_cost + position.estimated_slippage)
+    if sizing.allocation_mode == "FULL_INVESTMENT":
+        basis = (
+            "依据已通过公司质量和独立评审的候选均分预算，不使用未经量化的 Kelly 收益输入；"
+            if sizing.allocation_basis == "EQUAL_BUDGET_QUALIFIED_CANDIDATES" else ""
+        )
+        return (
+            f"{_code(position.instrument_id)}按整笔本金全部投资的目标配置，{basis}"
+            f"取整前预算{budget}元。按参考价{_decimal(position.reference_price)}元和申报单位计算，"
+            f"最终研究配置{_decimal(position.target_amount)}元，占本金"
+            f"{_decimal(position.target_weight * 100)}%，已含估算费用和滑点{cost}元。"
+        )
+    return (
+        f"{_code(position.instrument_id)}按悲观、基础、乐观三种估值假设测算，情景凯利仓位为"
+        f"{_decimal(sizing.scenario_kelly_weight * 100)}%，取其"
+        f"{_decimal(sizing.kelly_fraction * 100)}%，再受分散度、行业余量和入场风险约束。"
+        f"取整前预算{budget}元，估算费用和滑点{cost}元。情景权重为研究假设。"
+    )
+
+
 def _position_reasons(index: _FullResearchPublicIndex, position: Any) -> list[str]:
     instrument = position.instrument_id
     valuation = index.valuations[instrument]
     ranking = index.rankings[instrument]
     narrative = index.narratives[instrument]
     industry = index.industries[ranking.industry_id]
-    scenarios = {item.scenario: item for item in valuation.scenarios}
     values = [
         f"{_code(instrument)}投资逻辑：{_text(narrative.investment_thesis)}",
         f"{_code(instrument)}为什么是现在：{_text(narrative.why_now)}；行业处于{_text(industry.cycle_phase)}阶段。",
-        f"{_code(instrument)}：参考价格{_decimal(valuation.current_price)}元；"
-        f"悲观/基础/乐观合理价值分别为{_decimal(scenarios['BEAR'].per_share_value)}/"
-        f"{_decimal(scenarios['BASE'].per_share_value)}/{_decimal(scenarios['BULL'].per_share_value)}元；"
-        f"期望收益{_decimal(valuation.expected_return_mean * 100)}%，"
-        f"安全边际{_decimal(valuation.margin_of_safety * 100)}%，"
-        f"证据置信度{_decimal(ranking.evidence_confidence * 100)}%。",
     ]
-    if position.sizing is not None:
-        sizing = position.sizing
+    if valuation.qualitative_basis is not None:
+        basis = valuation.qualitative_basis
         values.append(
-            f"{_code(instrument)}按悲观、基础、乐观三种估值假设测算，情景凯利仓位为"
-            f"{_decimal(sizing.scenario_kelly_weight * 100)}%，取其"
-            f"{_decimal(sizing.kelly_fraction * 100)}%，再受分散度、行业余量和入场风险约束。"
-            f"取整前预算{_decimal(sizing.budget_before_rounding)}元，估算费用和滑点"
-            f"{_decimal(position.estimated_cost + position.estimated_slippage)}元。"
-            "情景权重为研究假设。"
+            f"{_code(instrument)}采用定性研究：{_text(basis.method)}；"
+            f"参考价格{_decimal(valuation.current_price)}元。{_text(basis.rationale)}"
         )
+        values.append(
+            f"{_code(instrument)}尚未给出可信目标价、预期收益及安全边际："
+            + "；".join(_text(reason) for reason in basis.quantitative_limitations)
+            + "。"
+        )
+    else:
+        scenarios = {item.scenario: item for item in valuation.scenarios}
+        assert valuation.expected_return_mean is not None and valuation.margin_of_safety is not None
+        values.append(
+            f"{_code(instrument)}：参考价格{_decimal(valuation.current_price)}元；"
+            f"悲观/基础/乐观合理价值分别为{_decimal(scenarios['BEAR'].per_share_value)}/"
+            f"{_decimal(scenarios['BASE'].per_share_value)}/{_decimal(scenarios['BULL'].per_share_value)}元；"
+            f"期望收益{_decimal(valuation.expected_return_mean * 100)}%，"
+            f"安全边际{_decimal(valuation.margin_of_safety * 100)}%，"
+            f"证据置信度{_decimal(ranking.evidence_confidence * 100)}%。"
+        )
+    if position.sizing is not None:
+        values.append(_position_sizing_reason(position))
     if valuation.entry_quality_state is not None:
         entry_text = _ENTRY_QUALITY_PUBLIC_TEXT[valuation.entry_quality_state]
         score = (
@@ -338,10 +371,19 @@ def _position_risks(index: _FullResearchPublicIndex, position: Any) -> list[str]
     if challenger is None:
         raise ValueError("BUY candidate lacks its independent challenger")
     values = [f"{_code(instrument)}主要风险：{_text(value)}" for value in narrative.primary_risks]
-    values.append(
-        f"{_code(instrument)}反方：{_text(challenger.market_may_be_right_because)}；"
+    downside = (
         f"最大合理下行{_decimal(challenger.maximum_reasonable_downside * 100)}%。"
+        if challenger.maximum_reasonable_downside is not None
+        else "下行幅度尚无法可信量化，以下反证条件触发重新评估。"
     )
+    values.append(
+        f"{_code(instrument)}反方：{_text(challenger.market_may_be_right_because)}；{downside}"
+    )
+    if challenger.qualitative_basis is not None:
+        values.extend(
+            f"{_code(instrument)}定性风险：{_text(risk)}"
+            for risk in challenger.qualitative_basis.risks
+        )
     if index.financials[instrument].red_flags:
         values.append(f"{_code(instrument)}存在非否决性的财务质量风险点，需要持续复核。")
     if index.governance[instrument].red_flags:
@@ -355,6 +397,7 @@ def _position_actions(
     position: Any,
     *,
     existing_holding: bool = False,
+    immediate_parameters: bool,
 ) -> tuple[list[str], list[str]]:
     instrument = position.instrument_id
     narrative = index.narratives[instrument]
@@ -400,7 +443,7 @@ def _position_actions(
         f"{_code(instrument)}重大事件退出：{_text(value)}"
         for value in execution.event_exit_conditions
     )
-    if receipt.publication.instant_trade_parameters_allowed:
+    if immediate_parameters:
         if execution.initial_shares is None or execution.target_shares is None:
             raise ValueError("instant publication lacks executable share quantities")
         if existing_holding:
@@ -419,6 +462,8 @@ def _portfolio_summary(
     reasons: list[str],
     risks: list[str],
     actions: list[str],
+    *,
+    immediate_parameters: bool,
 ) -> None:
     labels = {
         "VALUE": "价值",
@@ -433,11 +478,25 @@ def _portfolio_summary(
         "CROWDING": "拥挤度",
     }
     top_factors = sorted(
-        receipt.portfolio.factor_exposures.items(), key=lambda item: (-abs(item[1]), item[0])
+        ((name, value) for name, value in receipt.portfolio.factor_exposures.items()
+         if value is not None), key=lambda item: (-abs(item[1]), item[0]),
     )[:3]
+    unquantified = [
+        labels.get(name, name) for name, value in receipt.portfolio.factor_exposures.items()
+        if value is None
+    ]
+    if unquantified:
+        risks.append("组合以下因子暴露尚无法可信量化：" + "、".join(unquantified) + "。")
+    fully_allocated = bool(receipt.portfolio.positions) and all(
+        position.sizing is not None and position.sizing.allocation_mode == "FULL_INVESTMENT"
+        for position in receipt.portfolio.positions
+    )
+    cash_explanation = (
+        "按申报单位、费用及明确配置限制计算后的余款" if fully_allocated else "保留现金"
+    )
     reasons.append(
-        f"组合保留现金{_decimal(receipt.portfolio.cash)}元，"
-        f"现金权重{_decimal(receipt.portfolio.cash_weight * 100)}%。"
+        f"组合{cash_explanation}{_decimal(receipt.portfolio.cash)}元，"
+        f"占本金{_decimal(receipt.portfolio.cash_weight * 100)}%。"
     )
     if top_factors:
         reasons.append(
@@ -474,16 +533,19 @@ def _portfolio_summary(
         )
     elif receipt.portfolio.objective_status == "HORIZON_NOT_COMPARABLE":
         risks.append("各标的估值期限尚未统一或未明确，当前情景盈亏不能直接与目标年化比较；不据此宣称目标可达。")
+    elif receipt.portfolio.objective_status == "RETURN_NOT_QUANTIFIED":
+        risks.append("组合包含定性研判，预期收益和下行损失未量化，不能据此宣称达到目标年化。")
     elif receipt.portfolio.objective_status == "NO_ELIGIBLE_POSITIONS":
         risks.append("当前没有满足完整研究与风险约束的可配置标的，目标收益暂不具备可执行组合。")
-    risks.append("上述情景盈亏已扣除估算建仓费用和滑点，尚未计入卖出税费；下行情景不是最大亏损保证，跳空和流动性不足可能使实际损失更大。")
-    if not receipt.publication.instant_trade_parameters_allowed:
+    if any(valuation.qualitative_basis is None for valuation in receipt.valuations):
+        risks.append("上述情景盈亏已扣除估算建仓费用和滑点，尚未计入卖出税费；下行情景不是最大亏损保证，跳空和流动性不足可能使实际损失更大。")
+    if not immediate_parameters:
         risks.append("当前报价时效不足，执行前需重新核实有效报价。")
     if receipt.rejected_candidates:
         reasons.append(
             "其余候选因估值、质量、治理、财务、证据或组合约束未达标而被保留在淘汰记录中，未为凑数放行。"
         )
-    if receipt.portfolio.cash_weight > Decimal("0"):
+    if receipt.portfolio.cash_weight > Decimal("0") and not fully_allocated:
         actions.append("未配置的仓位保留现金，不用低质量或低流动性标的填仓。")
 
 
@@ -584,6 +646,7 @@ class VerifiedAnswerProjector:
 
     def _derive(self, inputs: VerifiedInputs) -> InvestorAnswerDraft:
         request = inputs.request
+        evidence_as_of = inputs.preflight.as_of
         if request.normalized_intent is RequestIntent.PAPER_STATUS:
             fields = self._paper_status(inputs)
         elif request.normalized_intent is RequestIntent.PAPER_PREPARE:
@@ -594,10 +657,16 @@ class VerifiedAnswerProjector:
             fields = self._account_operation(inputs)
         elif request.normalized_intent is RequestIntent.FULL_RESEARCH_RECOMMENDATION:
             fields = self._full_research_decision(inputs)
+            if uses_current_research_evidence(request):
+                evidence_as_of = _full_research_receipt(inputs).source_snapshot.captured_at
         elif request.normalized_intent is RequestIntent.RESEARCH:
             fields = self._research(inputs)
+            if uses_current_research_evidence(request):
+                evidence_as_of = self._available_evidence_time(inputs, "COMPANY_RESEARCH")
         elif request.normalized_intent is RequestIntent.MONITOR:
             fields = self._monitor(inputs)
+            if uses_current_research_evidence(request):
+                evidence_as_of = self._available_evidence_time(inputs, "EVENT_RESEARCH")
         else:
             # Account writes and paper confirmation have their own signed,
             # post-write receipts. Never turn this read-only projection into an
@@ -605,7 +674,7 @@ class VerifiedAnswerProjector:
             raise ValueError("this intent requires its canonical economic-operation presenter")
         draft = InvestorAnswerDraft(
             request_id=request.request_id,
-            evidence_as_of=inputs.preflight.as_of,
+            evidence_as_of=evidence_as_of,
             internal_metadata={
                 "projection_policy": PROJECTION_POLICY,
                 "source_artifact_ids": list(inputs.artifact_ids),
@@ -635,6 +704,23 @@ class VerifiedAnswerProjector:
         if not audit.safe_to_send:
             raise ValueError("verified domain output failed the public presentation audit")
         return draft
+
+    def _available_evidence_time(self, inputs: VerifiedInputs, capability_id: str) -> datetime:
+        repository = EvidenceRepository(self.verifier.state)
+        ids = {
+            identifier for item in inputs.outputs[capability_id]
+            if isinstance(item, (InstitutionalDecisionContext, ResearchRoleOutput))
+            for identifier in item.evidence_ids
+        }
+        times = []
+        for identifier in ids:
+            fact = repository.get_evidence(identifier)
+            if fact is None:
+                raise ValueError("the research answer references unavailable Evidence")
+            times.append(fact.available_to_system_at)
+        if not times:
+            raise ValueError("the research answer lacks a verified evidence time")
+        return max(times)
 
     @staticmethod
     def _account_operation(inputs: VerifiedInputs) -> dict[str, Any]:
@@ -915,6 +1001,7 @@ class VerifiedAnswerProjector:
         conditions: list[str] = list(holding_conditions)
         holding_ids = {item.instrument_id for item in receipt.holding_reviews}
         names: list[str] = []
+        immediate = receipt.instant_trade_parameters_allowed_at(utc_now())
         for position in receipt.portfolio.positions:
             names.append(_code(position.instrument_id))
             reasons.extend(_position_reasons(index, position))
@@ -924,10 +1011,11 @@ class VerifiedAnswerProjector:
                 index,
                 position,
                 existing_holding=position.instrument_id in holding_ids,
+                immediate_parameters=immediate,
             )
             actions.extend(position_actions)
             conditions.extend(position_conditions)
-        _portfolio_summary(receipt, reasons, risks, actions)
+        _portfolio_summary(receipt, reasons, risks, actions, immediate_parameters=immediate)
         return {
             "conclusion": (
                 f"完整研究闭环通过后，模型组合当前保留{len(receipt.portfolio.positions)}只候选："

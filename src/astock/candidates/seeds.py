@@ -42,6 +42,7 @@ from astock.core.source_resilience import (
 )
 from astock.core.state import StateStore
 from astock.data_standardization import normalize_provider_snapshot
+from astock.knowledge.skill_audit import historical_method_registries
 from astock.knowledge.visual_skill_repository import VisualSkillRepository
 from astock.market_data.official_calendar import load_official_trading_calendar
 from astock.providers.config import load_provider_registry
@@ -1307,6 +1308,48 @@ class ResearchSeedService:
             project_root / "configs" / "knowledge_sources.yaml"
         )
 
+    def _merge_existing_candidates(
+        self,
+        cutoff: datetime,
+        limit: int,
+        excluded_company_ids: set[str],
+        market_rows: dict[str, _MarketRow],
+        accumulators: dict[str, _SeedAccumulator],
+        source_hashes: set[str],
+    ) -> None:
+        for row in self.candidates.research_ready_records(
+            as_of=cutoff,
+            limit=limit,
+        ):
+            company_id = str(row["company_id"])
+            if company_id in excluded_company_ids:
+                continue
+            market_row = market_rows.get(company_id)
+            market = (
+                market_row.market
+                if market_row is not None
+                else self._market_from_instrument_id(str(row["instrument_id"]))
+            )
+            name = market_row.name if market_row is not None else company_id
+            accumulator = accumulators.setdefault(
+                company_id,
+                _SeedAccumulator(company_id=company_id, market=market, name=name),
+            )
+            if market_row is not None:
+                self._apply_market(accumulator, market_row)
+            strength = str(row["strength"])
+            accumulator.origins.add(ResearchSeedOrigin.EXISTING_CANDIDATE)
+            accumulator.candidate_version_id = str(row["candidate_version_id"])
+            accumulator.candidate_strength = strength
+            accumulator.priority = max(
+                accumulator.priority,
+                0.99 if strength == "STRONG" else 0.94,
+            )
+            accumulator.reasons.add("EXISTING_RESEARCH_READY_CANDIDATE")
+            record_hash = str(row["record_object_hash"])
+            if self.objects.verify(record_hash):
+                source_hashes.add(record_hash)
+
     def generate(self, request: ResearchSeedRequest) -> ResearchSeedReport:
         if request.live and not self._is_current(request.as_of):
             return self._persist(
@@ -1336,6 +1379,7 @@ class ResearchSeedService:
             dict[str, object],
             SourceSnapshot,
             list[_MarketRow],
+            tuple[str, ...],
             bool,
             MarketCoverageReconciliation,
         ]:
@@ -1356,10 +1400,12 @@ class ResearchSeedService:
                 objects=self.objects,
                 registry=self.provider_registry,
             )
-            return market, payload, snapshot, scored, sina_activity_proxy, reconciliation
+            parsed = tuple(sorted({row.company_id for row in raw}))
+            return market, payload, snapshot, scored, parsed, sina_activity_proxy, reconciliation
 
         workers = min(request.market_fetch_workers, len(_EQUITY_MARKETS))
         market_coverage_ratios: dict[Market, float] = {}
+        screened_members: dict[Market, tuple[str, ...]] = {}
         market_reconciliations: dict[Market, MarketCoverageReconciliation] = {}
         with ThreadPoolExecutor(max_workers=workers) as executor:
             futures = {
@@ -1369,7 +1415,9 @@ class ResearchSeedService:
             for future in as_completed(futures):
                 market = futures[future]
                 try:
-                    _, payload, snapshot, scored, activity_proxy, reconciliation = future.result()
+                    (_, payload, snapshot, scored, parsed,
+                     activity_proxy, reconciliation) = future.result()
+                    screened_members[market] = parsed
                     market_reconciliations[market] = reconciliation
                     cutoff = max(
                         cutoff,
@@ -1454,38 +1502,10 @@ class ResearchSeedService:
             accumulator.snapshot_ids.add(row.snapshot_id)
 
         if request.include_existing_candidates:
-            for row in self.candidates.research_ready_records(
-                as_of=cutoff,
-                limit=request.max_total_seeds,
-            ):
-                company_id = str(row["company_id"])
-                if company_id in excluded_company_ids:
-                    continue
-                market_row = market_rows.get(company_id)
-                market = (
-                    market_row.market
-                    if market_row is not None
-                    else self._market_from_instrument_id(str(row["instrument_id"]))
-                )
-                name = market_row.name if market_row is not None else company_id
-                accumulator = accumulators.setdefault(
-                    company_id,
-                    _SeedAccumulator(company_id=company_id, market=market, name=name),
-                )
-                if market_row is not None:
-                    self._apply_market(accumulator, market_row)
-                strength = str(row["strength"])
-                accumulator.origins.add(ResearchSeedOrigin.EXISTING_CANDIDATE)
-                accumulator.candidate_version_id = str(row["candidate_version_id"])
-                accumulator.candidate_strength = strength
-                accumulator.priority = max(
-                    accumulator.priority,
-                    0.99 if strength == "STRONG" else 0.94,
-                )
-                accumulator.reasons.add("EXISTING_RESEARCH_READY_CANDIDATE")
-                record_hash = str(row["record_object_hash"])
-                if self.objects.verify(record_hash):
-                    source_hashes.add(record_hash)
+            self._merge_existing_candidates(
+                cutoff, request.max_total_seeds, excluded_company_ids,
+                market_rows, accumulators, source_hashes,
+            )
 
         # The historical visual-composite registry is intentionally excluded from
         # production Seed generation. WP38+ discovery must enter through reviewed,
@@ -1604,7 +1624,32 @@ class ResearchSeedService:
                     max_verified_discovery=request.max_verified_discovery_seeds,
                     max_existing_candidate=request.max_existing_candidate_seeds,
                 )
-                seeds = list(merged.seeds)
+                seeds = []
+                for seed in merged.seeds:
+                    row = selection_market_rows.get(seed.company_id)
+                    if row is not None and seed.market_liquidity_score is None:
+                        if row.market is not seed.market:
+                            raise ValueError(
+                                "verified discovery and market screen identities differ"
+                            )
+                        identity = content_hash({
+                            "discovery_seed": seed.seed_id, "screen_snapshot": row.snapshot_id,
+                            "market_score": row.market_score,
+                        })
+                        seed = seed.model_copy(update={
+                            "seed_id": f"research-seed:screened-discovery:{identity}",
+                            "name": row.name, "market_liquidity_score": row.market_score,
+                            "current_price": row.price, "amount_cny": row.amount_cny,
+                            "turnover_rate": row.turnover_rate,
+                            "float_market_cap_cny": row.float_market_cap_cny,
+                            "industry_label": row.industry_label or seed.industry_label,
+                            "pe_ttm": row.pe_ttm, "pb_mrq": row.pb_mrq,
+                            "long_horizon_value_score": row.long_horizon_value_score,
+                            "source_snapshot_ids": sorted({
+                                *seed.source_snapshot_ids, row.snapshot_id,
+                            }),
+                        })
+                    seeds.append(seed)
                 source_hashes.update(verified_release.source_object_hashes)
                 source_hashes.add(verified_release_hash)
                 cutoff = max(cutoff, verified_release.as_of)
@@ -1678,6 +1723,23 @@ class ResearchSeedService:
             profiles=profiles,
             seeds=seeds,
             excluded_company_ids=request.excluded_company_ids,
+            screening_scope_hash=content_hash({
+                "screen": request.model_dump(
+                    mode="json", exclude={"as_of", "created_at", "excluded_company_ids"},
+                ),
+                "authorities": sorted(
+                    (market.value, proof.denominator_source_id, proof.denominator_capability)
+                    for market, proof in market_reconciliations.items()
+                ),
+                "members": {m.value: ids for m, ids in screened_members.items()},
+                "eligible": sorted(market_rows),
+                "activity_proxy_markets": sorted(m.value for m in activity_proxy_markets),
+                "registry": registry_binding.object_hash if registry_binding else None,
+            }),
+            screened_market_counts={m: len(ids) for m, ids in screened_members.items()},
+            remaining_market_candidate_count=len(
+                selection_market_rows.keys() - {seed.company_id for seed in seeds}
+            ),
             source_snapshot_ids=sorted(source_snapshots),
             source_object_hashes=sorted(source_hashes),
             liquidity_comparison=comparison,
@@ -1934,6 +1996,32 @@ class ResearchSeedService:
             "object_hash": checkpoint.get("object_hash"),
         }
 
+    def _universe_proof_findings(self, proof: UniverseCoverageProof) -> set[str]:
+        findings: set[str] = set()
+        expected_proof_id = universe_coverage_proof_id(
+            as_of=proof.as_of,
+            coverage_level=proof.coverage_level,
+            market_reconciliations=proof.market_reconciliations,
+            reason_codes=proof.reason_codes,
+            policy_version=proof.policy_version,
+            engineering_min_ratio=proof.engineering_min_ratio,
+        )
+        if proof.proof_id != expected_proof_id:
+            findings.add("UNIVERSE_COVERAGE_PROOF_ID_DRIFT")
+        for reconciliation in proof.market_reconciliations:
+            linked_hashes: set[str] = set()
+            for proof_snapshot_id in reconciliation.source_snapshot_ids:
+                proof_snapshot = self.state.get_snapshot(proof_snapshot_id)
+                if proof_snapshot is not None:
+                    linked_hashes.add(proof_snapshot.object_sha256)
+            for proof_hash in (
+                reconciliation.denominator_object_hash,
+                reconciliation.numerator_object_hash,
+            ):
+                if proof_hash is not None and proof_hash not in linked_hashes:
+                    findings.add("UNIVERSE_COVERAGE_PROOF_HASH_LINEAGE_DRIFT")
+        return findings
+
     def audit(self, artifact_id: str) -> dict[str, object]:
         findings: set[str] = set()
         record = self.state.artifact_record(artifact_id)
@@ -1952,28 +2040,7 @@ class ResearchSeedService:
         if report is not None:
             proof = report.universe_coverage_proof
             if proof is not None:
-                expected_proof_id = universe_coverage_proof_id(
-                    as_of=proof.as_of,
-                    coverage_level=proof.coverage_level,
-                    market_reconciliations=proof.market_reconciliations,
-                    reason_codes=proof.reason_codes,
-                    policy_version=proof.policy_version,
-                    engineering_min_ratio=proof.engineering_min_ratio,
-                )
-                if proof.proof_id != expected_proof_id:
-                    findings.add("UNIVERSE_COVERAGE_PROOF_ID_DRIFT")
-                for reconciliation in proof.market_reconciliations:
-                    linked_hashes: set[str] = set()
-                    for proof_snapshot_id in reconciliation.source_snapshot_ids:
-                        proof_snapshot = self.state.get_snapshot(proof_snapshot_id)
-                        if proof_snapshot is not None:
-                            linked_hashes.add(proof_snapshot.object_sha256)
-                    for proof_hash in (
-                        reconciliation.denominator_object_hash,
-                        reconciliation.numerator_object_hash,
-                    ):
-                        if proof_hash is not None and proof_hash not in linked_hashes:
-                            findings.add("UNIVERSE_COVERAGE_PROOF_HASH_LINEAGE_DRIFT")
+                findings.update(self._universe_proof_findings(proof))
             for snapshot_id in report.source_snapshot_ids:
                 snapshot = self.state.get_snapshot(snapshot_id)
                 if snapshot is None:
@@ -2001,7 +2068,16 @@ class ResearchSeedService:
                         or str(legacy_release["release_object_hash"])
                         != report.registry_release_object_hash
                     ):
-                        findings.add("RESEARCH_SEED_REGISTRY_RELEASE_DRIFT")
+                        digest = report.registry_release_object_hash
+                        with self.state.connect() as connection:
+                            matches = digest is not None and self.objects.verify(digest) and any(
+                                body["release_id"] == report.registry_release_id
+                                for _, body in historical_method_registries(
+                                    connection, self.objects, object_hash=digest,
+                                )
+                            )
+                        if not matches:
+                            findings.add("RESEARCH_SEED_REGISTRY_RELEASE_DRIFT")
             profile_authors = {item.author_source_id for item in report.profiles}
             profile_domains = {
                 domain.board_name for profile in report.profiles for domain in profile.domains

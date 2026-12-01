@@ -7,6 +7,7 @@ import time
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pyarrow.parquet as pq
@@ -14,6 +15,7 @@ import pytest
 
 import astock.providers.baostock as baostock_module
 from astock.core.errors import FailureClass, ProviderError
+from astock.core.hashing import content_hash
 from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore
 from astock.market_data import MarketReferenceService, ReferenceParquetStore
@@ -23,6 +25,7 @@ from astock.providers import (
     SinaReferenceProvider,
 )
 from astock.providers.baostock import BaoStockCaptureError
+from astock.research.process_worker import WorkerCancelledError
 from astock.schemas import FetchStatus, Market
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -60,6 +63,10 @@ def test_partial_sdk_envelope_preserves_fetched_prefix_and_snapshot(tmp_path: Pa
         },
     )
 
+    assert envelope.sdk_version == "0.8.9"
+    assert snapshot.headers_hash == content_hash(
+        {"sdk_version": envelope.sdk_version, "capability": envelope.capability}
+    )
     assert not envelope.complete and len(envelope.rows) == 1
     assert snapshot.fetch_status is FetchStatus.PARTIAL
     assert objects.verify(snapshot.object_sha256)
@@ -98,6 +105,241 @@ def test_malformed_baostock_envelope_is_snapshotted_before_strict_rejection(
     assert len(raw["rows"][1]) == len(raw["fields"]) - 1
 
 
+@pytest.fixture
+def in_process_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run the capture inline only for tests that inject a local SDK double."""
+    def capture(provider, capability, request, started, owner, fence, deadline_at):
+        digest = provider._capture_object(capability, request, started, owner, fence)
+        return json.loads(provider.objects.get_bytes(digest))
+
+    monkeypatch.setattr(BaoStockReferenceProvider, "_owned_capture", capture)
+
+
+@pytest.mark.parametrize("occupied", ["local", "database"])
+def test_waiting_for_sdk_uses_request_deadline_without_spending_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, occupied: str,
+) -> None:
+    state = _state(tmp_path)
+    provider = BaoStockReferenceProvider(ObjectStore(tmp_path / "objects"), state, FIXTURES)
+    now = baostock_module.datetime.now(baostock_module.UTC)
+    guard = None
+    if occupied == "local":
+        lock = threading.Lock()
+        lock.acquire()
+        monkeypatch.setattr(baostock_module, "_SESSION_LOCK", lock)
+        guard = threading.Timer(3, lock.release)
+        guard.start()
+    else:
+        assert state.acquire_reference_provider_lease(
+            baostock_module._LEASE_KEY, "other", now=now,
+            lease_until=now + baostock_module.timedelta(seconds=3),
+        ) is not None
+    budget = SimpleNamespace(
+        remaining_seconds=lambda: 0.05,
+        reserve_attempt=lambda: pytest.fail("no SDK attempt should start"),
+    )
+    monkeypatch.setattr(baostock_module, "current_request_budget", lambda: budget)
+    started = time.monotonic()
+    try:
+        envelope, _ = provider.fetch("instrument.master", {}, live=True)
+    finally:
+        if guard is not None:
+            guard.cancel()
+            guard.join()
+    assert time.monotonic() - started < 2
+    assert envelope.login_error_code == "LEASE_BUSY"
+    assert not envelope.complete and not envelope.rows
+
+
+def test_waited_lease_does_not_reset_worker_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from astock.research import process_worker
+
+    state = _state(tmp_path)
+    timeout = 0.8
+    provider = BaoStockReferenceProvider(
+        ObjectStore(tmp_path / "objects"), state, FIXTURES, timeout_seconds=timeout,
+    )
+    now = baostock_module.datetime.now(baostock_module.UTC)
+    assert state.acquire_reference_provider_lease(
+        baostock_module._LEASE_KEY, "other", now=now,
+        lease_until=now + baostock_module.timedelta(seconds=0.15),
+    ) is not None
+    deadlines = []
+
+    class DeadlineProbe:
+        cleanup_confirmed = True
+
+        def __init__(self, *args, deadline_at, **kwargs):
+            deadlines.append(deadline_at)
+
+        def __call__(self):
+            raise process_worker.WorkerDeadlineError("simulated deadline")
+
+    monkeypatch.setattr(process_worker, "KillableResearchWorker", DeadlineProbe)
+    envelope, _ = provider.fetch("instrument.master", {}, live=True)
+    assert envelope.result_error_code == "SDK_TIMEOUT"
+    assert deadlines == [envelope.request_started_at + baostock_module.timedelta(seconds=timeout)]
+    assert envelope.request_finished_at >= now + baostock_module.timedelta(seconds=0.15)
+
+
+@pytest.fixture
+def anonymous_reference_service(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> MarketReferenceService:
+    monkeypatch.setattr(
+        "astock.market_data.reference.credential_is_configured", lambda *args, **kwargs: False
+    )
+    return MarketReferenceService(
+        _state(tmp_path), ObjectStore(tmp_path / "objects"), ReferenceParquetStore(tmp_path / "pq"),
+        FIXTURES,
+    )
+
+
+def test_unconfirmed_sdk_cleanup_keeps_fence_until_expiry_and_routes_to_eastmoney(
+    anonymous_reference_service: MarketReferenceService, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from astock.research import process_worker
+
+    class UnconfirmedWorker:
+        cleanup_confirmed = False
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __call__(self):
+            raise RuntimeError("simulated cleanup failure")
+
+    def exact_identity(_client, request: httpx.Request, **kwargs) -> httpx.Response:
+        assert request.url.host == "push2.eastmoney.com"
+        assert request.url.path == "/api/qt/stock/get"
+        assert request.url.params["secid"] == "1.600989"
+        return httpx.Response(
+            200, request=request,
+            json={"rc": 0, "data": {"f57": "600989", "f58": "宝丰能源", "f189": 20190516}},
+        )
+
+    monkeypatch.setattr(process_worker, "KillableResearchWorker", UnconfirmedWorker)
+    monkeypatch.setattr(httpx.Client, "send", exact_identity)
+    service = anonymous_reference_service
+    report = service.sync_instrument_identity("600989", Market.XSHG, live=True)
+    assert report.status.value == "COMPLETE"
+    assert report.provider_id == "eastmoney-reference"
+    assert {"BAOSTOCK_INCOMPLETE", "EASTMONEY_FALLBACK_USED"} <= set(report.reason_codes)
+    release = service.status(report.dataset_kind, report.scope_key)["release"]
+    state = service.state
+    failed_id, success_id = release["raw_snapshot_ids"]
+    failed = state.get_snapshot(failed_id)
+    assert failed is not None and failed.source_id == "baostock-reference"
+    assert failed.fetch_status is FetchStatus.FETCH_FAILED
+    raw = json.loads(service.objects.get_bytes(failed.object_sha256))
+    assert raw["complete"] is False and raw["rows"] == []
+    assert raw["login_error_code"] == "UNKNOWN"
+    assert raw["result_error_code"] == "SDK_CLEANUP_UNCONFIRMED"
+    success = state.get_snapshot(success_id)
+    assert success is not None and success.source_id == "eastmoney-reference"
+    assert success.fetch_status is FetchStatus.SUCCEEDED
+    now = baostock_module.datetime.now(baostock_module.UTC)
+    assert state.acquire_reference_provider_lease(
+        baostock_module._LEASE_KEY, "next", now=now, lease_until=now + baostock_module._LEASE_TTL,
+    ) is None
+    after_expiry = now + baostock_module._LEASE_TTL
+    assert state.acquire_reference_provider_lease(
+        baostock_module._LEASE_KEY, "next", now=after_expiry,
+        lease_until=after_expiry + baostock_module._LEASE_TTL,
+    ) is not None
+
+
+@pytest.mark.parametrize("exception_type", [KeyboardInterrupt, SystemExit, WorkerCancelledError])
+@pytest.mark.parametrize("cleanup_confirmed", [True, False])
+def test_sdk_cancellation_reaches_caller_without_fallback(
+    anonymous_reference_service: MarketReferenceService, monkeypatch: pytest.MonkeyPatch,
+    exception_type: type[BaseException], cleanup_confirmed: bool,
+) -> None:
+    from astock.research import process_worker
+
+    cancellation = exception_type("simulated cancellation")
+
+    class CancelledWorker:
+        def __init__(self, *args, **kwargs):
+            self.cleanup_confirmed = cleanup_confirmed
+
+        def __call__(self):
+            try:
+                raise cancellation
+            finally:
+                if not self.cleanup_confirmed:
+                    raise RuntimeError("simulated cleanup failure")
+
+    def unexpected_fallback(*args, **kwargs):
+        pytest.fail("a cancelled request attempted another data source")
+
+    monkeypatch.setattr(process_worker, "KillableResearchWorker", CancelledWorker)
+    monkeypatch.setattr(httpx.Client, "send", unexpected_fallback)
+    service = anonymous_reference_service
+    with pytest.raises(exception_type) as raised:
+        service.sync_instrument_identity("600989", Market.XSHG, live=True)
+    assert raised.value is cancellation
+    now = baostock_module.datetime.now(baostock_module.UTC)
+    next_lease = service.state.acquire_reference_provider_lease(
+        baostock_module._LEASE_KEY, "next", now=now, lease_until=now + baostock_module._LEASE_TTL,
+    )
+    assert (next_lease is not None) == cleanup_confirmed
+
+
+def _block_sdk_worker(*_args: object) -> str:
+    time.sleep(60)
+    raise AssertionError("the deadline should reap this process")
+
+
+def test_blocked_sdk_worker_releases_lease_and_records_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = _state(tmp_path)
+    provider = BaoStockReferenceProvider(
+        ObjectStore(tmp_path / "objects"), state, FIXTURES / "baostock", timeout_seconds=0.5,
+    )
+    monkeypatch.setattr(
+        BaoStockReferenceProvider, "_capture_object", staticmethod(_block_sdk_worker)
+    )
+    started = time.monotonic()
+    envelope, snapshot = provider.fetch("instrument.master", {}, live=True)
+
+    assert time.monotonic() - started < 10
+    assert envelope.result_error_code == "SDK_TIMEOUT"
+    assert envelope.login_error_code == "UNKNOWN"
+    assert not envelope.complete and not envelope.rows
+    assert snapshot.fetch_status is FetchStatus.FETCH_FAILED
+    now = baostock_module.datetime.now(baostock_module.UTC)
+    assert state.acquire_reference_provider_lease(
+        baostock_module._LEASE_KEY, "following-request", now=now,
+        lease_until=now + baostock_module.timedelta(seconds=1),
+    ) is not None
+
+
+@pytest.mark.usefixtures("in_process_sdk")
+def test_baostock_anonymous_login_failure_preserves_sdk_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = BaoStockReferenceProvider(
+        ObjectStore(tmp_path / "objects"), _state(tmp_path), FIXTURES / "baostock"
+    )
+    sdk = SimpleNamespace(
+        login=lambda: SimpleNamespace(error_code="10002007", error_msg="network receive error"),
+        logout=lambda: None,
+    )
+    monkeypatch.setattr(baostock_module.importlib, "import_module", lambda _name: sdk)
+
+    envelope, snapshot = provider.fetch("instrument.master", {}, live=True)
+
+    assert envelope.login_error_code == "10002007"
+    assert envelope.result_error_code == "LOGIN_FAILED"
+    assert not envelope.complete and not envelope.rows
+    assert snapshot.fetch_status is FetchStatus.FETCH_FAILED
+
+
+@pytest.mark.usefixtures("in_process_sdk")
 def test_baostock_login_exception_still_logs_out_and_snapshots(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -122,6 +364,7 @@ def test_baostock_login_exception_still_logs_out_and_snapshots(
     envelope, snapshot = provider.fetch("instrument.master", {}, live=True)
 
     assert envelope.complete is False
+    assert envelope.login_error_code == "LOGIN_EXCEPTION"
     assert envelope.result_error_code == "LOGIN_EXCEPTION"
     assert BrokenLoginSdk.logout_calls == 1
     assert snapshot.fetch_status is FetchStatus.FETCH_FAILED
@@ -129,6 +372,7 @@ def test_baostock_login_exception_still_logs_out_and_snapshots(
 
 
 
+@pytest.mark.usefixtures("in_process_sdk")
 def test_baostock_sdk_console_chatter_cannot_corrupt_structured_cli_output(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -176,6 +420,7 @@ def test_baostock_sdk_console_chatter_cannot_corrupt_structured_cli_output(
     assert captured.err == ""
 
 
+@pytest.mark.usefixtures("in_process_sdk")
 def test_baostock_heartbeat_renews_during_blocking_sdk_call(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

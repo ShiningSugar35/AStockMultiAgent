@@ -49,7 +49,7 @@ def test_root_documents_separate_current_plan_and_accepted_facts() -> None:
         (PROJECT_ROOT / "planning/work_packages_v1.yaml").read_text(encoding="utf-8")
     )
     packages = manifest["work_packages"]
-    headings = re.findall(r"^#{2,3} (WP-\d{2})：", plan, flags=re.MULTILINE)
+    headings = re.findall(r"^#{2,3} (WP-\d+)：", plan, flags=re.MULTILINE)
     assert headings == [item["id"] for item in packages]
     assert all(item["status"] in manifest["rules"]["allowed_statuses"] for item in packages)
     if packages:

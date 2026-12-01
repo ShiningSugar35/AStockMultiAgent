@@ -1,19 +1,18 @@
-"""BaoStock 0.8.9 reference adapter with immutable raw SDK envelopes."""
+"""BaoStock reference adapter with immutable raw SDK envelopes."""
 
 from __future__ import annotations
 
 import importlib
 import json
 import re
-import socket
 import threading
 import time as monotonic_time
 from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import UTC, datetime, timedelta
+from importlib.metadata import PackageNotFoundError, version
 from io import StringIO
 from pathlib import Path
-from types import ModuleType
 from typing import Any
 from uuid import uuid4
 
@@ -21,6 +20,8 @@ from pydantic import ValidationError
 
 from astock.core.hashing import canonical_json_bytes, content_hash
 from astock.core.object_store import ObjectStore
+from astock.core.project_root import resolve_project_root
+from astock.core.request_budget import RequestBudgetExhausted, current_request_budget
 from astock.core.state import StateStore
 from astock.providers.symbols import baostock_code
 from astock.schemas import BaoStockRawEnvelopeV1, FetchStatus, Market, SourceSnapshot
@@ -29,8 +30,15 @@ _SESSION_LOCK = threading.Lock()
 _ALLOWED_REQUEST_KEYS = {"symbol", "market", "start", "end", "exchange", "adjustflag"}
 _LEASE_KEY = "provider:baostock-reference:sdk-session"
 _LEASE_TTL = timedelta(seconds=30)
-_LEASE_WAIT_SECONDS = 30.0
 _LEASE_HEARTBEAT_SECONDS = 5.0
+
+
+class _SdkCleanupUnconfirmed(RuntimeError):
+    """Keep the session fenced when the SDK process may still be running."""
+
+    def __init__(self, cancellation: BaseException | None = None) -> None:
+        super().__init__("SDK worker termination unconfirmed")
+        self.cancellation = cancellation
 
 
 class BaoStockCaptureError(ValueError):
@@ -44,13 +52,23 @@ class BaoStockCaptureError(ValueError):
 
 class BaoStockReferenceProvider:
     provider_id = "baostock-reference"
-    sdk_version = "0.8.9"
     mime = "application/vnd.astock.baostock-envelope+json"
 
-    def __init__(self, objects: ObjectStore, state: StateStore, fixture_root: Path) -> None:
+    def __init__(
+        self, objects: ObjectStore, state: StateStore, fixture_root: Path, *,
+        timeout_seconds: float = 30.0,
+    ) -> None:
         self.objects = objects
         self.state = state
         self.fixture_root = fixture_root.resolve()
+        self.timeout_seconds = timeout_seconds
+
+    @property
+    def sdk_version(self) -> str:
+        try:
+            return version("baostock")
+        except PackageNotFoundError:
+            return "NOT_INSTALLED"
 
     def fetch(
         self,
@@ -84,7 +102,14 @@ class BaoStockReferenceProvider:
             source_url=f"baostock://{capability}",
             mime=self.mime,
             byte_size=object_ref.byte_size,
-            headers_hash=content_hash({"sdk_version": self.sdk_version, "capability": capability}),
+            headers_hash=content_hash(
+                {
+                    "sdk_version": raw_envelope.get(
+                        "sdk_version", BaoStockRawEnvelopeV1.model_fields["sdk_version"].default
+                    ),
+                    "capability": capability,
+                }
+            ),
             fetch_status=status,
             capture_representation="SDK_NORMALIZED_OUTPUT",
             rights_status="PUBLIC_REFERENCE_DATA",
@@ -119,8 +144,19 @@ class BaoStockReferenceProvider:
     def _fetch_live_raw(self, capability: str, request: dict[str, str]) -> dict[str, Any]:
         owner = uuid4().hex
         token: int | None = None
-        deadline = monotonic_time.monotonic() + _LEASE_WAIT_SECONDS
-        with _SESSION_LOCK:
+        started = datetime.now(UTC)
+        budget = current_request_budget()
+        timeout = (
+            min(self.timeout_seconds, budget.remaining_seconds())
+            if budget is not None else self.timeout_seconds
+        )
+        if timeout <= 0:
+            raise RequestBudgetExhausted("request elapsed budget exhausted")
+        deadline = monotonic_time.monotonic() + timeout
+        deadline_at = started + timedelta(seconds=timeout)
+        if not _SESSION_LOCK.acquire(timeout=max(0.0, deadline - monotonic_time.monotonic())):
+            return _failure_envelope(self.sdk_version, capability, request, started, "LEASE_BUSY")
+        try:
             while token is None and monotonic_time.monotonic() < deadline:
                 now = datetime.now(UTC)
                 token = self.state.acquire_reference_provider_lease(
@@ -130,8 +166,8 @@ class BaoStockReferenceProvider:
                     lease_until=now + _LEASE_TTL,
                 )
                 if token is None:
-                    threading.Event().wait(0.05)
-            started = datetime.now(UTC)
+                    remaining = max(0.0, deadline - monotonic_time.monotonic())
+                    monotonic_time.sleep(min(0.05, remaining))
             if token is None:
                 return _failure_envelope(
                     self.sdk_version,
@@ -141,26 +177,17 @@ class BaoStockReferenceProvider:
                     "LEASE_BUSY",
                 )
 
+            fence = token
+
             def renew_once() -> bool:
-                now = datetime.now(UTC)
-                return self.state.renew_reference_provider_lease(
-                    _LEASE_KEY,
-                    owner,
-                    token,
-                    now=now,
-                    lease_until=now + _LEASE_TTL,
-                )
+                return self._renew_session(owner, fence)
 
             heartbeat_stop = threading.Event()
             heartbeat_lost = threading.Event()
 
             def heartbeat() -> None:
                 while not heartbeat_stop.wait(_LEASE_HEARTBEAT_SECONDS):
-                    try:
-                        if not renew_once():
-                            heartbeat_lost.set()
-                            return
-                    except Exception:
+                    if not renew_once():
                         heartbeat_lost.set()
                         return
 
@@ -171,29 +198,87 @@ class BaoStockReferenceProvider:
             )
             heartbeat_thread.start()
 
-            def renew() -> bool:
-                if heartbeat_lost.is_set():
-                    return False
-                try:
-                    renewed = renew_once()
-                except Exception:
-                    heartbeat_lost.set()
-                    return False
-                if not renewed:
-                    heartbeat_lost.set()
-                return renewed
-
+            release_lease = True
             try:
-                return self._run_sdk_raw(capability, request, started, renew)
+                raw = self._owned_capture(capability, request, started, owner, fence, deadline_at)
+                if heartbeat_lost.is_set() or not renew_once():
+                    raw.update(
+                        complete=False, result_error_code="LEASE_LOST",
+                        result_error_message="provider lease was lost",
+                    )
+                return raw
+            except _SdkCleanupUnconfirmed as exc:
+                release_lease = False
+                if exc.cancellation is not None:
+                    raise exc.cancellation from None
+                return _failure_envelope(
+                    self.sdk_version, capability, request, started, "UNKNOWN",
+                    result_code="SDK_CLEANUP_UNCONFIRMED", result_message=str(exc),
+                )
             finally:
                 heartbeat_stop.set()
                 heartbeat_thread.join(timeout=_LEASE_HEARTBEAT_SECONDS + 1.0)
-                self.state.release_reference_provider_lease(
-                    _LEASE_KEY,
-                    owner,
-                    token,
-                    now=datetime.now(UTC),
-                )
+                if release_lease:
+                    self.state.release_reference_provider_lease(
+                        _LEASE_KEY, owner, fence, now=datetime.now(UTC),
+                    )
+        finally:
+            _SESSION_LOCK.release()
+
+    def _renew_session(self, owner: str, fence: int) -> bool:
+        now = datetime.now(UTC)
+        try:
+            return self.state.renew_reference_provider_lease(
+                _LEASE_KEY, owner, fence, now=now, lease_until=now + _LEASE_TTL,
+            )
+        except Exception:
+            return False
+
+    def _owned_capture(
+        self, capability: str, request: dict[str, str], started: datetime, owner: str, fence: int,
+        deadline_at: datetime,
+    ) -> dict[str, Any]:
+        from astock.research.process_worker import KillableResearchWorker, WorkerDeadlineError
+
+        root = resolve_project_root(module_file=Path(__file__))
+        if datetime.now(UTC) >= deadline_at:
+            return _failure_envelope(self.sdk_version, capability, request, started, "LEASE_BUSY")
+        budget = current_request_budget()
+        if budget is not None:
+            budget.reserve_attempt()
+        worker = KillableResearchWorker(
+            self._capture_object, (capability, request, started, owner, fence),
+            deadline_at=deadline_at,
+            project_root=root, scratch_root=root / ".scratchpad",
+        )
+        try:
+            digest = worker()
+        except BaseException as exc:
+            cancellation = _worker_cancellation(exc)
+            if not worker.cleanup_confirmed:
+                raise _SdkCleanupUnconfirmed(cancellation) from exc
+            if cancellation is not None:
+                raise cancellation from None
+            if not isinstance(exc, (WorkerDeadlineError, RuntimeError, OSError)):
+                raise
+            return _failure_envelope(
+                self.sdk_version, capability, request, started, "UNKNOWN",
+                result_code="SDK_TIMEOUT" if isinstance(exc, WorkerDeadlineError)
+                else "SDK_WORKER_FAILED",
+                result_message=_exception_class(exc),
+            )
+        if not worker.cleanup_confirmed:
+            raise _SdkCleanupUnconfirmed()
+        return json.loads(self.objects.get_bytes(digest))
+
+    def _capture_object(
+        self, capability: str, request: dict[str, str], started: datetime, owner: str, fence: int,
+    ) -> str:
+        # StateStore opens SQLite per operation. The child receives no live SQLite/SDK socket.
+        raw = self._run_sdk_raw(
+            capability, request, started, lambda: self._renew_session(owner, fence)
+        )
+        return self.objects.put_json(raw).sha256
 
     def _run_sdk_raw(
         self,
@@ -202,8 +287,8 @@ class BaoStockReferenceProvider:
         started: datetime,
         renew: Callable[[], bool],
     ) -> dict[str, Any]:
-        login_code = "IMPORT_FAILED"
-        login_message = "SDK import failed"
+        login_code = "NOT_RUN"
+        login_message = "login was not attempted"
         result_code = "NOT_RUN"
         result_message = "query was not run"
         fields: list[str] = []
@@ -218,23 +303,18 @@ class BaoStockReferenceProvider:
             try:
                 bs = importlib.import_module("baostock")
             except Exception as exc:
-                raise _SdkCaptureFailure("IMPORT_FAILED", _exception_class(exc)) from exc
-            if (
-                isinstance(bs, ModuleType)
-                and getattr(bs, "__name__", "") == "baostock"
-                and not _baostock_tcp_reachable()
-            ):
-                raise _SdkCaptureFailure(
-                    "NETWORK_PRECHECK_FAILED",
-                    "provider endpoint unreachable",
-                )
+                login_code = "IMPORT_FAILED"
+                login_message = _exception_class(exc)
+                raise _SdkCaptureFailure(login_code, login_message) from exc
             try:
                 login_attempted = True
                 login = _quiet_sdk_call(bs.login)
                 login_code = str(login.error_code)
                 login_message = _safe_message(login.error_msg)
             except Exception as exc:
-                raise _SdkCaptureFailure("LOGIN_EXCEPTION", _exception_class(exc)) from exc
+                login_code = "LOGIN_EXCEPTION"
+                login_message = _exception_class(exc)
+                raise _SdkCaptureFailure(login_code, login_message) from exc
             if login_code != "0":
                 result_code = "LOGIN_FAILED"
                 result_message = "login did not succeed"
@@ -330,17 +410,24 @@ class BaoStockReferenceProvider:
         }
 
 
-def _baostock_tcp_reachable(timeout_seconds: float = 2.0) -> bool:
-    """Bound the known BaoStock SDK connect failure before entering its unbounded socket path."""
+def _worker_cancellation(error: BaseException) -> BaseException | None:
+    """A cleanup failure in the worker's finally block can mask its cancellation."""
+    from astock.research.process_worker import WorkerCancelledError
 
-    try:
-        constants = importlib.import_module("baostock.common.contants")
-        host = str(constants.BAOSTOCK_SERVER_IP)
-        port = int(constants.BAOSTOCK_SERVER_PORT)
-        with socket.create_connection((host, port), timeout=timeout_seconds):
-            return True
-    except (AttributeError, OSError, TypeError, ValueError):
-        return False
+    pending = [error]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if not isinstance(current, Exception) or isinstance(current, WorkerCancelledError):
+            return current
+        if current.__context__ is not None:
+            pending.append(current.__context__)
+        if current.__cause__ is not None:
+            pending.append(current.__cause__)
+    return None
 
 
 def _quiet_sdk_call(action: Callable[[], Any]) -> Any:
@@ -413,6 +500,9 @@ def _failure_envelope(
     request: dict[str, str],
     started: datetime,
     code: str,
+    *,
+    result_code: str = "NOT_RUN",
+    result_message: str = "query was not run",
 ) -> dict[str, Any]:
     finished = datetime.now(UTC)
     return {
@@ -424,9 +514,10 @@ def _failure_envelope(
         "request_started_at": started.isoformat(),
         "request_finished_at": finished.isoformat(),
         "login_error_code": code,
-        "login_error_message": "provider session unavailable",
-        "result_error_code": "NOT_RUN",
-        "result_error_message": "query was not run",
+        "login_error_message": "worker did not return login status" if code == "UNKNOWN"
+        else "provider session unavailable",
+        "result_error_code": result_code,
+        "result_error_message": result_message,
         "fields": [],
         "rows": [],
         "row_contexts": [],

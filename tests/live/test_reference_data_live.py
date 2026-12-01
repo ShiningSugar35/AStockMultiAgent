@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from datetime import date, datetime, timedelta
+from importlib.metadata import version
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -27,7 +28,7 @@ def state_and_objects(tmp_path: Path) -> tuple[StateStore, ObjectStore]:
     return state, ObjectStore(tmp_path / "objects")
 
 
-def test_baostock_089_master_calendar_and_unadjusted_daily_live(
+def test_baostock_master_calendar_and_unadjusted_daily_live(
     state_and_objects: tuple[StateStore, ObjectStore],
 ) -> None:
     state, objects = state_and_objects
@@ -56,7 +57,7 @@ def test_baostock_089_master_calendar_and_unadjusted_daily_live(
         live=True,
     )
 
-    assert master.sdk_version == "0.8.9"
+    assert {item.sdk_version for item in (master, calendar, daily)} == {version("baostock")}
     assert master.complete and master.rows
     assert calendar.complete and calendar.rows
     assert daily.complete

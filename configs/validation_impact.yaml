@@ -185,6 +185,7 @@ rules:
     changed: ['*.md', 'docs/*', '.agents/*', 'planning/*', '.gitignore', 'third_party/audits/quant-method-comparison-v1.json']
     tests:
       - tests/unit/test_document_governance.py
+      - tests/unit/test_original_instruction_contract.py
       - tests/unit/test_workflow_docs.py
       - tests/unit/test_repo_skills.py
       - tests/unit/test_company_research_continuation_docs.py

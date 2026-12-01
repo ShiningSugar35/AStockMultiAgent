@@ -21,7 +21,7 @@
   "completeness_ceiling": "NOT_APPLICABLE",
   "controlled_live_validation": "FAIL",
   "evidence_object_hashes": [
-    "a056841f8d4f030a33cc2eff5306b62c5a5b3f9c586861e1beabc80e6070fb7b"
+    "2ed8eeef7ebd4f19f607b40b4c3a635d4deb01d888d5075a75fd52e1e36625ef"
   ],
   "expires_at": "2026-12-20T10:48:00Z",
   "reason_codes": [
@@ -29,8 +29,8 @@
     "VISUAL_LATENCY_AND_FAILURE_BEHAVIOR_NOT_VALIDATED"
   ],
   "recorded_validation": "PASS",
-  "report_id": "8185ed3b7b49648073cb6f2fcbc99e05c0312dedd01916101f4356fbf52e5848",
+  "report_id": "e87388f8996f0d1f4cf834db57a8042f1b9fd92a5fa97ef74c2e561e1bc941e8",
   "requested_stage": "SHADOW",
   "source_class_ceiling": "UNKNOWN",
-  "valid_from": "2026-11-30T07:07:41Z"
+  "valid_from": "2026-12-01T03:46:57.455281Z"
 }

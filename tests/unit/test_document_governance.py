@@ -51,7 +51,7 @@ def test_document_governance_index_and_adr_lifecycle_are_present() -> None:
 
 
 def _active_plan_sections(plan: str) -> dict[str, tuple[str, str]]:
-    matches = list(re.finditer(r"^#{2,3} (WP-\d{2})：([^\n]+)\n", plan, re.MULTILINE))
+    matches = list(re.finditer(r"^#{2,3} (WP-\d+)：([^\n]+)\n", plan, re.MULTILINE))
     result: dict[str, tuple[str, str]] = {}
     for index, match in enumerate(matches):
         assert match[1] not in result, "duplicate work-package heading"
@@ -95,7 +95,7 @@ def test_machine_work_package_manifest_matches_the_human_plan() -> None:
         assert item["priority"] in {"P0", "P1"}
         assert f"owner lane：{item['owner_lane']}" in body
         dependencies = re.search(r"依赖：([^｜\n]+)", body)
-        assert (re.findall(r"WP-\d{2}", dependencies[1]) if dependencies else []) == item[
+        assert (re.findall(r"WP-\d+", dependencies[1]) if dependencies else []) == item[
             "depends_on"
         ]
         for dependency in item["depends_on"]:

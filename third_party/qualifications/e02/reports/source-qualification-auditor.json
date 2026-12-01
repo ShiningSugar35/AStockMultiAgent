@@ -21,15 +21,15 @@
   "completeness_ceiling": "NOT_APPLICABLE",
   "controlled_live_validation": "FAIL",
   "evidence_object_hashes": [
-    "4cf8f5da7d94cb77990f7f717dd54f84dc157c9d4c3ce049473c028fdafb8da0"
+    "e962ca444521e0133d7289de043a0ada75733a99793643135ffc847f9596fbe6"
   ],
   "expires_at": "2026-12-20T10:48:00Z",
   "reason_codes": [
     "CONTROLLED_LIVE_SKILL_EXECUTION_NOT_FROZEN"
   ],
   "recorded_validation": "PASS",
-  "report_id": "3a4708e1e14b595e6053d5ae2a55162c9047b37ab590c0e462f5597a768e13bf",
+  "report_id": "fd9665d184f7ee16a0be34d282b4e9ef1199ed19e301eadf19bf8b86679a8334",
   "requested_stage": "PRODUCTION_BACKUP",
   "source_class_ceiling": "UNKNOWN",
-  "valid_from": "2026-11-30T07:07:41Z"
+  "valid_from": "2026-12-01T03:46:57.455281Z"
 }

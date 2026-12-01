@@ -21,7 +21,7 @@
   },
   "completeness_ceiling": "NOT_APPLICABLE",
   "controlled_live_validation": "FAIL",
-  "created_at": "2026-11-30T07:07:41Z",
+  "created_at": "2026-12-01T03:46:57.455281Z",
   "evidence_version": "e02-qualification-evidence-v1",
   "expires_at": "2026-12-20T10:48:00Z",
   "reason_codes": [
@@ -39,20 +39,20 @@
       "source_ref": "repo:.agents/skills/source-qualification-auditor/SKILL.md"
     },
     {
-      "assertion": "This project-owned governance Skill adds no runtime dependency. The current project metadata includes the separately reviewed development-only Import Linter architecture check.",
-      "observed_at": "2026-11-21T14:23:52Z",
-      "sha256": "b1c5a10e618b6adad85db04a0dae45826935490f6aedbe4d92190a83b516edce",
+      "assertion": "The project manifest pins BaoStock 0.9.4 for the market-reference provider. This repository Skill adds no dedicated runtime dependency.",
+      "observed_at": "2026-12-01T03:32:19.795625Z",
+      "sha256": "453c04fd1a0821926b7df89bc86bd7825bb32c47250f2b661a1364590e6d46d8",
       "source_ref": "repo:pyproject.toml"
     },
     {
-      "assertion": "This governance Skill adds no dedicated runtime dependency. The current lock binds the development-only Import Linter and Grimp additions; this refreshed source fingerprint does not assert a new validation result.",
-      "observed_at": "2026-11-21T14:23:52Z",
-      "sha256": "6f13b8341608ff7be7a3b5cd00916231c46d91b8c94fbfa0052106d0caf81946",
+      "assertion": "The project lock resolves BaoStock 0.9.4 for the market-reference provider. This repository Skill adds no dedicated runtime dependency.",
+      "observed_at": "2026-12-01T03:32:19.795625Z",
+      "sha256": "33e15c2fc589c7c9f989e0b2f8ee037dcd6cd98cc02632cbffb16406478b10e4",
       "source_ref": "repo:uv.lock"
     },
     {
-      "assertion": "Current repository contract fingerprint after the parser retirement. Existing qualification outcomes and expiry are carried forward.",
-      "observed_at": "2026-11-30T07:07:41Z",
+      "assertion": "The recorded E-02 contracts ran on the frozen dependency tree. The preceding SHADOW qualification took effect on 2026-11-30T07:07:41Z. Its controlled-live findings and expiry are carried forward.",
+      "observed_at": "2026-12-01T03:32:19.795625Z",
       "sha256": "65fce1df33e36a481120b1bf4929aa2a6ab4e4910488a34c59b9919fe24c4b2b",
       "source_ref": "contract:tests/unit/test_e02_external_qualification.py"
     },
@@ -60,7 +60,13 @@
       "assertion": "No actual controlled-live Skill task input, command/output trace and immutable result bundle has been frozen; production-backup admission is therefore prohibited.",
       "observed_at": "2026-09-02T06:16:28Z",
       "source_ref": "gap:source-qualification-auditor-controlled-live"
+    },
+    {
+      "assertion": "Four recorded cases passed on the frozen source tree: auditor exit and fallback, positive/negative/conflicting Skill routes, uninstall, and governance permissions. JUnit recorded four cases with zero failures, errors or skips. The quality runner and child exited zero, and the owned worker was reaped.",
+      "observed_at": "2026-12-01T03:32:19.795625Z",
+      "sha256": "ab1c99df4083cbfbbbb2741cd5b82f080a3db375b7726e6ab11cd1ce3c69f245",
+      "source_ref": "quality-run:.ai-bridge/quality-runs/20261201T033205Z-a215a34d/result.json"
     }
   ],
-  "valid_from": "2026-11-30T07:07:41Z"
+  "valid_from": "2026-12-01T03:46:57.455281Z"
 }

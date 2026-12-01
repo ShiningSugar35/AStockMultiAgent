@@ -44,6 +44,7 @@ def test_dual_provider_recent_5m_contract(
     instrument_type: InstrumentType,
     tmp_path: Path,
     state,
+    subtests: pytest.Subtests,
 ) -> None:
     now = datetime.now(SHANGHAI)
     request = BarRequest(
@@ -55,11 +56,19 @@ def test_dual_provider_recent_5m_contract(
         adjustment_mode=AdjustmentMode.NONE,
     )
     objects = ObjectStore(tmp_path / "objects")
-    east = EastMoney5mProvider(objects, state).fetch_bars(request)
-    sina = Sina5mProvider(objects, state).fetch_bars(request)
-    assert validate_batch(east).quality_status is not QualityStatus.FAIL
-    assert validate_batch(sina).quality_status is not QualityStatus.FAIL
-    report = cross_validate_batches(east, sina)
+    batches = []
+    for provider_type in (EastMoney5mProvider, Sina5mProvider):
+        with subtests.test(provider=provider_type.provider_id):
+            provider = provider_type(objects, state)
+            try:
+                batch = provider.fetch_bars(request)
+            finally:
+                provider.client.close()
+            assert validate_batch(batch).quality_status is not QualityStatus.FAIL
+            batches.append(batch)
+    if len(batches) != 2:
+        return  # The failed source subtest records the failure. Both are needed to compare.
+    report = cross_validate_batches(batches[0], batches[1])
     assert report.quality_status is not QualityStatus.FAIL
     coverage_ratio = report.cross_source_diffs["coverage_ratio"]
     assert isinstance(coverage_ratio, float)

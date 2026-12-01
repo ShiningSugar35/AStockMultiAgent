@@ -16,4 +16,52 @@ rules:
   dependency_ids_must_exist: true
   markdown_consistency_check_required: true
 
-work_packages: []
+work_packages:
+
+  - id: WP-101
+    order: 1
+    title: 价格与预期差的经济准入闭环
+    status: PLANNED
+    priority: P0
+    owner_lane: valuation_basis
+    depends_on: []
+
+  - id: WP-103
+    order: 2
+    title: 可解释的多窗口风险估计
+    status: PLANNED
+    priority: P0
+    owner_lane: risk_history
+    depends_on: []
+
+  - id: WP-104
+    order: 3
+    title: 全额投资约束下的离散组合选择
+    status: PLANNED
+    priority: P0
+    owner_lane: portfolio_selection
+    depends_on: [WP-101, WP-103]
+
+  - id: WP-102
+    order: 4
+    title: 可证伪论题与持续监控闭环
+    status: PLANNED
+    priority: P0
+    owner_lane: thesis_monitor
+    depends_on: [WP-101]
+
+  - id: WP-105
+    order: 5
+    title: 研究论证传递与可核验投资者表达
+    status: PLANNED
+    priority: P0
+    owner_lane: research_presentation
+    depends_on: [WP-101, WP-102, WP-103, WP-104]
+
+  - id: WP-106
+    order: 6
+    title: 公开来源故障记账与维护诊断
+    status: PLANNED
+    priority: P1
+    owner_lane: source_recovery
+    depends_on: []

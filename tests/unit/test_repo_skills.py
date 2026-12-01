@@ -269,8 +269,8 @@ def test_agent_observability_and_tech_scout_commands_are_discoverable() -> None:
         "market-canonical-gc",
     } <= command_names
     scout = (SKILLS_ROOT / "research-tech-scout" / "SKILL.md").read_text(encoding="utf-8")
-    assert "ADAPT_PATTERN" in scout
-    assert "SHADOW_EXPERIMENT" in scout
+    assert "Decide `ADOPT` or `REJECT`" in scout
+    assert "Do not create development WATCH/observation lists" in scout
     assert "GitHub" in scout
     assert "social" in scout.lower()
 

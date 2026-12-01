@@ -17,6 +17,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
+from astock.core.validation_fingerprint import validation_fingerprint
 from astock.research.process_worker import (
     KillableResearchWorker,
     WorkerCancelledError,
@@ -33,55 +34,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def fingerprint(input_files: list[str] | None = None) -> str:
-    digest = hashlib.sha256()
-    if input_files is not None:
-        for relative in sorted(set(input_files)):
-            path = ROOT / relative
-            if not path.resolve().is_relative_to(ROOT.resolve()):
-                raise ValueError("validation input escaped the project")
-            digest.update(relative.encode("utf-8"))
-            digest.update(
-                hashlib.sha256(path.read_bytes()).digest() if path.is_file() else b"MISSING"
-            )
-        return digest.hexdigest()
-    files = set(ROOT.glob("*.md")) | {
-        ROOT / "pyproject.toml",
-        ROOT / "uv.lock",
-        ROOT / "conftest.py",
-        ROOT / "pytest.ini",
-        ROOT / "setup.cfg",
-        ROOT / "tox.ini",
-        ROOT / ".gitignore",
-        ROOT / ".gitattributes",
-        ROOT / ".pre-commit-config.yaml",
-    }
-    for directory in (
-        "src",
-        "tests",
-        "configs",
-        "migrations",
-        "planning",
-        "docs",
-        "scripts",
-        ".agents",
-        ".github",
-        "integrations",
-        "skills",
-        # Active audit manifests bind runtime source files and affect validation.
-        # Hash that small metadata tree, not vendor code or runtime/object data.
-        "third_party/audits",
-        "third_party/qualifications",
-    ):
-        for path in (ROOT / directory).rglob("*"):
-            if any(part in {"__pycache__", ".pytest_cache", ".ruff_cache"} for part in path.parts):
-                continue
-            if path.is_file() and path.suffix not in {".pyc", ".pyo"}:
-                files.add(path)
-    for path in sorted(files):
-        if path.is_file():
-            digest.update(path.relative_to(ROOT).as_posix().encode("utf-8"))
-            digest.update(hashlib.sha256(path.read_bytes()).digest())
-    return digest.hexdigest()
+    return validation_fingerprint(ROOT, input_files)
 
 
 def planned_pytest_targets(arguments: list[str], planned_tests: list[str]) -> list[str]:
@@ -255,6 +208,13 @@ def _type_interpreter(tool: str, type_environment: str) -> str:
     return str(interpreter.resolve())
 
 
+def quality_input_scope(root: Path, selected_tests: list[str], *, repair: bool) -> dict[str, Any]:
+    # Repair nodes load the candidate parser and pytest plugin dynamically.
+    if repair or not selected_tests:
+        return {"scope": "FULL_WORKSPACE", "files": None}
+    return validation_input_closure(root, selected_tests)
+
+
 def run_quality(
     tool: str,
     arguments: list[str],
@@ -263,6 +223,7 @@ def run_quality(
     max_output_bytes: int,
     type_environment: str = "main",
     validation_plan: str | None = None,
+    repair_proposal: str | None = None,
 ) -> int:
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0 or max_output_bytes <= 0:
         raise ValueError("quality time and output budgets must be positive and finite")
@@ -285,9 +246,7 @@ def run_quality(
         selected_tests = planned_pytest_targets(arguments, plan["tests"])
 
     def current_inputs() -> dict[str, Any]:
-        if not selected_tests:
-            return {"scope": "FULL_WORKSPACE", "files": None}
-        return validation_input_closure(ROOT, selected_tests)
+        return quality_input_scope(ROOT, selected_tests, repair=repair_proposal is not None)
 
     def current_fingerprint(inputs: dict[str, Any]) -> str:
         return (
@@ -295,6 +254,19 @@ def run_quality(
             if inputs["scope"] == "DEPENDENCY_CLOSURE"
             else fingerprint()
         )
+
+    repair = None
+    if repair_proposal is not None:
+        from astock.schemas.adaptation import SchemaRepairProposal
+
+        path = (ROOT / repair_proposal).resolve()
+        if tool != "pytest" or not path.is_relative_to(ROOT) or path_has_redirect(ROOT, path):
+            raise ValueError("repair contract requires a project-local proposal and pytest")
+        repair = SchemaRepairProposal.model_validate_json(path.read_bytes())
+        if set(arguments) != set(repair.contract_test_ids) or len(arguments) != len(set(arguments)):
+            raise ValueError("repair contract requires exactly the declared pytest nodes")
+        arguments = [*arguments, "-p", "scripts.repair_contract_pytest",
+                     "--repair-proposal", str(path)]
 
     type_interpreter = _type_interpreter(tool, type_environment)
     run_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
@@ -455,6 +427,13 @@ def run_quality(
                 failure_reason="OUTPUT_READ_ERROR",
                 error_type=type(exc).__name__,
             )
+        if repair is not None:
+            from astock.core.hashing import content_hash
+
+            result["repair_candidate_hash"] = content_hash(repair.model_dump(mode="json"))
+            junit = directory / "junit.xml"
+            if junit.is_file():
+                result["junit_sha256"] = hashlib.sha256(junit.read_bytes()).hexdigest()
         result["output_sha256"] = hashlib.sha256(raw_output).hexdigest()
         result["output_bytes_retained"] = len(raw_output)
         result.setdefault("output_bytes_observed", None)
@@ -522,6 +501,7 @@ def main() -> int:
     parser.add_argument(
         "--validation-plan", help="Generated plan; unknown reads remain full scope."
     )
+    parser.add_argument("--repair-proposal", help="Bind a schema repair to exact pytest nodes")
     parser.add_argument("tool", choices=("pytest", "ruff", "pyright", "python", "imports"))
     parser.add_argument("arguments", nargs=argparse.REMAINDER)
     args = parser.parse_args()
@@ -541,6 +521,8 @@ def main() -> int:
         kwargs: dict[str, Any] = {}
         if args.validation_plan is not None:
             kwargs["validation_plan"] = args.validation_plan
+        if args.repair_proposal is not None:
+            kwargs["repair_proposal"] = args.repair_proposal
         return run_quality(
             args.tool,
             arguments,

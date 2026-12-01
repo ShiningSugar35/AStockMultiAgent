@@ -249,3 +249,9 @@ Seed snapshot 同样先做 market/prefix/code/name 边界与明显截断 floor�
 - Provider probe health 只接受 pointer → event → artifact → object → typed report 全链校验通过的结果；任一层损坏或身份矛盾均 fail closed。
 - 真实 5m smoke 中 EastMoney 请求实际发出后为 `UNAVAILABLE / NETWORK`，Sina 为 `HEALTHY`。真实 `sync-5m` 由 Sina fallback 返回 48 bars，但因仅单源而 `canonical_updated=false`，保留旧的双源验证 canonical；这证明 resilience 正确，不证明 EastMoney 已连通。
 - 本节增强已随 `external-dependency-resilience-v1.md` 的 v0.1.0 完成独立远端 tag/GitHub Release 门；Release target 为 `c764e842d3eb1922bc206b7f3cffdd9759c8f1cc`，Provider Resilience 的历史实现提交 `ed0c970` 不改写。
+
+## D1 公开源健康记账与实测取证（2026-12-01）
+
+日线同步按 `(provider_id, capability)` 记账。结算交易日实际返回空行、部分行、上游异常或缺少应有交易日时，报告保留原始状态、失败原因、快照和诊断阶段。主备两条路径各自记其实际调用，同一路径内一次失败只累计一次。交易所日历确认休市、证据确认停牌、同一证券身份确认上市前的日期采用合法空结果语义。交易日状态缺证据时保留缺口。进程取消、工作进程时限和本地租约竞争指向本地资源，不能据此给公开源追加失败。
+
+本次可复核记录位于 `.ai-bridge/wp106-source-substage-comparison.json`。三个场景使用同一已结算上交所证券交易日和隔离的状态库、对象库及 Parquet 目录，依次调用 `MarketReferenceService.sync_daily(..., live=True)`。冷启动首次填充隔离缓存，热启动重复同一输入。首源故障场景将第一次适用的日线路由标成 `FAULT_INJECTION`，其余路由按真实服务运行。要分别查看每次原生同步返回状态、确实发生的路由与传输、明确的缓存命中和可复核快照。内容哈希相同仅能证明相同字节，是否免去传输取决于发送和缓存的实测记录。

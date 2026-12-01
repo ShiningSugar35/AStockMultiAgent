@@ -352,6 +352,12 @@ FCFF 仍由 Python 复算：`EBIT × (1 − tax) + D&A − capex − Δworking_c
 
 `driver_sensitivity_requests` 在同一冻结基础情景中改变一个经营输入，重新计算受影响期间的经营图及每股价值。逆向求解使用有界网格与括区间，区分无括区间、多括区间、边界值和平坦不可识别；数值解仅说明被检查区间的局部情况，不证明全局唯一。没有市场价格锚时仍能给敏感性，但不给市场隐含结论。下一验证事件、反向情景与失效信号继续通过原 DecisionContext/Catalyst/持仓复核记录，不另造观点引擎或赋予模型概率配权权限。
 
+当前新增资本的定性准入由 `committee-rules-v4` 核验。估值角色以最近已收盘的同证券报价和已注册输入计算 `PricePressureAnchor`。历史倍数比较使用该证券此前的正值有效样本；同业比较使用注册行业同业组在同一交易日的可比口径。条件价等于当前价格乘以参照倍数与当前倍数之比，假设每股分母保持不变。样本、剔除数、原始来源和股数口径随估值保存。历史中位数只定义一个倍数情景。使用模型压力情景时应绑定已有预测估值。
+
+独立 Bear 指出具体锚点的经济假设和价格变化幅度。Committee 的 `PriceAdmissionReasoning` 绑定该攻击，说明当前价格要求、采纳或驳回反证的理由及何时重估。缺少该论证的定性新增资本提案降为观察。已冻结的旧规则仍按原版本回放。经营监控条件可以作为新版本登记在同一公司的决策上下文，保留来源对象和前版上下文。
+
+年度 FCFF 采用 WACC 折现。有可核终值投入资本回报率时，稳定期的再投资率取永续增长率与投入资本回报率之比，下一期 FCFF 由正常化税后经营利润扣除该再投资额。同一假设进入敏感性和反向求解。
+
 ### 前提修订与成熟评价
 
 `research-forecast-revision-impact` 是只读影响分析；`research-forecast-invalidate` 是显式前提失效动作。后者沿注册输入 hash 和现有公司检查点仅将受影响的当前 Forecast、Valuation、FundamentalModelBundle、DecisionContext 标记 SUPERSEDED。旧对象不改写，历史 audit 仍可读取；新研究不能重用已失效输入，无关的 Industry/Company/DriverTree 继续复用。输出同时给出现有 HoldingReview 所需的 changed_claim_ids / invalidated_evidence_ids，不新增依赖数据库或后台调度器。

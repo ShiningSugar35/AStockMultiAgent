@@ -806,7 +806,13 @@ def test_default_model_portfolio_is_explicit_and_does_not_ask_for_missing_constr
     assert contract.portfolio_assumptions.target_annual_return_source is None
     assert contract.portfolio_assumptions.capital_source.value == "DEFAULT"
     assert contract.requested_count is None
-    assert contract.portfolio_assumptions.risk_profile == "MEDIUM"
+    assert contract.portfolio_assumptions.risk_profile is None
+    assert "risk_profile" not in contract.portfolio_assumptions.user_constraints
+    low_risk = _request("推荐现在可以买的股票", request_id="user-risk-low").model_copy(update={
+        "metadata": {"portfolio_assumptions": {"risk_profile": "LOW"}},
+    })
+    explicit = service.request_contract(low_risk).portfolio_assumptions
+    assert explicit.risk_profile == explicit.user_constraints["risk_profile"] == "LOW"
     assert (
         contract.portfolio_assumptions.horizon_min_months,
         contract.portfolio_assumptions.horizon_max_months,
@@ -1038,12 +1044,30 @@ def test_same_factor_concentration_blocks_nominally_diversified_portfolio() -> N
         candidate_count=5,
         dominant_exposure="HIGH_BETA",
     )
-    assert any(
-        reason.startswith("DOMINANT_FACTOR_CONCENTRATION:HIGH_BETA")
-        for reason in receipt.portfolio.constraint_violations
+    cap = Decimal("0.65")
+    candidates = {item.instrument_id: item for item in receipt.candidate_rankings}
+    assert all("HIGH_BETA" in item.factor_snapshot.dominant_exposures
+               for item in candidates.values())
+    first, second = sorted(candidates)[:2]
+    # Neither holding alone breaches the cap. Their common factor must be combined.
+    assert service._selection_feasible(
+        {first: Decimal("0.32"), second: Decimal("0.33")}, candidates, cap, Decimal(1), True, {},
     )
-    assert receipt.risk_audit.status == FullResearchNodeStatus.FAIL
-    assert receipt.publication.status == "BLOCKED"
+    assert not service._selection_feasible(
+        {first: Decimal("0.33"), second: Decimal("0.33")}, candidates, cap, Decimal(1), True, {},
+    )
+    portfolio = receipt.portfolio
+    if portfolio.positions:
+        common_weight = sum(p.reference_price * p.target_shares for p in portfolio.positions)
+        assert common_weight / portfolio.capital <= cap
+        assert portfolio.allocation_audit["status"] == "BEST_VERIFIED_FEASIBLE_FOUND"
+        assert receipt.risk_audit.factor_constraint_pass
+        assert "DOMINANT_FACTOR_CONCENTRATION:HIGH_BETA" not in portfolio.constraint_violations
+    else:
+        assert portfolio.allocation_audit["status"] == "NO_VERIFIED_SOLUTION_IN_SEARCH"
+        assert "ALLOCATION_SEARCH_REQUIRES_CONTINUATION" in portfolio.constraint_violations
+        assert receipt.risk_audit.status == FullResearchNodeStatus.FAIL
+        assert receipt.publication.status == "BLOCKED"
 
 
 def test_valuation_requires_multi_model_and_bear_base_bull_distribution() -> None:
@@ -1163,7 +1187,7 @@ def test_missing_factor_dimension_cannot_be_zero_filled_or_remain_buy_eligible()
         created_at=NOW,
     )
     with pytest.raises(ValueError, match="lacks required factor exposure"):
-        service._portfolio_factor_exposures((position,), (rejected,))
+        service._portfolio_factor_exposures((position,), (rejected,), Decimal("100000"))
 
 
 def test_formal_candidate_requires_real_history_metrics_growth_and_peer_coverage() -> None:
@@ -1302,13 +1326,26 @@ def test_ranked_replacements_and_dynamic_capital_cover_all_in_costs() -> None:
     })
     values[0] = pricey
     candidates[1] = candidates[1].model_copy(update={"expected_return": Decimal("-0.01")})
-    for text, expected in [
-        ("本金5万，推荐2只股票", codes[2:]),
-        ("本金50万，推荐2只股票", [codes[0], codes[2]]),
+    for text, expensive_affordable in [
+        ("本金5万，推荐2只股票", False), ("本金50万，推荐2只股票", True),
     ]:
         contract = service.request_contract(_request(text))
         result = service.build_portfolio(contract, candidates, values)
-        assert [p.instrument_id for p in result.positions] == expected
+        assert [p.instrument_id for p in result.positions] == codes[2:]
+        audit = result.allocation_audit
+        assert audit["reference_count"] == 2
+        with_expensive = audit["security_comparisons"][codes[0]]["with"]
+        if expensive_affordable:
+            assert with_expensive is not None
+            alternative = audit["alternatives"][with_expensive]
+            winner = audit["alternatives"][audit["selected_index"]]
+            assert codes[0] in alternative["quantities"]
+            assert (
+                winner["distance"] + audit["absolute_distance_tolerance"] < alternative["distance"]
+            )
+        else:
+            assert with_expensive is None
+            assert pricey.current_price * 100 > result.capital
         assert all(p.target_shares % 100 == 0 for p in result.positions)
         assert result.allocation_exclusions[codes[1]] == "NONPOSITIVE_NET_EXPECTATION"
         cash_used = sum(
@@ -1430,17 +1467,12 @@ def test_fully_funded_basket_cannot_buy_an_additional_unit(
         assert next_cost > position.target_amount + receipt.portfolio.cash
     spent = sum(p.target_amount for p in receipt.portfolio.positions)
     assert spent + receipt.portfolio.cash == principal
-    assert any(
-        p.sizing is not None
-        and p.sizing.budget_before_rounding >= p.target_amount + receipt.portfolio.cash
-        for p in receipt.portfolio.positions
-    )
+    for position in receipt.portfolio.positions:
+        assert position.sizing is not None
+        expected_budget = Decimal(principal) if candidate_count == 1 else position.target_amount
+        assert position.sizing.budget_before_rounding == expected_budget
     if principal == 100000 and candidate_count == 3:
-        # No second-pass share increase is affordable, but its attempted budget is frozen.
         assert {p.target_shares for p in receipt.portfolio.positions} == {3300}
-        assert all(p.sizing is not None and p.sizing.budget_before_rounding == (
-            p.target_amount + receipt.portfolio.cash
-        ) for p in receipt.portfolio.positions)
 
 
 def test_full_investment_mode_cannot_relabel_a_restricted_prior_allocation() -> None:
@@ -1449,10 +1481,15 @@ def test_full_investment_mode_cannot_relabel_a_restricted_prior_allocation() -> 
         "metadata": {"portfolio_assumptions": {"max_single_weight": 0.25}},
     })
     receipt = _build_receipt(service, restricted)
-    assert receipt.portfolio.cash > Decimal("75000")
+    position, = receipt.portfolio.positions
+    assert position.reference_price * position.target_shares == Decimal("25000")
+    assert (position.estimated_cost, position.estimated_slippage) == (Decimal("30"), Decimal("20"))
+    assert position.target_amount == Decimal("25050") and receipt.portfolio.cash == Decimal("74950")
     payload = receipt.model_dump()
     payload["request_contract"]["portfolio_assumptions"]["user_constraints"] = {}
-    with pytest.raises(ValueError, match="full-investment allocation differs"):
+    with pytest.raises(
+        ValueError, match="selection audit differs from the current versioned policy",
+    ):
         service.seal_receipt(payload)
 
 
@@ -1468,7 +1505,9 @@ def test_new_receipt_rejects_empty_affordable_bare_symbol_portfolio(tmp_path: Pa
     payload["portfolio"] = empty.model_dump()
     payload["execution_plans"] = ()
     payload["publication"]["instant_trade_parameters_allowed"] = False
-    with pytest.raises(ValueError, match="full-investment allocation differs"):
+    with pytest.raises(
+        ValueError, match="selection roster differs from the complete economic admission",
+    ):
         service.seal_receipt(payload)
 
 
@@ -1504,7 +1543,9 @@ def test_bare_symbol_replay_uses_frozen_markets_for_unfunded_candidates(tmp_path
     payload["execution_plans"] = service.execution_plans(
         NOW, omitted, receipt.valuations, {p.instrument_id: quote for p in omitted.positions},
     )
-    with pytest.raises(ValueError, match="full-investment allocation differs"):
+    with pytest.raises(
+        ValueError, match="selection roster differs from the complete economic admission",
+    ):
         service.seal_receipt(payload)
 
 
@@ -1565,14 +1606,21 @@ def test_registered_legacy_allocation_receipt_still_replays(tmp_path: Path) -> N
     store = InvestorOrchestrationStore(tmp_path / "state.sqlite")
     store.initialize()
     service = FullResearchRecommendationService(store)
+    # The historical 25% authorization included costs before the lot floor.
     restricted = _request("本金10万元，请推荐股票").model_copy(update={
-        "metadata": {"portfolio_assumptions": {"max_single_weight": 0.25}},
+        "metadata": {"portfolio_assumptions": {
+            "max_single_weight": 0.25, "max_total_equity_weight": 0.25,
+        }},
     })
     current = _build_receipt(service, restricted)
     payload = current.model_dump(exclude={"receipt_id", "receipt_hash"})
+    payload["portfolio"].pop("allocation_audit")
+    payload.pop("public_research_narrative")
     positions = {}
     for position in payload["portfolio"]["positions"]:
         position["sizing"].pop("allocation_mode")
+        position["sizing"]["budget_before_rounding"] = Decimal("25000")
+        position["sizing"]["risk_budget_weight"] = Decimal("0.25")
         positions[position["instrument_id"]] = PortfolioPositionPlan.model_validate(position)
     for plan in payload["execution_plans"]:
         plan.pop("entry_ticket_groups", None)
@@ -1592,8 +1640,47 @@ def test_registered_legacy_allocation_receipt_still_replays(tmp_path: Path) -> N
     loaded, replay = service.load_and_replay(legacy.receipt_id)
     position, = loaded.portfolio.positions
     assert position.sizing is not None and position.sizing.allocation_mode is None
-    assert loaded.portfolio.cash > Decimal("75000")
+    assert loaded.public_research_narrative is None
+    assert not loaded.portfolio.allocation_audit
+    assert position.target_shares == 2400 and position.target_amount == Decimal("24048")
+    assert loaded.portfolio.cash == Decimal("75952")
     assert replay["status"] == "PASS"
+
+
+def test_old_single_asset_cost_budget_only_replays_from_registered_bytes(tmp_path: Path) -> None:
+    from astock.investor_orchestration.answer_projection import narrative_from_receipt
+
+    store = InvestorOrchestrationStore(tmp_path / "state.sqlite")
+    store.initialize()
+    service = FullResearchRecommendationService(store)
+    current = _build_receipt(service, _request("本金10万元，请推荐股票"))
+    payload = current.model_dump(exclude={"receipt_id", "receipt_hash"})
+    position, = payload["portfolio"]["positions"]
+    assert position["sizing"]["budget_before_rounding"] > position["target_amount"]
+    position["sizing"]["budget_before_rounding"] = position["target_amount"]
+    historical = RecommendationResearchReceipt.model_validate({**current.model_dump(), **payload})
+    historical_narrative = narrative_from_receipt(
+        historical, state=service.state, objects=service.objects,
+    )
+    assert current.public_research_narrative is not None
+    assert historical_narrative.reasons != current.public_research_narrative.reasons
+    payload["public_research_narrative"] = historical_narrative.model_dump()
+    digest = content_hash(payload)
+    old = RecommendationResearchReceipt.model_validate({
+        **payload, "receipt_id": f"RecommendationResearchReceipt:{digest}", "receipt_hash": digest,
+    })
+    with pytest.raises(ValueError, match="frozen position budget"):
+        service.verify_receipt(old)
+    assert service.state is not None and service.objects is not None
+    obj = service.objects.put_json(old.model_dump(mode="json"))
+    service.state.register_artifact(
+        artifact_id=old.receipt_id, artifact_type="RecommendationResearchReceipt",
+        schema_version=old.schema_version, object_hash=obj.sha256,
+        input_hashes=sorted(set(old.input_artifact_hashes.values())),
+    )
+    assert service.load_and_replay(old.receipt_id)[1]["status"] == "PASS"
+    with pytest.raises(ValueError, match="frozen position budget"):
+        service.seal_receipt(old.model_dump())
 
 
 def test_full_investment_public_projection_explains_residual_without_kelly_discount() -> None:
@@ -1608,11 +1695,15 @@ def test_full_investment_public_projection_explains_residual_without_kelly_disco
     assert "取其25%" not in reasons and "情景凯利仓位" not in reasons
     position, = receipt.portfolio.positions
     assert position.sizing is not None
-    legacy = receipt.model_copy(update={"portfolio": receipt.portfolio.model_copy(update={
-        "positions": (position.model_copy(update={
-            "sizing": position.sizing.model_copy(update={"allocation_mode": None}),
-        }),),
-    })})
+    legacy = receipt.model_copy(update={
+        "public_research_narrative": None,
+        "portfolio": receipt.portfolio.model_copy(update={
+            "allocation_audit": {},
+            "positions": (position.model_copy(update={
+                "sizing": position.sizing.model_copy(update={"allocation_mode": None}),
+            }),),
+        }),
+    })
     old_projection = VerifiedAnswerProjector._full_research_decision(
         cast(Any, SimpleNamespace(outputs={"FULL_RESEARCH_GATE": (legacy,)}))
     )
@@ -1810,13 +1901,25 @@ def test_risk_audit_reprices_only_funded_notional_at_actual_weights(
         for code, market in (markets | {"000300": Market.INDEX}).items()
     }
     reads: list[str] = []
+    comparison_reads: list[str] = []
+    comparing = False
+    native_compare = PortfolioService.compare_feasible_portfolios
 
     def history(_service: Any, symbol: str, _market: Market, **options: Any) -> Any:
         assert options["live"] is False
-        reads.append(symbol)
+        (comparison_reads if comparing else reads).append(symbol)
         return histories[symbol]
 
+    def compare(service: Any, request: Any, weights_by_variant: Any) -> Any:
+        nonlocal comparing
+        comparing = True
+        try:
+            return native_compare(service, request, weights_by_variant)
+        finally:
+            comparing = False
+
     monkeypatch.setattr(PortfolioService, "_history", history)
+    monkeypatch.setattr(PortfolioService, "compare_feasible_portfolios", compare)
     candidates = [_candidate(c, _factor(c), industry_id=c) for c in codes]
     values = [_valuation(c) for c in codes]
     reports = []
@@ -1828,8 +1931,15 @@ def test_risk_audit_reprices_only_funded_notional_at_actual_weights(
         )
         assert len(portfolio.positions) == count
         reads.clear()
+        comparison_reads.clear()
         report = assembler._funded_risk_report(portfolio, seeds, reports, request)
         assert set(reads) == {*(c.instrument_id for c in portfolio.positions), "000300"}
+        # Alternatives include eligible unfunded names, while the final report stays funded-only.
+        assert set(comparison_reads) == {*codes, "000300"}
+        variants = portfolio.allocation_audit["risk_comparisons"]["variants"]
+        assert any(
+            Decimal(str(item["weights"].get("600002", 0))) > 0 for item in variants.values()
+        )
         reports.append(report)
     assert report.metrics is not None
     assert [asset.company_id for asset in report.assets] == ["600001"]

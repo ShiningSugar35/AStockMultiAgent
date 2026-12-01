@@ -60,6 +60,43 @@ def _localized_investor_draft(
     )
 
 
+def _visible_statements(
+    draft: InvestorAnswerDraft, preflight: InvestorSessionPreflightReceipt,
+) -> tuple[str, ...]:
+    return tuple(value for value in (
+        draft.conclusion, *draft.reasons, *draft.risks, *draft.actions,
+        *draft.change_conditions,
+        draft.actual_holding_section if preflight.context.actual.positions else None,
+        draft.paper_holding_section if preflight.context.paper.positions else None,
+    ) if value)
+
+
+def _reviewed_public_draft(
+    draft: InvestorAnswerDraft, preflight: InvestorSessionPreflightReceipt, request_text: str,
+    *, verified_draft: InvestorAnswerDraft | None = None,
+) -> InvestorAnswerDraft | None:
+    source = _visible_statements(draft, preflight)
+    source_text = "\n".join(source)
+    locked = bool(draft.internal_metadata.get("reviewed_claims_hash"))
+    try:
+        edited = _localized_investor_draft(draft, request_text=request_text)
+    except TimeoutError:
+        edited = draft
+    output = _visible_statements(edited, preflight)
+    audit = audit_public_answer(
+        "\n".join(output), source_text=source_text, request_text=request_text,
+    )
+    # A certified portfolio may not lose an issuer, condition or rebuttal to editing.
+    if audit.safe_to_send and (not locked or output == source):
+        return edited
+    reference = _visible_statements(verified_draft, preflight) if verified_draft else ()
+    reference_audit = audit_public_answer(
+        source_text, source_text="\n".join(reference) if reference else None,
+        source_statements=reference or source, request_text=request_text,
+    )
+    return draft if reference_audit.safe_to_send else None
+
+
 class InvestorDecisionAssembler:
     """Read a frozen answer bound to the exact verified decision inputs.
 
@@ -77,6 +114,15 @@ class InvestorDecisionAssembler:
         preflight: InvestorSessionPreflightReceipt,
         coverage: CapabilityCoverageReceipt,
     ) -> InvestorAnswerDraft:
+        draft, _ = self._assemble_with_request(artifact_id, preflight, coverage)
+        return draft
+
+    def _assemble_with_request(
+        self,
+        artifact_id: str,
+        preflight: InvestorSessionPreflightReceipt,
+        coverage: CapabilityCoverageReceipt,
+    ) -> tuple[InvestorAnswerDraft, str]:
         record = self.verifier.state.artifact_record(artifact_id)
         if record is None:
             raise ValueError("answer is not registered")
@@ -93,9 +139,10 @@ class InvestorDecisionAssembler:
         verified_inputs = projector.inputs(preflight, coverage)
         if not set(verified_inputs.input_hashes).issubset(set(inputs)):
             raise ValueError("answer does not bind every verified source object")
-        if projector._derive(verified_inputs) != draft:
+        derived = projector._derive(verified_inputs)
+        if derived != draft:
             raise ValueError("registered answer differs from its verified domain projection")
-        return draft
+        return derived, verified_inputs.request.raw_text
 
 
 class InvestorAnswerGateway:
@@ -230,22 +277,6 @@ class InvestorAnswerGateway:
             draft_artifact_id=artifact_id,
         )
 
-    def _authenticated_inputs(
-        self,
-        preflight: InvestorSessionPreflightReceipt,
-        coverage: CapabilityCoverageReceipt,
-    ) -> bool:
-        if self.verifier is None:
-            return False
-        try:
-            return self.verifier.authenticated_preflight(preflight) and (
-                self.verifier.authenticated_coverage(
-                    preflight.request_id, coverage.receipt_id, coverage.receipt_hash
-                )
-            )
-        except (ValueError, OSError, StorageError):
-            return False
-
     @staticmethod
     def _aware_not_future(value: datetime, now: datetime) -> None:
         if value.tzinfo is None or value.utcoffset() is None or value > now:
@@ -277,16 +308,18 @@ class InvestorAnswerGateway:
             and coverage.outputs_verified
             and not coverage.unresolved_conflicts
             and coverage.preflight_receipt_id == preflight.receipt_id
-            and self._authenticated_inputs(preflight, coverage)
         )
         if (
             content_hash(coverage.model_dump(exclude={"receipt_id", "receipt_hash"}))
             != coverage.receipt_hash
         ):
             verified = False
+        request_text = ""
+        frozen = None
         if verified and draft_artifact_id is not None and self.verifier is not None:
             try:
-                frozen = InvestorDecisionAssembler(self.verifier).assemble(
+                assembler = InvestorDecisionAssembler(self.verifier)
+                frozen, request_text = assembler._assemble_with_request(
                     draft_artifact_id, preflight, coverage
                 )
                 verified = frozen == draft
@@ -300,42 +333,15 @@ class InvestorAnswerGateway:
         if not verified:
             return self._safe_answer(draft, preflight)
 
-        request_text = ""
-        if self.verifier is not None:
-            try:
-                from astock.investor_orchestration.answer_projection import VerifiedAnswerProjector
-
-                request_text = VerifiedAnswerProjector(self.verifier).inputs(
-                    preflight, coverage
-                ).request.raw_text
-            except (ValueError, OSError, StorageError):
-                return self._safe_answer(draft, preflight)
-
-        public_draft = _localized_investor_draft(draft, request_text=request_text)
+        public_draft = _reviewed_public_draft(draft, preflight, request_text, verified_draft=frozen)
+        if public_draft is None:
+            return self._safe_answer(draft, preflight, request_text=request_text)
         actual_section = (
             public_draft.actual_holding_section if preflight.context.actual.positions else None
         )
         paper_section = (
             public_draft.paper_holding_section if preflight.context.paper.positions else None
         )
-        public_parts = [
-            public_draft.conclusion,
-            *public_draft.reasons,
-            *public_draft.risks,
-            *public_draft.actions,
-            *public_draft.change_conditions,
-            actual_section or "",
-            paper_section or "",
-        ]
-        public_text = "\n".join(part for part in public_parts if part)
-        # Domain inputs were authenticated above; editing style is not an
-        # investment research failure. Privacy and internal leakage still fail.
-        audit = audit_public_answer(
-            public_text, source_text=public_text, request_text=request_text,
-        )
-        if not audit.safe_to_send:
-            _LOG.warning("investor output rejected: %s", audit.finding_codes)
-            return self._safe_answer(draft, preflight, request_text=request_text)
         return InvestorAnswer(
             request_id=public_draft.request_id,
             conclusion=public_draft.conclusion,

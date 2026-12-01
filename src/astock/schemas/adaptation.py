@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from enum import StrEnum
 from typing import Literal
+from urllib.parse import urlsplit
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 
 from astock.schemas.base import AStockModel
 from astock.schemas.provider import ProviderHealthStatus
@@ -76,6 +77,25 @@ class ProviderFailureDiagnostic(AStockModel):
     retryable: bool
     health_status: ProviderHealthStatus
     transport_profile: str | None = None
+    observed_stage: Literal["DNS", "TCP", "TLS", "HTTP", "SDK_LOGIN", "BUSINESS",
+                            "SCHEMA", "COVERAGE", "LOCAL", "UNKNOWN"] = Field(
+        default="UNKNOWN", exclude_if=lambda value: value == "UNKNOWN",
+    )
+    observed_endpoint: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    observed_version: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    independence_group: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    snapshot_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @field_validator("observed_endpoint")
+    @classmethod
+    def safe_endpoint(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        endpoint = urlsplit(value)
+        if (not endpoint.scheme or not endpoint.hostname or endpoint.username is not None
+                or endpoint.password is not None or endpoint.query or endpoint.fragment):
+            raise ValueError("diagnostic endpoint must omit credentials and query parameters")
+        return value
 
 
 class ProviderRecoveryProposal(AStockModel):
@@ -104,6 +124,7 @@ class ProviderRecoveryValidation(AStockModel):
     proposal_id: str = Field(min_length=1)
     requested_capability: str = Field(min_length=1)
     allowed_provider_ids: list[str]
+    independence_groups: dict[str, str] = Field(default_factory=dict)
     authority_fallbacks: list[ExternalAuthority]
     rejection_codes: list[str]
     status: AdaptiveProposalStatus
@@ -161,6 +182,7 @@ class SchemaRepairValidation(AStockModel):
     verified_snapshot_ids: list[str]
     verified_official_artifact_ids: list[str]
     verified_contract_test_ids: list[str]
+    contract_test_run_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     rejection_codes: list[str]
     status: AdaptiveProposalStatus
     formal_fact_write_allowed: Literal[False] = False

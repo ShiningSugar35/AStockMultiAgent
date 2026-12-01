@@ -616,6 +616,9 @@ class CapabilityCoverageReceipt(StrictModel):
     preflight_receipt_id: str | None = None
     request_fingerprint: str | None = None
     unresolved_conflicts: tuple[str, ...] = ()
+    registered_input_bindings: dict[str, tuple[tuple[str, str | None], ...]] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     receipt_hash: str
 
 

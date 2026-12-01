@@ -620,11 +620,19 @@ class CapabilityExecutor:
             ).fetchone()
         return stored is not None and CapabilityExecutionPlan.model_validate_json(stored[0]) == plan
 
+    @staticmethod
+    def _input_binding_fields(
+        bindings: dict[str, tuple[tuple[str, str | None], ...]] | None,
+    ) -> dict[str, object]:
+        return {} if bindings is None else {"registered_input_bindings": bindings}
+
     def execute(
         self,
         plan: CapabilityExecutionPlan,
         request: InvestorRequestEnvelope,
         preflight: InvestorSessionPreflightReceipt,
+        *,
+        registered_input_bindings: dict[str, tuple[tuple[str, str | None], ...]] | None = None,
     ) -> CapabilityCoverageReceipt:
         request = InvestorRequestEnvelope.model_validate(request.model_dump())
         plan = CapabilityExecutionPlan.model_validate(plan.model_dump())
@@ -855,6 +863,7 @@ class CapabilityExecutor:
             "request_fingerprint": content_hash(request),
             "unresolved_conflicts": conflicts,
         }
+        body.update(self._input_binding_fields(registered_input_bindings))
         receipt_hash = content_hash(body)
         receipt = CapabilityCoverageReceipt(
             receipt_id=f"coverage-{uuid.uuid5(uuid.NAMESPACE_URL, receipt_hash)}",

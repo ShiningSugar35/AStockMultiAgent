@@ -15,6 +15,7 @@ from typing import Any, TypeVar
 from zoneinfo import ZoneInfo
 
 import httpx
+import pyarrow.parquet as pq
 from pydantic import ValidationError
 
 from astock.core.credentials import credential_is_configured
@@ -23,10 +24,12 @@ from astock.core.errors import AStockError, StorageError
 from astock.core.hashing import canonical_json_bytes, content_hash
 from astock.core.object_store import ObjectStore
 from astock.core.project_root import resolve_project_root
+from astock.core.request_budget import RequestBudgetExhausted
 from astock.core.source_resilience import (
     SourceCircuitBreaker,
     SourceFailureClass,
     classify_source_error,
+    observed_failure_stage,
     scoped_source_capability,
 )
 from astock.core.state import StateStore
@@ -269,7 +272,7 @@ class MarketReferenceService:
         live: bool,
         breaker_scope: str | None = None,
     ) -> None:
-        if not live:
+        if not live or isinstance(error, (RequestBudgetExhausted, StorageError)):
             return
         failure_class = (
             error if isinstance(error, SourceFailureClass) else classify_source_error(error)
@@ -507,7 +510,7 @@ class MarketReferenceService:
                     [],
                     [snapshot.snapshot_id],
                     snapshot.available_to_system_at,
-                    ["BAOSTOCK_INCOMPLETE"],
+                    ["BAOSTOCK_INCOMPLETE", *_bao_daily_evidence(envelope, snapshot)],
                     False,
                 )
             step_suspended: set[date] = set()
@@ -587,6 +590,61 @@ class MarketReferenceService:
                 complete,
             )
         raise ValueError(f"Unsupported daily route operation: {step.operation}")
+
+    def _prelisting_daily(
+        self, symbol: str, market: Market, start: date, end: date,
+    ) -> ReferenceSyncReport | None:
+        scope = f"{market.value}:{symbol}"
+        row = self.state.get_market_reference_release(ReferenceDatasetKind.INSTRUMENT_MASTER, scope)
+        if row is None or _is_legacy_release_row(row):
+            return None
+        manifest = self._verified_manifest(row)
+        if manifest.coverage.record_count != 1 or len(manifest.canonical_files) != 1:
+            return None
+        path = self.parquet.root / manifest.canonical_files[0].path
+        raw = pq.ParquetFile(path).read(columns=["record_json"]).column(0)[0].as_py()
+        identity = InstrumentRecord.model_validate_json(raw)
+        if (identity.instrument_id != scope or not identity.listing_date
+                or end >= identity.listing_date):
+            return None
+        reason = "BEFORE_VERIFIED_LISTING_DATE"
+        return ReferenceSyncReport(
+            schema_version="reference-sync-report-v2", created_at=manifest.available_to_system_at,
+            command="sync-daily",
+            status=ReferenceCoverageStatus.EMPTY,
+            dataset_kind=ReferenceDatasetKind.DAILY_UNADJUSTED,
+            scope_key=scope, provider_id=manifest.provider_id,
+            raw_snapshot_ids=manifest.raw_snapshot_ids,
+            coverage=ReferenceCoverage(
+                created_at=manifest.available_to_system_at,
+                requested_start=start, requested_end=end,
+                record_count=0, status=ReferenceCoverageStatus.EMPTY, reason_codes=[reason],
+            ), reason_codes=[reason],
+        )
+
+    def _daily_snapshot_reasons(self, snapshot_ids: list[str], complete: bool) -> list[str]:
+        if complete:
+            return []
+        return [
+            "D1_RAW:" + snapshot.fetch_status.value
+            for key in snapshot_ids if (snapshot := self.state.get_snapshot(key)) is not None
+        ]
+
+    def _record_daily_outcome(
+        self, provider_id: str, reasons: list[str], observed: set[date],
+        expected: tuple[date, ...] | None, suspended: set[date], *, live: bool,
+    ) -> None:
+        if not live or "D1_STAGE:LOCAL" in reasons:
+            return
+        failure = _daily_failure_class(reasons)
+        if failure is not None:
+            self._source_failure(provider_id, "market.daily_unadjusted", failure, live=True)
+        elif expected is not None and set(expected) <= observed | suspended:
+            self._source_success(provider_id, "market.daily_unadjusted", live=True)
+        elif any(datetime.combine(day, time(15), tzinfo=_SHANGHAI) <= datetime.now(UTC)
+                 for day in set(expected or ()) - observed - suspended):
+            self._source_failure(provider_id, "market.daily_unadjusted",
+                                 SourceFailureClass.COVERAGE_INCOMPLETE, live=True)
 
     def _daily_window_complete(
         self,
@@ -671,6 +729,19 @@ class MarketReferenceService:
             if bars:
                 return bars
         return []
+
+    def _prior_daily_windows(
+        self, route: list[ReferenceRouteStep], observed: dict[str, list[DailyBarObservation]],
+        symbol: str, market: Market, start: date, end: date,
+    ) -> dict[str, list[DailyBarObservation]]:
+        verified = {}
+        for step in route:
+            if step.provider_id in observed:
+                continue
+            bars = self._frozen_daily_window(step.provider_id, symbol, market, start, end)
+            if self._daily_window_complete(bars, market, start, end):
+                verified[step.provider_id] = bars
+        return verified
 
     def _frozen_eastmoney_daily(
         self, symbol: str, market: Market, session: date,
@@ -767,6 +838,7 @@ class MarketReferenceService:
                         validation_available,
                         snapshot.available_to_system_at,
                     )
+                validation_reasons.append("D1_STAGE:" + observed_failure_stage(exc))
                 validation_reasons.append(
                     _ROUTE_FAILURE_CODES.get(
                         step.operation,
@@ -782,7 +854,12 @@ class MarketReferenceService:
                 continue
             validation_snapshots.extend(shadow_snapshots)
             validation_available = max(validation_available, shadow_available)
+            shadow_reasons.extend(self._daily_snapshot_reasons(shadow_snapshots, _shadow_complete))
             validation_reasons.extend(shadow_reasons)
+            self._record_daily_outcome(
+                step.provider_id, shadow_reasons, {bar.session_date for bar in shadow_records},
+                (latest.session_date,), suspended_sessions or set(), live=True,
+            )
             if suspended_sessions is not None and latest.session_date in suspended_sessions:
                 validation_reasons.append("OHLCV_SUSPENSION_CONFLICTED")
                 return True, validation_snapshots, validation_available, validation_reasons
@@ -1482,6 +1559,9 @@ class MarketReferenceService:
                 available_at=snapshot.available_to_system_at, complete=True,
                 reasons=["OFFICIAL_MARKET_CLOSED_NO_PRICE_FILL"],
             )
+        prelisting = self._prelisting_daily(symbol, market, start, end)
+        if prelisting is not None:
+            return prelisting
         route = self._capability_route(
             "market.daily_unadjusted",
             live=live,
@@ -1500,6 +1580,7 @@ class MarketReferenceService:
         observed_by_provider: dict[str, list[DailyBarObservation]] = {}
         attempted_provider_ids: set[str] = set()
         suspended_sessions: set[date] = set()
+        outcomes: list[tuple[str, list[str], set[date]]] = []
         for step_index, step in enumerate(route):
             provider_id = step.provider_id
             attempted_provider_ids.add(provider_id)
@@ -1543,29 +1624,28 @@ class MarketReferenceService:
                         f"{step.operation.upper().replace('-', '_')}_FAILED",
                     )
                 )
+                reasons.append("D1_STAGE:" + observed_failure_stage(exc))
                 self._source_failure(provider_id, "market.daily_unadjusted", exc, live=live)
                 continue
             snapshot_ids.extend(step_snapshots)
             available_at = max(available_at, step_available)
+            step_reasons.extend(self._daily_snapshot_reasons(step_snapshots, step_complete))
             reasons.extend(step_reasons)
+            outcomes.append((provider_id, step_reasons, {bar.session_date for bar in step_records}))
             if not step_records:
                 continue
             observed_by_provider[provider_id] = step_records
             if step_complete:
-                self._source_success(provider_id, "market.daily_unadjusted", live=live)
                 records = step_records
                 complete = True
                 selected_step_index = step_index
                 break
-            self._source_failure(
-                provider_id,
-                "market.daily_unadjusted",
-                SourceFailureClass.COVERAGE_INCOMPLETE,
-                live=live,
-            )
             if best_partial is None:
                 best_partial = (step_index, step, step_records)
 
+        for source, outcome_reasons, observed in outcomes:
+            self._record_daily_outcome(source, outcome_reasons, observed, expected,
+                                       suspended_sessions, live=live)
         if not complete and best_partial is not None:
             selected_step_index, selected_step, records = best_partial
             provider_id = selected_step.provider_id
@@ -1605,17 +1685,13 @@ class MarketReferenceService:
 
         conflicted = False
         if live and complete and records and selected_step_index is not None:
-            for step in route[:selected_step_index]:
-                if step.provider_id in observed_by_provider:
-                    continue
-                frozen_window = self._frozen_daily_window(
-                    step.provider_id, symbol, market, start, end,
-                )
-                if self._daily_window_complete(frozen_window, market, start, end):
-                    observed_by_provider[step.provider_id] = frozen_window
-                    snapshot_ids.append(frozen_window[-1].source_snapshot_id)
-                    available_at = max(available_at, frozen_window[-1].available_to_system_at)
-                    reasons.append("DAILY_SECONDARY_FROZEN_WINDOW_REUSED")
+            for provider, frozen in self._prior_daily_windows(
+                route[:selected_step_index], observed_by_provider, symbol, market, start, end,
+            ).items():
+                observed_by_provider[provider] = frozen
+                snapshot_ids.append(frozen[-1].source_snapshot_id)
+                available_at = max(available_at, frozen[-1].available_to_system_at)
+                reasons.append("DAILY_SECONDARY_FROZEN_WINDOW_REUSED")
             (
                 conflicted,
                 validation_snapshots,
@@ -3282,6 +3358,36 @@ def _parse_baostock_calendar(
         for row in envelope.rows
         if start <= date.fromisoformat(row[fields["calendar_date"]]) <= end
     ]
+
+
+def _bao_daily_evidence(envelope: Any, snapshot: SourceSnapshot) -> list[str]:
+    login, result = envelope.login_error_code, envelope.result_error_code
+    if {login, result} & {"LEASE_LOST", "LEASE_BUSY", "IMPORT_FAILED", "SDK_CLEANUP_UNCONFIRMED",
+                          "SDK_WORKER_FAILED", "CANCELLED"}:
+        stage = "LOCAL"
+    elif result in {"FIELD_DRIFT", "ROW_WIDTH_MISMATCH"}:
+        stage = "SCHEMA"
+    elif login not in {"0", "UNKNOWN", "NOT_RUN"}:
+        stage = "SDK_LOGIN"
+    elif result in {"SDK_TIMEOUT", "QUERY_EXCEPTION"}:
+        stage = "UNKNOWN"
+    elif result not in {"0", "NOT_RUN"}:
+        stage = "BUSINESS"
+    else:
+        stage = "COVERAGE"
+    return ["D1_STAGE:" + stage, "D1_RAW:" + snapshot.fetch_status.value,
+            "D1_SDK_VERSION:" + envelope.sdk_version,
+            "D1_SDK_TIMEOUT" if result == "SDK_TIMEOUT" else "D1_INCOMPLETE_CAPTURE"]
+
+
+def _daily_failure_class(reasons: list[str]) -> SourceFailureClass | None:
+    if "D1_STAGE:SCHEMA" in reasons:
+        return SourceFailureClass.SCHEMA_DRIFT
+    if "D1_RAW:ACCESS_RESTRICTED" in reasons:
+        return SourceFailureClass.AUTH_CONFIG
+    if {"BAOSTOCK_INCOMPLETE", "D1_RAW:FETCH_FAILED", "D1_RAW:PARTIAL"}.intersection(reasons):
+        return SourceFailureClass.COVERAGE_INCOMPLETE
+    return None
 
 
 def _parse_baostock_daily(

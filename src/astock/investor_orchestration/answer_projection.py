@@ -14,6 +14,11 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from astock.core.object_store import ObjectStore
+from astock.core.state import StateStore
+from astock.documents.block_repository import DocumentBlockRepository
+from astock.documents.page_repository import DocumentPageRepository
+from astock.documents.repository import DocumentRepository
 from astock.evidence.repository import EvidenceRepository
 from astock.investor_orchestration.domain_contracts import uses_current_research_evidence
 from astock.investor_orchestration.models import (
@@ -31,17 +36,27 @@ from astock.research.capital_privacy import (
     CapitalDisclosureError,
     requested_personal_detail_categories,
 )
-from astock.research.presentation import audit_public_answer
-from astock.research.public_polish import polish_public_text
+from astock.research.presentation import audit_public_answer, public_research_narrative
+from astock.schemas.committee import DecisionPack
 from astock.schemas.entry_quality import EntryQualityState
+from astock.schemas.evidence import Evidence
 from astock.schemas.external_accounts import ExternalAccountOperationReceipt
 from astock.schemas.full_research import RecommendationResearchReceipt
-from astock.schemas.institutional_research import InstitutionalDecisionContext
+from astock.schemas.institutional_research import (
+    InstitutionalDecisionContext,
+    PriceAdmissionReasoning,
+    ValuationPack,
+)
 from astock.schemas.paper import (
     PaperOperationReport,
     PaperPreparationReceipt,
     PortfolioNAV,
     ReplayExecutionReport,
+)
+from astock.schemas.presentation import (
+    ConclusionStrength,
+    ResearchNarrativeBundle,
+    ResponseTaskType,
 )
 from astock.schemas.research_team import ResearchRoleOutput
 
@@ -83,6 +98,12 @@ def _decimal(value: Decimal | int | float) -> str:
         raise ValueError("public numbers must be finite")
     rendered = format(result.quantize(Decimal("0.01")), "f")
     return rendered.rstrip("0").rstrip(".") if "." in rendered else rendered
+
+
+def _risk_estimate(value: Decimal | None, *, percent: bool = False) -> str:
+    if value is None:
+        return "未能估计"
+    return f"{_decimal(value * 100)}%" if percent else _decimal(value)
 
 
 def _code(value: str) -> str:
@@ -391,6 +412,227 @@ def _position_risks(index: _FullResearchPublicIndex, position: Any) -> list[str]
     return values
 
 
+def _verify_citation_excerpt(item: Evidence, state: StateStore, objects: ObjectStore) -> None:
+    if item.page_id:
+        unit = DocumentPageRepository(state).get_page_by_id(item.page_id)
+    else:
+        unit = DocumentBlockRepository(state).get_block_by_id(item.block_id or "")
+    if unit is None or (unit.document_id, unit.snapshot_id, unit.parser_version) != (
+        item.document_id, item.snapshot_id, item.locator.parser_version,
+    ):
+        raise ValueError("argument evidence does not identify its registered source unit")
+    source = objects.get_bytes(unit.text_object_sha256).decode("utf-8")
+    excerpt = source[item.locator.char_start:item.locator.char_end].encode("utf-8")
+    if not excerpt or objects.get_bytes(item.excerpt_object_sha256) != excerpt:
+        raise ValueError("argument excerpt differs from its exact registered source span")
+
+
+def _claim_citations(
+    code: str, evidence_ids: tuple[str, ...], state: StateStore, objects: ObjectStore,
+) -> list[str]:
+    evidence_repo = EvidenceRepository(state)
+    documents = DocumentRepository(state)
+    citations = []
+    for identifier in evidence_ids:
+        item = evidence_repo.get_evidence(identifier)
+        if item is None or item.fact_status.value in {"UNVERIFIED", "CONFLICTED"}:
+            raise ValueError("frozen argument lacks verified source evidence")
+        doc = documents.get_model(item.document_id)
+        if (doc is None or code not in doc.company_ids
+                or item.excerpt_sha256 != item.excerpt_object_sha256):
+            raise ValueError("argument evidence issuer or excerpt binding mismatch")
+        _verify_citation_excerpt(item, state, objects)
+        where = (f"PDF物理页{item.locator.page_number}" if item.locator.page_number
+                 else f"段落{item.locator.block_index}")
+        sections = "、".join(item.locator.section_path)
+        if sections:
+            where += f"，{sections}"
+        citations.append(
+            f"{code} {doc.publisher}《{doc.title}》，{doc.published_at.date()}，"
+            f"{where} {doc.source_url}"
+        )
+    return list(dict.fromkeys(citations))
+
+
+def _registered_price_judgments(
+    receipt: RecommendationResearchReceipt, state: StateStore, objects: ObjectStore,
+) -> dict[str, tuple[PriceAdmissionReasoning | None, set[str]]]:
+    """Check public claims against independently registered committee and valuation inputs once."""
+    decisions: dict[str, PriceAdmissionReasoning | None] = {}
+    anchors: dict[str, set[str]] = {}
+    for artifact_id, digest in receipt.input_artifact_hashes.items():
+        kind = artifact_id.partition(":")[0]
+        if kind not in {"DecisionPack", "ValuationPack"}:
+            continue
+        record = state.artifact_record(artifact_id)
+        if not record or record["type"] != kind or record["object_hash"] != digest:
+            raise ValueError("public price judgment source is not the frozen registered version")
+        data = objects.get_bytes(digest)
+        if kind == "DecisionPack":
+            decision = DecisionPack.model_validate_json(data)
+            decisions[decision.company_id] = decision.price_reasoning
+        else:
+            valuation = ValuationPack.model_validate_json(data)
+            anchors[valuation.company_id] = {
+                anchor.anchor_id for anchor in valuation.pressure_anchors
+            }
+    return {code: (judgment, anchors.get(code, set())) for code, judgment in decisions.items()}
+
+
+def narrative_from_receipt(
+    receipt: RecommendationResearchReceipt, *, state: StateStore | None = None,
+    objects: ObjectStore | None = None,
+) -> ResearchNarrativeBundle:
+    """Lock one portfolio research text from the frozen role judgments and actual selection."""
+    index = _full_research_index(receipt)
+    positions = {position.instrument_id: position for position in receipt.portfolio.positions}
+    selected = list(positions)
+    headline = (
+        f"本次研究的模型组合配置{len(selected)}只标的："
+        f"{'、'.join(_code(code) for code in selected)}。"
+        if selected else "本次组合没有新增建仓标的。"
+    )
+    reasons: list[str] = []
+    risks: list[str] = []
+    conditions: list[str] = []
+    prices: list[str] = []
+    cites: list[str] = []
+    registered = None
+    if state is not None and objects is not None and any(
+        item.price_reasoning for item in index.narratives.values()
+    ):
+        registered = _registered_price_judgments(receipt, state, objects)
+    for code, narrative in index.narratives.items():
+        reasoning = narrative.price_reasoning
+        if code not in positions and reasoning is None:
+            continue
+        if code in positions:
+            position = positions[code]
+            reasons.append(" ".join(_position_reasons(index, position)))
+            risks.append(" ".join(_position_risks(index, position)))
+        else:
+            label = ("符合研究准入、本次未配置" if index.rankings[code].eligible
+                     else "本次未获新增资本准入")
+            reasons.append(
+                f"{_code(code)}{label}。{_text(narrative.investment_thesis)} "
+                f"{_text(narrative.why_now)}"
+            )
+        if reasoning:
+            if registered is not None:
+                judgment, anchors = registered.get(code, (None, set()))
+                if judgment != reasoning or reasoning.anchor_id not in anchors:
+                    raise ValueError("public claim differs from the frozen committee or valuation")
+            valuation = index.valuations[code]
+            pressure = next(
+                (a for a in valuation.pressure_anchors if a.anchor_id == reasoning.anchor_id), None,
+            )
+            if (pressure is None or pressure.instrument_id.split(":")[-1] != code.split(":")[-1]
+                    or reasoning.attack.challenged_assumption != pressure.assumption
+                    or reasoning.attack.challenged_price_change_ratio
+                    != pressure.price_change_ratio):
+                raise ValueError("frozen narrative response and price assumption do not match")
+            prices.append(f"{_code(code)}价格要求：{reasoning.price_requirement} "
+                          f"条件价格{_decimal(pressure.conditional_price)}元，"
+                          f"相对现价{_decimal(pressure.price_change_ratio * 100)}%。")
+            disposition = "采纳" if reasoning.attack_disposition == "ACCEPT" else "回应并驳回"
+            risks.append(f"{_code(code)}反方：{reasoning.attack.argument} "
+                         f"投委会{disposition}：{reasoning.decision_reason}")
+            conditions.append(f"{_code(code)}重新评估条件：{reasoning.reconsider_if}")
+            if state is not None and objects is not None:
+                cites.extend(_claim_citations(code, reasoning.attack.evidence_ids, state, objects))
+        invalidations = "；".join(map(_text, narrative.thesis_invalidation_conditions))
+        conditions.append(f"{_code(code)}逻辑失效：{invalidations}")
+        for catalyst in narrative.thesis_catalysts:
+            conditions.append(f"{_code(code)}观察{catalyst.catalyst_type}，"
+                              f"窗口{catalyst.expected_from.date()}至{catalyst.expected_to.date()}。"
+                              + " ".join(rule.threshold_basis or rule.kpi_id
+                                         for rule in catalyst.kpi_rules))
+    admitted = {code for code, rank in index.rankings.items() if rank.eligible}
+    unselected = sorted(admitted - set(positions))
+    if unselected:
+        reasons.append("本轮已通过资本准入、组合未选：" + "、".join(map(_code, unselected)) + "。")
+    audit = receipt.portfolio.allocation_audit
+    if audit:
+        reasons.append(f"组合在已审查的{audit['subsets_examined']}个标的组合中比较了资金占用、"
+                       f"离散交易数量和权重偏离；合格候选{audit['eligible_count']}家，当前配置{len(selected)}家。")
+    # Record the review of the actual role/decision inputs, including the bear's polarity,
+    # conditions and the real portfolio selection. Editorial variants never enter this identity.
+    reviewed_claims = {
+        "request": receipt.request_id, "positions": selected, "eligible": sorted(admitted),
+        "judgments": [item.model_dump(mode="json") for item in index.narratives.values()
+                      if item.instrument_id in positions or item.price_reasoning is not None],
+        "prices": [item.model_dump(mode="json") for item in receipt.valuations
+                   if item.instrument_id in positions or item.pressure_anchors],
+        "sources": cites, "selection": audit,
+    }
+    return ResearchNarrativeBundle(
+        reviewed_claims_hash=(content_hash(reviewed_claims) if state and objects else None),
+        subject="A股组合研究", task_type=ResponseTaskType.FULL_RESEARCH_RECOMMENDATION,
+        headline=headline, conclusion_strength=ConclusionStrength.MODERATE,
+        reasons=reasons, valuation_or_odds=prices, risks=risks, change_conditions=conditions,
+        data_as_of=receipt.source_snapshot.captured_at, citations=list(dict.fromkeys(cites)),
+    )
+
+
+def _unfunded_outcomes(receipt: RecommendationResearchReceipt, funded: set[str]) -> list[str]:
+    groups: dict[str, list[str]] = {}
+    for item in receipt.candidate_rankings:
+        if item.instrument_id in funded:
+            continue
+        if item.eligible:
+            status = "已获资本准入，本轮未配置"
+        elif set(item.rejection_reasons) == {"COMMITTEE_WATCH"}:
+            status = "维持观察，本轮未获资本准入"
+        else:
+            status = "本轮未获资本准入"
+        groups.setdefault(status, []).append(_code(item.instrument_id))
+    return [f"{status}：{'、'.join(sorted(codes))}。" for status, codes in groups.items()]
+
+
+def recommendation_brief(receipt: RecommendationResearchReceipt) -> ResearchNarrativeBundle:
+    """Read selected price cases from the sealed bundle and group the actual unfunded outcomes."""
+    bundle = public_research_narrative(
+        receipt.public_research_narrative or narrative_from_receipt(receipt)
+    )
+    funded = {item.instrument_id for item in receipt.portfolio.positions}
+    narratives = [item for item in receipt.candidate_narratives if item.instrument_id in funded]
+    if not bundle.reviewed_claims_hash or not narratives or any(
+        item.price_reasoning is None for item in narratives
+    ):
+        return bundle
+    codes = tuple(_code(item.instrument_id) for item in narratives)
+    reasons = [
+        f"{_code(item.instrument_id)}投资逻辑：{item.investment_thesis}" for item in narratives
+    ]
+    weights = [
+        f"{_code(position.instrument_id)}占{_decimal(position.target_weight * 100)}%"
+        for position in receipt.portfolio.positions
+    ]
+    reasons.append("模型配置占本金的比例为" + "、".join(weights)
+                   + f"，余款占{_decimal(receipt.portfolio.cash_weight * 100)}%。")
+    reasons.extend(_unfunded_outcomes(receipt, funded))
+    if receipt.publication.status == "CONDITIONAL_ONLY":
+        reasons.append("模型组合仅供条件性配置，需先核实有效报价再确定交易参数。")
+    price_starts = tuple(f"{code}价格要求：" for code in codes)
+    risk_starts = tuple(
+        f"{_code(item.instrument_id)}反方：{item.price_reasoning.attack.argument}"
+        for item in narratives if item.price_reasoning is not None
+    )
+    condition_starts = tuple(
+        code + label for code in codes for label in ("重新评估条件：", "观察")
+    )
+    return bundle.model_copy(update={
+        "reasons": reasons,
+        "valuation_or_odds": [text for text in bundle.valuation_or_odds
+                              if text.startswith(price_starts)],
+        "risks": [text for text in bundle.risks if text.startswith(risk_starts)],
+        "change_conditions": [text for text in bundle.change_conditions
+                              if text.startswith(condition_starts)],
+        "citations": [text for text in bundle.citations
+                      if text.startswith(tuple(code + " " for code in codes))],
+    })
+
+
 def _position_actions(
     receipt: RecommendationResearchReceipt,
     index: _FullResearchPublicIndex,
@@ -518,10 +760,10 @@ def _portfolio_summary(
             f"约占组合资产{_decimal(downside_pct)}%。"
         )
     reasons.append(
-        f"组合风险：Beta {_decimal(receipt.risk_audit.portfolio_beta)}，"
-        f"预期波动{_decimal(receipt.risk_audit.expected_volatility * 100)}%，"
-        f"预期短缺{_decimal(receipt.risk_audit.expected_shortfall * 100)}%，"
-        f"最大回撤代理{_decimal(receipt.risk_audit.max_drawdown_proxy * 100)}%。"
+        f"组合风险：Beta {_risk_estimate(receipt.risk_audit.portfolio_beta)}，"
+        f"预期波动{_risk_estimate(receipt.risk_audit.expected_volatility, percent=True)}，"
+        f"预期短缺{_risk_estimate(receipt.risk_audit.expected_shortfall, percent=True)}，"
+        f"最大回撤代理{_risk_estimate(receipt.risk_audit.max_drawdown_proxy, percent=True)}。"
     )
     if receipt.portfolio.objective_status == "BELOW_HORIZON_TARGET":
         assert receipt.portfolio.return_objective_gap is not None
@@ -672,11 +914,16 @@ class VerifiedAnswerProjector:
             # post-write receipts. Never turn this read-only projection into an
             # economic executor or imply that a prepared order was filled.
             raise ValueError("this intent requires its canonical economic-operation presenter")
+        reviewed = None
+        if request.normalized_intent is RequestIntent.FULL_RESEARCH_RECOMMENDATION:
+            bundle = _full_research_receipt(inputs).public_research_narrative
+            reviewed = bundle.reviewed_claims_hash if bundle else None
         draft = InvestorAnswerDraft(
             request_id=request.request_id,
             evidence_as_of=evidence_as_of,
             internal_metadata={
                 "projection_policy": PROJECTION_POLICY,
+                **({"reviewed_claims_hash": reviewed} if reviewed else {}),
                 "source_artifact_ids": list(inputs.artifact_ids),
                 "coverage_receipt_id": inputs.coverage.receipt_id,
             },
@@ -691,18 +938,13 @@ class VerifiedAnswerProjector:
             draft.actual_holding_section or "",
             draft.paper_holding_section or "",
         ]
-        public_text = polish_public_text(
-            "\n".join(part for part in visible if part),
-            request_text=request.raw_text, explain_terms=False,
-        ).text
-        audit = audit_public_answer(
-            public_text, context=None, source_text=public_text,
-            request_text=request.raw_text,
-        )
+        source_text = "\n".join(part for part in visible if part)
+        audit = audit_public_answer(source_text, request_text=request.raw_text)
         if "PRIVATE_CAPITAL_AMOUNT_EXPOSED" in audit.finding_codes:
             raise CapitalDisclosureError()
-        if not audit.safe_to_send:
-            raise ValueError("verified domain output failed the public presentation audit")
+        if (audit.internal_implementation_exposed or audit.private_path_exposed
+                or audit.secret_exposed):
+            raise ValueError("public presentation audit rejected protected domain text")
         return draft
 
     def _available_evidence_time(self, inputs: VerifiedInputs, capability_id: str) -> datetime:
@@ -986,26 +1228,28 @@ class VerifiedAnswerProjector:
         requested_details = requested_personal_detail_categories(
             request.raw_text if request is not None else None
         )
-        reasons = _full_research_base_reasons(receipt)
+        bundle = recommendation_brief(receipt)
+        reasons = [*_full_research_base_reasons(receipt), *bundle.reasons,
+                   *bundle.valuation_or_odds, *bundle.citations]
         if not receipt.portfolio.positions:
-            return _full_research_no_buy(
-                receipt, reasons, requested_details=requested_details
+            fields = _full_research_no_buy(receipt, reasons, requested_details=requested_details)
+            fields["risks"] = _unique([*fields["risks"], *bundle.risks])
+            fields["change_conditions"] = _unique(
+                [*fields["change_conditions"], *bundle.change_conditions]
             )
+            return fields
         index = _full_research_index(receipt)
         holding_reasons, holding_risks, holding_actions, holding_conditions = (
             _holding_review_fields(receipt, requested_details=requested_details)
         )
         reasons.extend(holding_reasons)
-        risks: list[str] = list(holding_risks)
+        risks = [*holding_risks, *bundle.risks]
         actions: list[str] = list(holding_actions)
-        conditions: list[str] = list(holding_conditions)
+        conditions = [*holding_conditions, *bundle.change_conditions]
         holding_ids = {item.instrument_id for item in receipt.holding_reviews}
-        names: list[str] = []
         immediate = receipt.instant_trade_parameters_allowed_at(utc_now())
         for position in receipt.portfolio.positions:
-            names.append(_code(position.instrument_id))
-            reasons.extend(_position_reasons(index, position))
-            risks.extend(_position_risks(index, position))
+
             position_actions, position_conditions = _position_actions(
                 receipt,
                 index,
@@ -1018,8 +1262,7 @@ class VerifiedAnswerProjector:
         _portfolio_summary(receipt, reasons, risks, actions, immediate_parameters=immediate)
         return {
             "conclusion": (
-                f"完整研究闭环通过后，模型组合当前保留{len(receipt.portfolio.positions)}只候选："
-                f"{'、'.join(names)}。"
+                bundle.headline
                 + ("现有持仓处置已纳入同一份完整研究结论。" if receipt.holding_reviews else "")
             ),
             "reasons": _unique(reasons),

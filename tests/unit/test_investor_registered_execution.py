@@ -7,6 +7,7 @@ These are interface regressions, not a replacement for the 68 business E2E cases
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -15,7 +16,7 @@ from pydantic import BaseModel
 
 from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore
-from astock.investor_orchestration.capabilities import CapabilityPlanner
+from astock.investor_orchestration.capabilities import CapabilityExecutionResult, CapabilityPlanner
 from astock.investor_orchestration.models import (
     InvestorRequestEnvelope,
     RequestIntent,
@@ -222,3 +223,149 @@ def test_current_freeze_cannot_upgrade_a_read_into_economic_writes(environment: 
     )
     with pytest.raises(ValueError, match="read|economic|write"):
         service.execute_current_registered(original, artifacts={})
+
+
+def test_failed_registered_execution_reuses_verified_outputs_and_preserves_history(
+    environment: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, _, ledger = environment
+    service = InvestorOrchestrationService(store)
+    nav = ledger.portfolio_nav("paper", as_of=datetime.now(UTC))
+    original_id = register(environment, nav)
+    other_id = register(environment, nav)
+    current = request()
+    supplied = {"PAPER": (original_id,)}
+    verify = RegisteredOutputVerifier.verify
+    calls: list[str] = []
+
+    def unavailable(self: Any, node: Any, *args: Any) -> None:
+        if node.capability_id == "PAPER":
+            raise ValueError("test validator temporarily unavailable")
+        verify(self, node, *args)
+
+    subject_handler = service._subject_registry_handler
+
+    def observe_subject(*args: Any) -> CapabilityExecutionResult:
+        calls.append("SUBJECT_REGISTRY")
+        return subject_handler(*args)
+
+    monkeypatch.setattr(service, "_subject_registry_handler", observe_subject)
+    with monkeypatch.context() as transient:
+        transient.setattr(RegisteredOutputVerifier, "verify", unavailable)
+        preflight, plan, failed = service.execute_registered(current, artifacts=supplied)
+    assert not failed.coverage_complete
+    assert any(row.capability_id == "PAPER" and not row.artifact_ids for row in failed.records)
+    registered = StateStore(store.path).artifact_record(original_id)
+    assert registered is not None
+    assert failed.registered_input_bindings == {
+        "PAPER": ((original_id, registered["object_hash"]),),
+    }
+    with pytest.raises(ValueError, match="different inputs"):
+        service.execute_registered(current, artifacts={"PAPER": (other_id,)})
+    with pytest.raises(ValueError, match="different inputs"):
+        service.execute_registered(current, artifacts={})
+    original_row = failed.model_dump_json()
+    repeated_preflight, repeated_plan, final = service.execute_registered(
+        current, artifacts=supplied,
+    )
+    assert final.coverage_complete and final.outputs_verified
+    assert final.receipt_id != failed.receipt_id
+    assert final.request_fingerprint == failed.request_fingerprint
+    assert repeated_preflight.receipt_id == preflight.receipt_id
+    assert repeated_plan.plan_id == plan.plan_id
+    reused = {part.capability_id for part in final.records if part.status.value == "REUSED"}
+    assert {"REQUEST_TIME", "SESSION_PREFLIGHT", "PAPER"} <= reused
+    assert len(calls) == 1
+    assert service.execute_registered(current, artifacts=supplied)[2] == final
+    with store.connect() as connection:
+        rows = connection.execute(
+            "SELECT payload_json FROM capability_coverage_receipts "
+            "WHERE request_id=? ORDER BY rowid",
+            (current.request_id,),
+        ).fetchall()
+    assert len(rows) == 2
+    assert type(failed).model_validate_json(rows[0][0]).model_dump_json() == original_row
+    assert type(final).model_validate_json(rows[1][0]) == final
+
+
+@pytest.mark.parametrize("has_capability_binding", [True, False], ids=["bound", "unbound"])
+def test_legacy_incomplete_coverage_requires_original_input_proof(
+    environment: Any, has_capability_binding: bool,
+) -> None:
+    from astock.investor_orchestration.decision_freeze import DecisionFreezeService
+
+    store, _, ledger = environment
+    service = InvestorOrchestrationService(store)
+    original = request()
+    nav = ledger.portfolio_nav("paper", as_of=datetime.now(UTC))
+    original_id = register(environment, nav)
+    other_id = register(environment, nav)
+    supplied = {"PAPER": (original_id,)}
+    decision = DecisionFreezeService(store).freeze(
+        original, artifact_ids=(original_id,),
+        capability_bindings=supplied if has_capability_binding else None,
+    )
+    # An old general executor receipt retained no original submitted ID on failure.
+    _, _, failed = service.execute(
+        decision,
+        handlers={"PAPER": lambda *_: CapabilityExecutionResult(degraded_reason="offline")},
+    )
+    assert not failed.coverage_complete
+    assert "registered_input_bindings" not in failed.model_dump()
+    with pytest.raises(ValueError, match="frozen source input binding"):
+        service.execute_registered(decision, artifacts={"PAPER": (other_id,)})
+    if has_capability_binding:
+        _, _, recovered = service.execute_registered(decision, artifacts=supplied)
+        assert recovered.coverage_complete
+        assert recovered.preflight_receipt_id == failed.preflight_receipt_id
+        assert recovered.registered_input_bindings
+    else:
+        with pytest.raises(ValueError, match="frozen source input binding"):
+            service.execute_registered(decision, artifacts=supplied)
+
+
+def test_completed_current_monitor_rechecks_all_outputs_and_refuses_expired_regime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from astock.investor_orchestration import output_validation
+    from tests.integration.test_business_scenarios_real_e2e import COMPANY, _build_recorded_bank
+    from tests.integration.test_scheduled_semantic_coverage import _handler_artifact
+
+    bank = _build_recorded_bank(tmp_path)
+    service = InvestorOrchestrationService(bank.store)
+    current = request(
+        normalized_intent=RequestIntent.MONITOR, side_effect=SideEffectClass.READ,
+        entity_ids=(f"XSHG:{COMPANY}",), account_id=None, question_time=bank.question_time,
+    )
+    supplied = {
+        key: (_handler_artifact(bank, key, current),)
+        for key in ("CURRENT_MARKET", "EVENT_RESEARCH")
+    }
+    coverage = service.execute_current_registered(current, artifacts=supplied).coverage
+    assert coverage.coverage_complete and coverage.outputs_verified
+    completed = {
+        part.capability_id: part.artifact_ids for part in coverage.records
+        if part.status.value in {"COMPLETED", "REUSED"}
+    }
+    regime = bank.store.valid_regime_by_id(completed["MARKET_REGIME"][0], datetime.now(UTC))
+    assert regime is not None
+    verified: list[tuple[str, tuple[str, ...]]] = []
+    original_verify = RegisteredOutputVerifier.verify
+
+    def trace(self: Any, node: Any, ids: tuple[str, ...], *args: Any) -> None:
+        original_verify(self, node, ids, *args)
+        verified.append((node.capability_id, ids))
+
+    monkeypatch.setattr(RegisteredOutputVerifier, "verify", trace)
+    assert service.execute_current_registered(current, artifacts=supplied).coverage == coverage
+    assert verified == list(completed.items())
+
+    monkeypatch.setattr(output_validation, "utc_now", lambda: regime.expires_at)
+    with pytest.raises(ValueError, match="no valid persisted market regime"):
+        service.execute_current_registered(current, artifacts=supplied)
+    with bank.store.connect() as connection:
+        rows = connection.execute(
+            "SELECT receipt_id FROM capability_coverage_receipts WHERE request_id=?",
+            (current.request_id,),
+        ).fetchall()
+    assert [row[0] for row in rows] == [coverage.receipt_id]

@@ -113,27 +113,31 @@ class AgentObservabilityService:
         return observation
 
     def register_request_trace(self, trace: ResearchRequestTrace) -> ResearchRequestTrace:
+        trace = self._bind_resource_budget(trace)
         event_hash = _trace_identity(trace)
         expected_id = f"research-request-trace:{event_hash}"
-        if trace.trace_id not in {"AUTO", expected_id}:
-            raise ValueError("research request trace identity is not canonical")
-        trace = trace.model_copy(update={"trace_id": expected_id})
-        metrics = _trace_metrics(trace)
+        submitted_id = trace.trace_id
         with closing(self.state.connect()) as connection:
             existing = connection.execute(
                 "SELECT trace_id,event_hash,object_hash FROM research_request_trace_index "
                 "WHERE trace_id=? OR request_id=?",
-                (trace.trace_id, trace.request_id),
+                (expected_id, trace.request_id),
             ).fetchone()
         if existing is not None:
-            if (
-                str(existing["trace_id"]) != trace.trace_id
-                or str(existing["event_hash"]) != event_hash
-            ):
+            previous_id = str(existing["trace_id"])
+            previous_hash = str(existing["event_hash"])
+            if (submitted_id not in {"AUTO", previous_id}
+                    or previous_id != f"research-request-trace:{previous_hash}"
+                    or (previous_hash != event_hash
+                        and previous_hash != _historical_counter_identity(trace))):
                 raise ValueError("research request already has a different trace")
             return ResearchRequestTrace.model_validate_json(
                 self.objects.get_bytes(str(existing["object_hash"]))
             )
+        if submitted_id not in {"AUTO", expected_id}:
+            raise ValueError("research request trace identity is not canonical")
+        trace = trace.model_copy(update={"trace_id": expected_id})
+        metrics = _trace_metrics(trace)
         object_ref = self.objects.put_json(trace.model_dump(mode="json"))
         with self.state.transaction() as connection:
             connection.execute(
@@ -175,6 +179,40 @@ class AgentObservabilityService:
             input_hashes=[],
         )
         return trace
+
+    def _bind_resource_budget(self, trace: ResearchRequestTrace) -> ResearchRequestTrace:
+        # The request contract is the existing immutable budget authority. A continuation
+        # cannot reset either the origin clock or the cumulative accounting identity.
+        from astock.schemas.full_research import FullResearchRequestContract
+
+        record = self.state.artifact_record(
+            f"FullResearchRequestContract:{content_hash(trace.request_id)}"
+        )
+        if record is None:
+            if trace.resource_budget is not None:
+                raise ValueError("budget trace requires a frozen request contract")
+            return trace
+        contract = FullResearchRequestContract.model_validate_json(
+            self.objects.get_bytes(str(record["object_hash"]))
+        )
+        budget = contract.resource_budget
+        if budget is None:
+            if trace.resource_budget is not None:
+                raise ValueError("historical request has no frozen resource budget")
+            return trace
+        if trace.request_id != contract.resource_request_id or trace.started_at != (
+            contract.resource_started_at
+        ):
+            raise ValueError("resource trace must cover the original request and all continuations")
+        if trace.resource_budget is not None and trace.resource_budget != budget:
+            raise ValueError("trace cannot change the frozen resource budget")
+        bound = trace.model_copy(update={"resource_budget": budget})
+        result = assess_resource_budget(bound)
+        codes = set(trace.finding_codes)
+        for name, finding in result["dimensions"].items():
+            if finding["status"] != "PASS":
+                codes.add(f"RESOURCE_{finding['status']}:{name}")
+        return bound.model_copy(update={"finding_codes": sorted(codes)})
 
     def request_performance(self, *, lookback_days: int = 30) -> ResearchRequestPerformanceSummary:
         if lookback_days < 0:
@@ -702,6 +740,61 @@ def _intersection_ms(
     return total
 
 
+def _observed_counter(trace: ResearchRequestTrace, field: str) -> tuple[int | None, bool]:
+    counts: list[int] = []
+    for span in trace.spans:
+        value = getattr(span, field)
+        if value is not None:
+            counts.append(value)
+    if not counts:
+        return None, False
+    return sum(counts), len(counts) == len(trace.spans)
+
+
+def assess_resource_budget(trace: ResearchRequestTrace) -> dict[str, Any]:
+    """Compare the entire request with pre-frozen limits, preserving unknown telemetry."""
+    budget = trace.resource_budget
+    if budget is None:
+        return {"status": "UNVERIFIED", "dimensions": {}, "reason": "NO_FROZEN_BUDGET"}
+    values: dict[str, int | float | None] = {
+        "wall_time_ms": trace.wall_time_ms,
+    }
+    complete = {"wall_time_ms", *trace.complete_resource_dimensions}
+    for name in ("provider_calls", "retries"):
+        values[name], all_reported = _observed_counter(trace, name)
+        if not all_reported:
+            complete.discard(name)
+    for name in ("llm_calls", "input_tokens", "output_tokens", "peak_memory_bytes",
+                 "max_concurrency"):
+        values[name] = getattr(trace.usage, name, None)
+    limits = budget.model_dump(exclude={"stage_wall_time_ms"})
+    for stage, limit in budget.stage_wall_time_ms.items():
+        name = f"stage:{stage}"
+        spans = [(s.started_at, s.finished_at) for s in trace.spans if s.stage == stage]
+        values[name] = _interval_ms(spans) if spans else None
+        limits[name] = limit
+    dimensions: dict[str, dict[str, Any]] = {}
+    for name, limit in limits.items():
+        measured = values[name]
+        status = (
+            "FAIL" if measured is not None and measured > limit else
+            "PASS" if measured is not None and name in complete else "UNVERIFIED"
+        )
+        dimensions[name] = {"status": status, "measured": measured, "limit": limit,
+                            "complete": name in complete}
+    statuses = {row["status"] for row in dimensions.values()}
+    return {
+        "status": "FAIL" if "FAIL" in statuses else (
+            "UNVERIFIED" if "UNVERIFIED" in statuses else "PASS"
+        ),
+        "dimensions": dimensions,
+        "research_status": trace.status.value,
+        "action": (
+            "CHECKPOINT_REMAINING_SCOPE" if "FAIL" in statuses else "CONTINUE_EXISTING_REQUEST"
+        ),
+    }
+
+
 def _trace_metrics(trace: ResearchRequestTrace) -> dict[str, int]:
     backend_categories = {"BACKEND", "NETWORK", "CPU", "WRITE"}
     backend = [
@@ -713,8 +806,11 @@ def _trace_metrics(trace: ResearchRequestTrace) -> dict[str, int]:
         (s.started_at, s.finished_at) for s in trace.spans if s.category == "SCHEDULER_IDLE_READY"
     ]
     return {
-        "provider_calls": sum(s.provider_calls for s in trace.spans),
-        "retries": sum(s.retries for s in trace.spans),
+        # Existing SQLite count columns retain the sum of observed operation events.
+        "provider_calls": sum(
+            s.provider_calls for s in trace.spans if s.provider_calls is not None
+        ),
+        "retries": sum(s.retries for s in trace.spans if s.retries is not None),
         "cache_hits": sum(s.cache_hits for s in trace.spans),
         "cache_misses": sum(s.cache_misses for s in trace.spans),
         "backend_busy_ms": _interval_ms(backend),
@@ -741,6 +837,16 @@ def _trace_identity(trace: ResearchRequestTrace) -> str:
     return content_hash(semantic)
 
 
+def _historical_counter_identity(trace: ResearchRequestTrace) -> str | None:
+    """Accept replays of an already frozen v1 trace with the former implicit zero defaults."""
+    if trace.resource_budget is not None:
+        return None
+    spans = [span.model_copy(update={
+        "provider_calls": span.provider_calls or 0, "retries": span.retries or 0,
+    }) for span in trace.spans]
+    return _trace_identity(trace.model_copy(update={"spans": spans}))
+
+
 def _evaluation_key(trace: ResearchRequestTrace) -> tuple[str, ...]:
     context = trace.evaluation
     if context is None:
@@ -760,10 +866,13 @@ _EVALUATION_METRICS = (
 
 def _measurements(trace: ResearchRequestTrace) -> dict[str, float | int | None]:
     usage = trace.usage
+    counts = {}
+    for name in ("provider_calls", "retries"):
+        total, complete = _observed_counter(trace, name)
+        counts[name] = total if complete else None
     return {
         "wall_time_ms": trace.wall_time_ms,
-        "provider_calls": sum(span.provider_calls for span in trace.spans),
-        "retries": sum(span.retries for span in trace.spans),
+        **counts,
         **{
             metric: getattr(usage, metric, None)
             for metric in _EVALUATION_METRICS

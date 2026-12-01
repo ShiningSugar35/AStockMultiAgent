@@ -394,7 +394,9 @@ class PortfolioVNextService:
             CompactFactorExposure(
                 factor=CompactRiskFactor.MARKET,
                 exposure=asset.beta_to_benchmark,
-                provenance=RiskExposureProvenance.MARKET_DERIVED,
+                provenance=(RiskExposureProvenance.MARKET_DERIVED
+                            if asset.beta_to_benchmark is not None
+                            else RiskExposureProvenance.UNAVAILABLE),
                 methodology="rolling-beta-to-request-benchmark-v1",
             ),
             self._fundamental_exposure(CompactRiskFactor.SIZE, fundamental, "size_exposure"),

@@ -148,3 +148,132 @@ def test_tampered_original_object_still_rejected(tmp_path: Path) -> None:
     with pytest.raises(StorageError):
         decode_registered_artifact(objects.get_bytes(ref.sha256), FinancialIntegrityEvidencePack,
                                    registry_schema_version="1.0")
+
+
+def test_price_pressure_lineage_uses_registered_typed_bindings(tmp_path: Path) -> None:
+    from astock.core.errors import StorageError
+    from astock.investor_orchestration.full_research import FullResearchRecommendationService
+    from astock.investor_orchestration.output_validation import RegisteredOutputVerifier
+    from astock.investor_orchestration.store import InvestorOrchestrationStore
+    from astock.schemas.full_research import RecommendationValuationSnapshot
+    from astock.schemas.institutional_research import (
+        PricePressureAnchor,
+        PricePressureInputs,
+        ValuationPack,
+    )
+    from tests.integration.test_current_research_committee import _registered_price_case
+    from tests.unit import test_full_research_recommendation as full
+
+    store = InvestorOrchestrationStore(tmp_path / "state.sqlite")
+    store.initialize()
+    verifier = RegisteredOutputVerifier(store)
+    quote, anchor, _ = _registered_price_case(
+        verifier.state, verifier.objects, "600001", ("evidence:valuation",), full.NOW,
+    )
+    ids = sorted(anchor.source_bindings)
+    hashes = [anchor.source_bindings[aid] for aid in ids]
+    common = {
+        "source_artifact_ids": ids, "source_object_hashes": hashes, "pressure_anchors": [anchor],
+    }
+    snapshot = RecommendationValuationSnapshot.model_validate({
+        **full._valuation("600001").model_dump(), **common,
+    })
+    valuation = ValuationPack.model_validate({
+        **common, "valuation_id": "valuation-test", "as_of": full.NOW, "company_id": "600001",
+        "archetype": "STABLE_OPERATING", "status": "READY", "forecast_pack_artifact_id": None,
+        "forecast_pack_object_hash": None, "results": [], "value_range_low": None,
+        "value_range_high": None, "market_implied_expectations": [], "sensitivity_table": [],
+        "market_price_anchor": quote, "assumption_claim_ids": [],
+        "assumption_evidence_ids": list(anchor.evidence_ids), "invalidation_conditions": [],
+        "blocking_codes": [], "qualitative_basis": {
+            "method": "constant EPS", "rationale": "compare observed earnings multiples",
+            "quantitative_limitations": ["earnings can change"], "risks": ["earnings decline"],
+            "invalidation_conditions": ["cash conversion deteriorates"],
+            "evidence_ids": list(anchor.evidence_ids),
+        },
+    })
+    ref = verifier.objects.put_json(valuation.model_dump(mode="json"))
+    valuation_id = "ValuationPack:" + ref.sha256
+    verifier.state.register_artifact(
+        artifact_id=valuation_id, artifact_type="ValuationPack",
+        schema_version=valuation.schema_version, object_hash=ref.sha256, input_hashes=hashes,
+    )
+    verifier._verify_model_lineage(verifier.load(valuation_id, ValuationPack))
+    forged_price = anchor.conditional_price * 2
+    forged_anchor = PricePressureAnchor.model_validate({
+        **anchor.model_dump(), "conditional_price": forged_price,
+        "price_change_ratio": forged_price / anchor.quote_price - 1,
+    })
+    forged_pack = ValuationPack.model_validate({
+        **valuation.model_dump(), "pressure_anchors": [forged_anchor],
+    })
+    forged_ref = verifier.objects.put_json(forged_pack.model_dump(mode="json"))
+    forged_id = "ValuationPack:" + forged_ref.sha256
+    verifier.state.register_artifact(
+        artifact_id=forged_id, artifact_type="ValuationPack",
+        schema_version=valuation.schema_version,
+        object_hash=forged_ref.sha256, input_hashes=hashes,
+    )
+    with pytest.raises(ValueError, match="differs from registered calculation inputs"):
+        verifier._verify_model_lineage(verifier.load(forged_id, ValuationPack))
+    verifier._verify_model_lineage(snapshot)
+    inputs = PricePressureInputs.model_validate(
+        anchor.model_dump(include=set(PricePressureInputs.model_fields))
+    )
+    dual = ValuationPack.model_validate({**valuation.model_dump(), "pressure_inputs": [inputs]})
+    verifier._verify_model_lineage(dual)
+    altered = inputs.model_copy(update={"assumption": "a different denominator assumption"})
+    with pytest.raises(ValueError, match="inputs differ from their frozen anchors"):
+        verifier._verify_model_lineage(dual.model_copy(update={"pressure_inputs": (altered,)}))
+    with pytest.raises(ValueError, match="binding is incomplete"):
+        verifier._verify_model_lineage(dual.model_copy(update={"pressure_anchors": ()}))
+    with pytest.raises(ValueError, match="binding is incomplete"):
+        verifier._verify_linked_hashes({"untyped": anchor.model_dump(mode="json")})
+
+    current = anchor.source_artifact_id
+    sample, = anchor.comparison_artifact_ids
+    base = full._build_receipt(
+        FullResearchRecommendationService(),
+        full._request("本金10万元，最多推荐1只股票"),
+    )
+    receipt = base.model_copy(update={
+        "valuations": (snapshot,), "input_artifact_hashes": {valuation_id: ref.sha256},
+    })
+    verifier._verify_receipt_price_anchors(receipt)
+    forged_snapshot = RecommendationValuationSnapshot.model_validate({
+        **snapshot.model_dump(), "pressure_anchors": [forged_anchor],
+    })
+    with pytest.raises(ValueError, match="differs from registered calculation inputs"):
+        verifier._verify_receipt_price_anchors(receipt.model_copy(update={
+            "valuations": (forged_snapshot,),
+            "input_artifact_hashes": {forged_id: forged_ref.sha256},
+        }))
+    other_quote = RecommendationValuationSnapshot.model_validate({
+        **snapshot.model_dump(), "pressure_anchors": [{
+            **anchor.model_dump(), "quote_source_object_hash": anchor.source_bindings[sample],
+        }],
+    })
+    with pytest.raises(ValueError, match="differ from the sealed valuation inputs"):
+        verifier._verify_receipt_price_anchors(
+            receipt.model_copy(update={"valuations": (other_quote,)})
+        )
+    for bad in ({current: hashes[0]}, {**anchor.source_bindings, "unrelated": hashes[0]}):
+        with pytest.raises(ValidationError, match="exact registered objects"):
+            PricePressureAnchor.model_validate({**anchor.model_dump(), "source_bindings": bad})
+    swapped = {current: anchor.source_bindings[sample], sample: anchor.source_bindings[current]}
+    wrong = RecommendationValuationSnapshot.model_validate({
+        **snapshot.model_dump(), "source_object_hashes": [swapped[aid] for aid in ids],
+        "pressure_anchors": [{**anchor.model_dump(), "source_bindings": swapped}],
+    })
+    with pytest.raises(ValueError, match="does not match the canonical registry"):
+        verifier._verify_model_lineage(wrong)
+    unbound_quote = RecommendationValuationSnapshot.model_validate({
+        **snapshot.model_dump(),
+        "pressure_anchors": [{**anchor.model_dump(), "quote_source_object_hash": "0" * 64}],
+    })
+    with pytest.raises(ValueError, match="quote differ"):
+        verifier._verify_model_lineage(unbound_quote)
+    verifier.objects.path_for(anchor.source_bindings[sample]).write_bytes(b"altered sample")
+    with pytest.raises(StorageError):
+        verifier._verify_model_lineage(snapshot)
+

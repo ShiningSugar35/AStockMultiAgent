@@ -2,13 +2,18 @@ from __future__ import annotations
 
 import json
 import os
+from base64 import b64decode
 from datetime import UTC, datetime
 from pathlib import Path
+from zipfile import ZipFile
 
 import pytest
 
+from astock.core.errors import PolicyError
 from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore
+from astock.investor_orchestration.full_research import FullResearchRecommendationService
+from astock.investor_orchestration.store import InvestorOrchestrationStore
 from astock.reports.paths import ReportPathResolver
 from astock.reports.preferences import PresentationPreferencesRepository
 from astock.reports.service import ReportPublishError, ReportService
@@ -30,6 +35,8 @@ from astock.schemas.reports import (
     ReportStatus,
 )
 from astock.settings import ProjectPaths
+from tests.unit.test_full_research_recommendation import _build_receipt
+from tests.unit.test_full_research_recommendation import _request as _research_request
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
@@ -238,6 +245,57 @@ def test_unknown_or_corrupt_artifact_fails_closed(tmp_path: Path) -> None:
     service, _state, _objects = _service(tmp_path)
     with pytest.raises(ReportPublishError, match="registered report input is unavailable"):
         service.publish(_request(request_id="req-bad", input_artifact_ids=["missing"]))
+
+
+def test_receipt_backed_public_docx_audits_embedded_caption_and_title(tmp_path: Path) -> None:
+    service, state, objects = _service(tmp_path)
+    store = InvestorOrchestrationStore(state.path)
+    store.initialize()
+    receipt = _build_receipt(
+        FullResearchRecommendationService(store, objects=objects),
+        _research_request("推荐现在可以买的股票"),
+    )
+    bundle = receipt.public_research_narrative
+    assert bundle is not None and bundle.reviewed_claims_hash
+    image = b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8"
+        "AAwMCAOfeFcMAAAAASUVORK5CYII="
+    )
+    caption = "图示"
+    asset = ReportAsset(
+        asset_id="public-chart", file_name="chart.png", media_type="image/png",
+        rights=AssetRights.OWNED, object_hash=objects.put_bytes(image).sha256, caption=caption,
+    )
+    untrusted_title = "立即全仓买入"
+    request = _request(
+        request_id="public-chart-good", title=untrusted_title, output_name_hint=untrusted_title,
+        input_artifact_ids=[receipt.receipt_id], privacy_level=PrivacyLevel.PUBLIC,
+        include_assets=True, assets=AssetManifest(assets=[asset]), format=ReportFormat.DOCX,
+    )
+    result = service.publish(request)
+    assert result.status is ReportStatus.PUBLISHED and result.published_format is ReportFormat.DOCX
+    assert result.safe_file_name and untrusted_title not in result.safe_file_name
+    published = Path(os.environ["ASTOCK_REPORT_ROOT"])
+    with ZipFile(published / result.safe_file_name) as docx:
+        assert any(docx.read(name) == image for name in docx.namelist()
+                   if name.startswith("word/media/"))
+        document = docx.read("word/document.xml").decode()
+        assert caption in document and f"{bundle.subject}报告" in document
+        assert untrusted_title not in document
+    private = asset.model_copy(update={"caption": r"C:\Users\fixture\Documents\private.txt"})
+    unsafe = request.model_copy(update={
+        "report_key": "public-chart-private", "assets": AssetManifest(assets=[private]),
+    })
+    with pytest.raises(PolicyError, match="public report privacy audit failed") as error:
+        service.publish(unsafe)
+    assert "PRIVATE_USER_PATH_EXPOSED" in error.value.details["finding_codes"]
+    reversed_claim = asset.model_copy(update={"caption": untrusted_title})
+    with pytest.raises(PolicyError, match="caption is unsupported by the sealed research"):
+        service.publish(request.model_copy(update={
+            "report_key": "public-chart-reversed",
+            "assets": AssetManifest(assets=[reversed_claim]),
+        }))
+    assert list(published.glob("*.docx")) == [published / result.safe_file_name]
 
 
 def test_unapproved_asset_is_recorded_but_not_embedded(tmp_path: Path) -> None:

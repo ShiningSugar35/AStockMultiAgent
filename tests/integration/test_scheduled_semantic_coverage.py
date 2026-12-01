@@ -192,13 +192,13 @@ def _handler_artifact(
     return result.artifact_ids[0]
 
 
-def _canonical_market_anchor(bank: RecordedBank, *, symbol: str = COMPANY) -> str:
-    """Use the real recorded reference/raw/Parquet path, not a self-certified price.
-
-    This dual-gate test runs outside market hours too: it audits prior-close
-    prices under PRE_OPEN, leaving the production intraday freshness unchanged.
-    """
+def _canonical_market_anchor(bank: RecordedBank, *, symbol: str, as_of: datetime) -> str:
+    """Build recorded daily bars through the last exchange close visible at the audit cutoff."""
     from astock.investor_orchestration.regime_reference_views import CanonicalRegimeReferenceViews
+    from astock.market_data.official_calendar import (
+        latest_expected_daily_close,
+        load_official_trading_calendar,
+    )
     from astock.market_data.reference import MarketReferenceService
     from astock.market_data.reference_storage import ReferenceParquetStore
     from astock.schemas.institutional_research import MarketPriceAnchor
@@ -206,20 +206,19 @@ def _canonical_market_anchor(bank: RecordedBank, *, symbol: str = COMPANY) -> st
     root = bank.state.path.parent
     fixtures = root / "scheduled-reference-fixtures"
     shutil.copytree(PROJECT_ROOT / "tests/fixtures/reference", fixtures)
-    at = datetime.now(UTC)
-    from astock.market_data.official_calendar import load_official_trading_calendar
-
-    day = at.astimezone(ZoneInfo("Asia/Shanghai")).date() - timedelta(days=1)
     calendar = load_official_trading_calendar(
         PROJECT_ROOT / "configs" / "official_trading_calendar.yaml"
     )
+    expected_close = latest_expected_daily_close(calendar, Market.XSHG, as_of)
+    assert expected_close is not None
+    day = expected_close.astimezone(ZoneInfo("Asia/Shanghai")).date()
     available_sessions = calendar.open_dates(Market.XSHG, day - timedelta(days=40), day)
     assert available_sessions is not None and len(available_sessions) >= 3
     days = list(available_sessions[-3:])
     path = fixtures / "baostock/market_daily_unadjusted.json"
     raw = json.loads(path.read_text(encoding="utf-8"))
-    raw["request_started_at"] = (at - timedelta(seconds=1)).isoformat()
-    raw["request_finished_at"] = at.isoformat()
+    raw["request_started_at"] = (as_of - timedelta(seconds=1)).isoformat()
+    raw["request_finished_at"] = as_of.isoformat()
     for row, session in zip(raw["rows"], days, strict=True):
         row[0] = session.isoformat()
         row[1] = f"sh.{symbol}"
@@ -231,14 +230,13 @@ def _canonical_market_anchor(bank: RecordedBank, *, symbol: str = COMPANY) -> st
     assert report.status.value == "COMPLETE", report.reason_codes
     assert report.release_id
     views = CanonicalRegimeReferenceViews(bank.state, bank.objects)
-    at = datetime.now(UTC)
-    locators = views.daily_locators(f"XSHG:{symbol}", as_of=at)
+    locators = views.daily_locators(f"XSHG:{symbol}", as_of=as_of)
     source, bar = views.load(locators[-1])
     anchor = MarketPriceAnchor(
         price=bar["close"],
         observed_at=bar["session_close_at"],
         available_to_system_at=bar["available_to_system_at"],
-        created_at=at,
+        created_at=as_of,
         source_artifact_id=source["parent_artifact_id"],
         source_object_hash=source["object_hash"],
     )
@@ -294,7 +292,7 @@ def _five_family_source_report(
     bank: RecordedBank,
     *,
     run_id: str,
-    market_artifact_id: str | None,
+    price_review: bool = True,
     symbol: str = COMPANY,
 ):
     interval_end = datetime.now(UTC) - timedelta(seconds=2)
@@ -383,6 +381,9 @@ def _five_family_source_report(
         captured_at=datetime.now(UTC),
     )
     requested_at = datetime.now(UTC)
+    market_artifact_id = (
+        _canonical_market_anchor(bank, symbol=symbol, as_of=requested_at) if price_review else None
+    )
     audit = ScheduledInputCoverageService(bank.store, load_input_audit_policy())
     request = ScheduledInputAuditRequest(
         run_id=run_id,
@@ -411,7 +412,7 @@ def _five_family_source_report(
     report = audit.verify_registered(report_id)
     assert report.selected_scope_checked, [check.model_dump(mode="json") for check in report.checks]
     assert report.all_families_checked == bool(market_artifact_id)
-    return audit, request, report_id
+    return audit, request, report_id, market_artifact_id
 
 
 def test_scheduled_semantic_receipt_binds_real_monitor_coverage_to_exact_subject(
@@ -461,11 +462,9 @@ def test_source_and_semantic_gates_together_produce_authentic_scheduled_coverage
 ) -> None:
     bank = _build_recorded_bank(tmp_path)
     run_id = "semantic-monitor-full-double-gate"
-    market_artifact_id = _canonical_market_anchor(bank)
-    audit, source_request, report_id = _five_family_source_report(
+    audit, source_request, report_id, market_artifact_id = _five_family_source_report(
         bank,
         run_id=run_id,
-        market_artifact_id=market_artifact_id,
     )
     semantic_request, semantic = _semantic_monitor_receipt(
         bank,
@@ -532,11 +531,9 @@ def test_controlled_live_consumes_prepared_double_gate_without_enabling_feature(
 ) -> None:
     bank = _build_recorded_bank(project_tmp_path)
     run_id = "prepared-controlled-double-gate"
-    market_artifact_id = _canonical_market_anchor(bank)
-    _audit, source_request, report_id = _five_family_source_report(
+    _audit, source_request, report_id, market_artifact_id = _five_family_source_report(
         bank,
         run_id=run_id,
-        market_artifact_id=market_artifact_id,
     )
     _seed_material_monitor_event(
         bank,
@@ -751,11 +748,9 @@ def test_ordinary_schedule_run_recovers_staged_source_and_semantic_inputs(
         requested_at=datetime.now(UTC),
         domains=(ScheduledDomain.WATCHLIST,),
     )
-    market_artifact_id = _canonical_market_anchor(bank)
-    _audit, source_request, report_id = _five_family_source_report(
+    _audit, source_request, report_id, market_artifact_id = _five_family_source_report(
         bank,
         run_id=seed.run_id,
-        market_artifact_id=market_artifact_id,
     )
     scheduled_at = source_request.as_of
     monkeypatch.setattr(
@@ -921,11 +916,10 @@ def test_semantic_worker_lease_claim_submit_and_final_run_are_single_owner(
 ) -> None:
     bank = _build_recorded_bank(tmp_path)
     run_id = "semantic-worker-single-owner"
-    market_artifact_id = _canonical_market_anchor(bank) if price_review else None
-    audit, source_request, report_id = _five_family_source_report(
+    audit, source_request, report_id, market_artifact_id = _five_family_source_report(
         bank,
         run_id=run_id,
-        market_artifact_id=market_artifact_id,
+        price_review=price_review,
     )
     instrument_id = f"XSHG:{COMPANY}"
     ResearchSubjectRegistryService(bank.store).add_watchlist(
@@ -1229,11 +1223,9 @@ def test_three_domain_scheduled_run_keeps_actual_advisory_and_replays_only_confi
             ScheduledDomain.ACTUAL_HOLDING,
         ),
     )
-    market_artifact_id = _canonical_market_anchor(bank, symbol=scheduled_symbol)
-    audit, source_request, watch_report_id = _five_family_source_report(
+    audit, source_request, watch_report_id, market_artifact_id = _five_family_source_report(
         bank,
         run_id=seed.run_id,
-        market_artifact_id=market_artifact_id,
         symbol=scheduled_symbol,
     )
     report_ids = {ScheduledDomain.WATCHLIST: watch_report_id}

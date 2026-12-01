@@ -147,12 +147,16 @@ class ResearchNarrativeBundle(_PresentationModel):
         validation_alias=AliasChoices("headline", "conclusion"),
     )
     conclusion_strength: ConclusionStrength = ConclusionStrength.UNSPECIFIED
-    valuation_or_odds: list[str] = Field(default_factory=list, max_length=8)
-    reasons: list[str] = Field(default_factory=list, max_length=32)
-    risks: list[str] = Field(default_factory=list, max_length=16)
-    change_conditions: list[str] = Field(default_factory=list, max_length=16)
+    valuation_or_odds: list[str] = Field(default_factory=list)
+    reasons: list[str] = Field(default_factory=list)
+    risks: list[str] = Field(default_factory=list)
+    change_conditions: list[str] = Field(default_factory=list)
     data_as_of: AwareDatetime | None = None
-    citations: list[str] = Field(default_factory=list, max_length=32)
+    citations: list[str] = Field(default_factory=list)
+    # Sealing checks the registered judgments once; both output channels reuse these statements.
+    reviewed_claims_hash: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda value: value is None,
+    )
     report_path: str | None = Field(default=None, max_length=2048)
     locked_facts: FactFingerprint | None = None
     fact_bindings: list[NarrativeFactBinding] = Field(default_factory=list, max_length=128)
@@ -169,12 +173,12 @@ class InvestorPresentationModel(_PresentationModel):
     subject: str = Field(min_length=1, max_length=200)
     headline: str = Field(min_length=1, max_length=4000)
     conclusion_strength: ConclusionStrength = ConclusionStrength.UNSPECIFIED
-    valuation_or_odds: list[str] = Field(default_factory=list, max_length=8)
-    reasons: list[str] = Field(default_factory=list, max_length=8)
-    risk: str | None = Field(default=None, max_length=2000)
-    change_condition: str | None = Field(default=None, max_length=2000)
+    valuation_or_odds: list[str] = Field(default_factory=list)
+    reasons: list[str] = Field(default_factory=list)
+    risk: str | None = None
+    change_condition: str | None = None
     data_as_of: str | None = Field(default=None, max_length=100)
-    citations: list[str] = Field(default_factory=list, max_length=32)
+    citations: list[str] = Field(default_factory=list)
     report_reference: PublicReportReference | None = None
 
 

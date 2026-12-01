@@ -9,21 +9,29 @@ from __future__ import annotations
 from datetime import datetime
 from decimal import Decimal
 from enum import StrEnum
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import AwareDatetime, Field, model_validator
 
+from astock.schemas.agent_observability import ResearchResourceBudget
 from astock.schemas.base import AStockModel
 from astock.schemas.continuous_monitoring import MonitorRuleRequest
 from astock.schemas.entry_quality import EntryQualityState
-from astock.schemas.institutional_research import QualitativeResearchBasis
+from astock.schemas.institutional_research import (
+    PriceAdmissionReasoning,
+    PricePressureAnchor,
+    QualitativeResearchBasis,
+)
 from astock.schemas.policy_transmission import (
     AttributedExpectation,
     EvidenceQuote,
     OperatingDependency,
     TransmissionLink,
 )
+from astock.schemas.portfolio import PortfolioRiskWindow
 from astock.schemas.portfolio_decision import InstrumentTradingUnitRule
+from astock.schemas.presentation import ResearchNarrativeBundle
+from astock.schemas.research_production import CatalystRecordRequest
 
 _SHA256 = r"^[0-9a-f]{64}$"
 
@@ -123,7 +131,9 @@ class ModelPortfolioAssumptions(AStockModel):
     )
     expectation_history_references: tuple[str, ...] = Field(default=(), exclude_if=lambda v: not v)
     expectation_notes: tuple[str, ...] = Field(default=(), exclude_if=lambda v: not v)
-    risk_profile: Literal["LOW", "MEDIUM", "HIGH"] = "MEDIUM"
+    risk_profile: Literal["LOW", "MEDIUM", "HIGH"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     horizon_min_months: int = Field(ge=1)
     horizon_max_months: int = Field(ge=1)
     long_only: bool = True
@@ -162,6 +172,24 @@ class FullResearchRequestContract(AStockModel):
     current_recommendation: bool = True
     decision_context: Literal["NEW_ALLOCATION", "EXISTING_HOLDING"] = "NEW_ALLOCATION"
     assumptions_explicitly_disclosed: bool = True
+    resource_budget: ResearchResourceBudget | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    resource_profile: Literal["COLD", "HOT", "SINGLE_SOURCE_FAILURE"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    resource_request_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    resource_started_at: AwareDatetime | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+
+    @model_validator(mode="after")
+    def validate_resource_contract(self) -> FullResearchRequestContract:
+        values = (self.resource_budget, self.resource_profile, self.resource_request_id,
+                  self.resource_started_at)
+        if any(value is not None for value in values) and any(value is None for value in values):
+            raise ValueError("resource contract requires frozen profile, origin and limits")
+        return self
 
 
 class SourceLineageEntry(AStockModel):
@@ -544,6 +572,9 @@ class ValuationScenario(AStockModel):
 
 class RecommendationValuationSnapshot(AStockModel):
     schema_version: str = "recommendation-valuation-snapshot-v1"
+    pressure_anchors: tuple[PricePressureAnchor, ...] = Field(
+        default=(), exclude_if=lambda value: not value,
+    )
     instrument_id: str = Field(min_length=1)
     method_family: str = Field(min_length=1)
     methods: tuple[str, ...] = Field(min_length=1)
@@ -572,6 +603,14 @@ class RecommendationValuationSnapshot(AStockModel):
         normalized_methods = {item.strip().upper() for item in self.methods if item.strip()}
         if len(self.source_artifact_ids) != len(self.source_object_hashes):
             raise ValueError("valuation source artifact/hash lineage must be one-to-one")
+        bindings = dict(zip(self.source_artifact_ids, self.source_object_hashes, strict=True))
+        for anchor in self.pressure_anchors:
+            if (
+                self.instrument_id not in {anchor.instrument_id, anchor.instrument_id.split(":")[1]}
+                or anchor.quote_price != self.current_price
+                or any(bindings.get(key) != value for key, value in anchor.source_bindings.items())
+            ):
+                raise ValueError("recommendation pressure anchor differs from its frozen valuation")
         numeric = (
             self.expected_return_mean, self.expected_return_downside, self.margin_of_safety,
         )
@@ -856,6 +895,12 @@ class CandidateDecisionNarrative(AStockModel):
     instrument_id: str = Field(min_length=1)
     investment_thesis: str = Field(min_length=1)
     why_now: str = Field(min_length=1)
+    price_reasoning: PriceAdmissionReasoning | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    thesis_catalysts: tuple[CatalystRecordRequest, ...] = Field(
+        default=(), exclude_if=lambda value: not value,
+    )
     catalysts: tuple[str, ...] = Field(min_length=1)
     primary_risks: tuple[str, ...] = Field(min_length=1)
     thesis_invalidation_conditions: tuple[str, ...] = Field(min_length=1)
@@ -1070,6 +1115,7 @@ class PortfolioConstructionSnapshot(AStockModel):
     ) = Field(default=None, exclude_if=lambda value: value is None)
     positions: tuple[PortfolioPositionPlan, ...]
     allocation_exclusions: dict[str, str] = Field(default_factory=dict, exclude_if=lambda v: not v)
+    allocation_audit: dict[str, Any] = Field(default_factory=dict, exclude_if=lambda v: not v)
     cash: Decimal = Field(ge=0)
     cash_weight: Decimal = Field(ge=0, le=1)
     industry_weights: dict[str, Decimal]
@@ -1175,10 +1221,14 @@ class PortfolioConstructionSnapshot(AStockModel):
 class PortfolioRiskAudit(AStockModel):
     schema_version: str = "recommendation-portfolio-risk-audit-v1"
     status: FullResearchNodeStatus
-    portfolio_beta: Decimal
-    expected_volatility: Decimal = Field(ge=0)
-    expected_shortfall: Decimal = Field(ge=0)
-    max_drawdown_proxy: Decimal = Field(ge=0)
+    portfolio_beta: Decimal | None
+    risk_windows: tuple[PortfolioRiskWindow, ...] = Field(default=(), exclude_if=lambda v: not v)
+    benchmark_symbol: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    return_basis: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    diagnostic_codes: tuple[str, ...] = Field(default=(), exclude_if=lambda v: not v)
+    expected_volatility: Decimal | None = Field(ge=0)
+    expected_shortfall: Decimal | None = Field(ge=0)
+    max_drawdown_proxy: Decimal | None = Field(ge=0)
     liquidity_capacity_pass: bool
     max_order_adv_fraction: Decimal = Field(ge=0, le=1)
     turnover: Decimal = Field(ge=0)
@@ -1426,6 +1476,9 @@ class RecommendationResearchReceipt(AStockModel):
     candidate_universe: tuple[str, ...]
     candidate_rankings: tuple[CandidateRankingEntry, ...]
     candidate_narratives: tuple[CandidateDecisionNarrative, ...]
+    public_research_narrative: ResearchNarrativeBundle | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     rejected_candidates: dict[str, tuple[str, ...]]
     fundamentals: tuple[CompanyFundamentalSnapshot, ...]
     financial_quality: tuple[FinancialQualityAssessment, ...]
@@ -1448,6 +1501,18 @@ class RecommendationResearchReceipt(AStockModel):
     config_versions: dict[str, str]
     input_artifact_hashes: dict[str, str]
     receipt_hash: str = Field(pattern=_SHA256)
+
+    def _validate_news_coverage(self) -> None:
+        cutoff = self.as_of
+        if self.request_contract.current_recommendation and self.portfolio.allocation_audit:
+            cutoff = max(cutoff, self.source_snapshot.captured_at)
+        event_ids = {item.event_id for item in self.news_events}
+        if set(self.news_coverage.event_ids) != event_ids or self.news_coverage.as_of != cutoff:
+            raise ValueError(
+                "news/event coverage differs from the frozen event set or source cutoff"
+            )
+        if not self.news_coverage.conflicts_resolved:
+            raise ValueError("unresolved news conflicts cannot enter a recommendation receipt")
 
     def instant_trade_parameters_allowed_at(self, at: datetime) -> bool:
         """Recheck the portfolio-wide quote permission without changing sealed facts."""
@@ -1578,11 +1643,7 @@ class RecommendationResearchReceipt(AStockModel):
                 raise ValueError(
                     "eligible candidate lacks evidenced quantitative or qualitative factor coverage"
                 )
-        event_ids = {item.event_id for item in self.news_events}
-        if set(self.news_coverage.event_ids) != event_ids or self.news_coverage.as_of != self.as_of:
-            raise ValueError("news/event coverage differs from the frozen event set")
-        if not self.news_coverage.conflicts_resolved:
-            raise ValueError("unresolved news conflicts cannot enter a recommendation receipt")
+        self._validate_news_coverage()
         self._validate_execution_positions()
         if self.publication.formal_recommendation_allowed and not self.dag.publication_ready:
             raise ValueError("publication cannot outrun the mandatory research DAG")

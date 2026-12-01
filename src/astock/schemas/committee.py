@@ -10,7 +10,7 @@ from typing import Literal
 from pydantic import AwareDatetime, Field, model_validator
 
 from astock.schemas.base import AStockModel
-from astock.schemas.institutional_research import QualitativeResearchBasis
+from astock.schemas.institutional_research import PriceAdmissionReasoning, QualitativeResearchBasis
 from astock.schemas.runs import CommitteeAccessPolicy, ContextBudgetReport
 
 
@@ -201,6 +201,9 @@ class CommitteeProtocolDraft(AStockModel):
 
 
 class CommitteeAssessment(AStockModel):
+    price_reasoning: PriceAdmissionReasoning | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     company_id: str = Field(min_length=1)
     request_id: str | None = Field(
         default=None, min_length=1, exclude_if=lambda value: value is None,
@@ -307,6 +310,8 @@ class CommitteeAssessment(AStockModel):
 
     def return_basis_evidence_ids(self) -> set[str]:
         values: set[str] = set()
+        if self.price_reasoning is not None:
+            values.update(self.price_reasoning.attack.evidence_ids)
         for range_value in (self.expected_return_range, self.downside_range):
             if range_value is not None:
                 values.update(range_value.evidence_ids)
@@ -371,6 +376,9 @@ class CommitteeRuleConfig(AStockModel):
     min_evidence_coverage: Decimal = Field(ge=0, le=1)
     min_specialist_coverage: Decimal = Field(ge=0, le=1)
     min_liquidity_score: Decimal = Field(ge=0, le=1)
+    current_qualitative_price_basis_required: bool = Field(
+        default=False, exclude_if=lambda value: not value,
+    )
     current_allocation_liquidity_rank_advisory: bool = Field(
         default=False, exclude_if=lambda value: not value,
     )
@@ -554,6 +562,9 @@ class CommitteeInvestigationTask(AStockModel):
 
 
 class DecisionPack(AStockModel):
+    price_reasoning: PriceAdmissionReasoning | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     decision_id: str = Field(min_length=1)
     bundle_id: str = Field(min_length=1)
     company_id: str = Field(min_length=1)

@@ -89,6 +89,19 @@ class TushareMetricCapture(BaseModel):
         )
 
 
+class ValuationBatch(BaseModel):
+    """Coverage is relative to the requested securities, including legal null multiples."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    session: date
+    capture_artifact_id: str
+    source_object_hash: str
+    received_rows: int
+    captures: dict[str, TushareMetricCapture]
+    missing_instruments: tuple[str, ...]
+    full_universe_proven: Literal[False] = False
+
+
 class TushareReferenceProvider(TushareStructuredProvider):
     """Use one account quota/cache/raw store; complete releases remain service-owned."""
 
@@ -128,15 +141,65 @@ class TushareReferenceProvider(TushareStructuredProvider):
     def valuation_metrics(
         self, symbol: str, market: Market, session: date,
     ) -> TushareMetricCapture:
+        subject = f"{market.value}:{symbol}"
+        batch = self.valuation_metrics_batch([(symbol, market)], session)
+        if subject in batch.captures:
+            return batch.captures[subject]
+        # The finite cross-section may omit a listed security. Resolve only that gap.
         request = TushareQueryRequest(endpoint="daily_basic", params={
             "ts_code": _code(symbol, market), "trade_date": session.strftime("%Y%m%d"),
         })
         result, snapshot = self._capture(request)
-        if len(result["rows"]) != 1:
+        if (len(result["rows"]) != 1 or result["rows"][0]["ts_code"] != _code(symbol, market)
+                or result["rows"][0]["trade_date"] != session.strftime("%Y%m%d")):
             raise ValueError("Daily metrics require exactly one matching security/session row")
         if snapshot.available_to_system_at < datetime.combine(session, time(15), SHANGHAI):
             raise ValueError("Daily metrics cannot be consumed before session close")
         return self._metrics(result, snapshot, result["rows"][0], f"{market.value}:{symbol}")
+
+    def valuation_metrics_batch(
+        self, securities: list[tuple[str, Market]], session: date, *, refresh: bool = False,
+    ) -> ValuationBatch:
+        """Share one raw date capture and normalize only requested, uniquely identified rows."""
+        requested = {
+            _code(symbol, market): f"{market.value}:{symbol}" for symbol, market in securities
+        }
+        if not requested or len(requested) != len(securities):
+            raise ValueError("batch requires distinct requested securities")
+        day = session.strftime("%Y%m%d")
+        request = TushareQueryRequest(endpoint="daily_basic", params={"trade_date": day},
+                                      refresh=refresh, max_rows=10000)
+        result, snapshot = self._capture(request)
+        if snapshot.available_to_system_at < datetime.combine(session, time(15), SHANGHAI):
+            raise ValueError("Daily metrics cannot be consumed before session close")
+        seen: set[str] = set()
+        selected = {}
+        for row in result["rows"]:
+            code = row["ts_code"]
+            if row["trade_date"] != day or code in seen:
+                raise ValueError("duplicate or foreign daily_basic security/session")
+            seen.add(code)
+            if code in requested:
+                selected[requested[code]] = row
+        captures = {
+            subject: self._metrics(result, snapshot, row, subject)
+            for subject, row in selected.items()
+        }
+        return ValuationBatch(
+            session=session, capture_artifact_id=result["artifact_id"],
+            source_object_hash=snapshot.object_sha256, received_rows=len(seen), captures=captures,
+            missing_instruments=tuple(sorted(set(requested.values()) - captures.keys())),
+        )
+
+    def valuation_history(
+        self, symbol: str, market: Market, start: date, end: date, *, refresh: bool = False,
+    ) -> str:
+        """One bounded raw version for a security's descriptive multiple history."""
+        result, _ = self._capture(TushareQueryRequest(endpoint="daily_basic", params={
+            "ts_code": _code(symbol, market), "start_date": start.strftime("%Y%m%d"),
+            "end_date": end.strftime("%Y%m%d"),
+        }, refresh=refresh))
+        return str(result["artifact_id"])
 
     def macro_metrics(
         self, endpoint: Literal["cn_gdp", "cn_cpi"], period: str,
@@ -201,6 +264,42 @@ class TushareReferenceProvider(TushareStructuredProvider):
             object_hash=ref.sha256, input_hashes=[snapshot.object_sha256],
         )
         return capture
+
+
+def historical_multiple_observations(
+    state: StateStore, objects: ObjectStore, artifact_id: str, *, instrument: str,
+    field: str, as_of: datetime,
+) -> tuple[str, dict[date, Decimal | None]]:
+    """Replay one bounded range directly from registered vendor bytes in a single pass."""
+    record = state.artifact_record(artifact_id)
+    if record is None or record["type"] != "TushareStructuredCapture":
+        raise ValueError("historical sample requires registered daily_basic range")
+    digest = str(record["object_hash"])
+    capture = json.loads(objects.get_bytes(digest))
+    request = capture["request"]
+    params = request["params"]
+    market, symbol = instrument.split(":")
+    code = _code(symbol, Market(market))
+    snapshot = state.get_snapshot(capture["source_snapshot_id"])
+    if (request["endpoint"] != "daily_basic" or params.get("ts_code") != code
+            or not {"start_date", "end_date"} <= params.keys()
+            or snapshot is None or snapshot.object_sha256 != capture["source_object_hash"]
+            or snapshot.available_to_system_at > as_of
+            or snapshot.object_sha256 not in record["input_hashes"]):
+        raise ValueError("historical multiple range source, instrument or availability mismatch")
+    raw = json.loads(objects.get_bytes(snapshot.object_sha256))["data"]
+    result: dict[date, Decimal | None] = {}
+    for values in raw["items"]:
+        row = dict(zip(raw["fields"], values, strict=True))
+        day = datetime.strptime(row["trade_date"], "%Y%m%d").date()
+        if (row["ts_code"] != code or day in result or field not in row
+                or not params["start_date"] <= row["trade_date"] <= params["end_date"]
+                or snapshot.available_to_system_at < datetime.combine(day, time(15), SHANGHAI)):
+            raise ValueError("historical sample has duplicate or inconsistent source rows")
+        result[day] = _decimal(row[field]) if row[field] is not None else None
+    if len(result) != capture["record_count"]:
+        raise ValueError("historical registered row count differs from raw sample")
+    return digest, result
 
 
 def load_metric_capture(

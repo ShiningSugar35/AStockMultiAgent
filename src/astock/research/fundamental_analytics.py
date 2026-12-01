@@ -182,6 +182,8 @@ def dcf_fcff_value(
         or rate <= 0 or rate <= growth or growth <= -1
     ):
         raise ValueError("DCF requires positive discount rate above terminal growth")
+    if assumption.discount_rate_basis == "COST_OF_EQUITY":
+        raise ValueError("FCFF must be discounted at WACC")
     ordered = sorted(periods, key=lambda item: item.period_end)
     if not ordered:
         raise ValueError("DCF requires at least one forecast period")
@@ -197,6 +199,11 @@ def dcf_fcff_value(
         present_value += period.fcff / ((_ONE + rate) ** elapsed)
     assert ordered[-1].fcff is not None
     terminal_fcff = ordered[-1].fcff * (_ONE + growth)
+    if assumption.terminal_roic is not None:
+        if ordered[-1].nopat is None or ordered[-1].nopat <= 0 or growth > assumption.terminal_roic:
+            raise ValueError("stable ROIC requires positive NOPAT and feasible reinvestment")
+        reinvestment = growth / assumption.terminal_roic
+        terminal_fcff = ordered[-1].nopat * (_ONE + growth) * (_ONE - reinvestment)
     terminal_value = terminal_fcff / (rate - growth)
     present_value += terminal_value / ((_ONE + rate) ** times[-1])
     enterprise_value = present_value
@@ -236,6 +243,17 @@ def implied_terminal_growth(
         return None
     last_fcff = ordered[-1].fcff
     assert last_fcff is not None
+    if assumption.terminal_roic is not None:
+        high = min(rate - Decimal("0.005"), Decimal("0.15"), assumption.terminal_roic)
+        if high <= Decimal("-0.10") or ordered[-1].nopat is None or ordered[-1].nopat <= 0:
+            return None
+        def terminal_value(growth: Decimal) -> Decimal:
+            changed = assumption.model_copy(update={"terminal_growth": growth})
+            enterprise, _ = dcf_fcff_value(ordered, changed, valuation_date=valuation_date)
+            return enterprise
+        _, roots, _ = solve_bounded_driver(terminal_value, target=target_enterprise_value,
+                                            lower=Decimal("-0.10"), upper=high)
+        return roots[0] if len(roots) == 1 else None
     if last_fcff <= 0:
         return None
 

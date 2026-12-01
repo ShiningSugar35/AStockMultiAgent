@@ -100,11 +100,12 @@ def test_missing_paper_account_returns_structured_needs_info(tmp_path: Path) -> 
 
 
 def test_portfolio_alignment_uses_common_sessions_and_returns() -> None:
-    dates = [f"2026-07-{day:02d}" for day in range(1, 8)]
+    dates = [f"2026-07-{day:02d}" for day in (1, 2, 3, 6, 7, 8, 9)]
     histories = [
         _History(
             company_id="600001",
             market=Market.XSHG,
+            trading_sessions=tuple(dates),
             closes_by_date={date: 100.0 + index for index, date in enumerate(dates)},
             latest_close_fen=10_600,
             release_id="release:a",
@@ -114,6 +115,7 @@ def test_portfolio_alignment_uses_common_sessions_and_returns() -> None:
         _History(
             company_id="600002",
             market=Market.XSHG,
+            trading_sessions=tuple(dates),
             closes_by_date={date: 80.0 + 0.5 * index for index, date in enumerate(dates)},
             latest_close_fen=8_300,
             release_id="release:b",

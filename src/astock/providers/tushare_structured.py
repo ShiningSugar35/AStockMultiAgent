@@ -30,16 +30,20 @@ from astock.providers.http_resilience import configure_owned_http_client
 from astock.schemas import SourceSnapshot
 
 Endpoint = Literal[
-    "stock_basic", "daily", "weekly", "monthly", "daily_basic",
+    "stock_basic", "daily", "weekly", "monthly", "daily_basic", "index_basic", "index_daily",
     "income", "balancesheet", "cashflow", "cn_gdp", "cn_cpi",
 ]
 FINANCIAL = frozenset({"income", "balancesheet", "cashflow"})
 MARKET = frozenset({"daily", "weekly", "monthly", "daily_basic"})
+INDEX_ENDPOINTS = frozenset({"index_basic", "index_daily"})
+INDEX_CODE = re.compile(r"^(?:[HN]00300|[0-9]{6})\.(?:CSI|SH|SZ)$")
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 HTTP_ENDPOINT = "https://api.tushare.pro"
 FIELD_NAME = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 TS_CODE = re.compile(r"^[0-9]{6}\.(?:SH|SZ|BJ)$")
 PARAMETERS: dict[str, frozenset[str]] = {
+    "index_basic": frozenset({"symbol", "market", "ts_code"}),
+    "index_daily": frozenset({"ts_code", "trade_date", "start_date", "end_date"}),
     "stock_basic": frozenset({"ts_code", "name", "market", "list_status", "exchange", "is_hs"}),
     **{key: frozenset({"ts_code", "trade_date", "start_date", "end_date"})
        for key in MARKET},
@@ -51,6 +55,8 @@ PARAMETERS: dict[str, frozenset[str]] = {
 }
 PARAMETERS["income"] = PARAMETERS["income"] | {"f_ann_date"}
 IDENTITY_FIELDS: dict[str, tuple[str, ...]] = {
+    "index_basic": ("ts_code", "market", "name"),
+    "index_daily": ("ts_code", "trade_date"),
     "stock_basic": ("ts_code", "symbol", "name", "list_status", "list_date", "delist_date"),
     **{key: ("ts_code", "trade_date") for key in MARKET},
     **{key: ("ts_code", "ann_date", "f_ann_date", "end_date", "report_type", "comp_type")
@@ -59,6 +65,8 @@ IDENTITY_FIELDS: dict[str, tuple[str, ...]] = {
     "cn_cpi": ("month",),
 }
 DEFAULT_FIELDS: dict[str, tuple[str, ...]] = {
+    "index_basic": ("ts_code", "name", "market", "publisher"),
+    "index_daily": ("ts_code", "trade_date", "close"),
     "stock_basic": (
         *IDENTITY_FIELDS["stock_basic"], "area", "industry", "market", "exchange", "curr_type",
     ),
@@ -144,8 +152,7 @@ class TushareQueryRequest(BaseModel):
         if any(not FIELD_NAME.fullmatch(value) for value in self.fields):
             raise ValueError("Invalid Tushare field identifier")
         code = self.params.get("ts_code")
-        if code and not TS_CODE.fullmatch(code):
-            raise ValueError("Tushare requires one exchange-qualified security code")
+        self._check_security_code(code)
         if self.endpoint in FINANCIAL and not code:
             raise ValueError("The permitted financial endpoints require one ts_code")
         for name in ("trade_date", "start_date", "end_date", "ann_date", "f_ann_date", "period"):
@@ -160,7 +167,7 @@ class TushareQueryRequest(BaseModel):
             end = _date(self.params.get("end_date", ""))
             if not 0 <= (end - start).days <= 3660:
                 raise ValueError("Tushare date range must be ordered and at most ten years")
-        if self.endpoint in MARKET:
+        if self.endpoint in MARKET or self.endpoint == "index_daily":
             if not self.params.get("trade_date") and not (
                 code and self.params.get("start_date") and self.params.get("end_date")
             ):
@@ -180,6 +187,19 @@ class TushareQueryRequest(BaseModel):
             token = "q" if self.endpoint == "cn_gdp" else "m"
             _validate_macro_window(self.params, token)
         return self
+
+    def _check_security_code(self, code: str | None) -> None:
+        code_pattern = INDEX_CODE if self.endpoint in INDEX_ENDPOINTS else TS_CODE
+        if code and not code_pattern.fullmatch(code):
+            raise ValueError("Tushare requires one exchange-qualified security code")
+        if self.endpoint == "index_basic":
+            symbol = self.params.get("symbol", "")
+            if not code and not re.fullmatch(r"(?:[HN]00300|[0-9]{6})", symbol):
+                raise ValueError("Index directory requires a single bounded symbol")
+            if self.params.get("market", "CSI") not in {"CSI", "SSE", "SZSE"}:
+                raise ValueError("Unknown benchmark directory")
+        if self.endpoint == "index_daily" and not code:
+            raise ValueError("Index history requires one directory-qualified code")
 
     def wire_fields(self) -> tuple[str, ...]:
         fields = self.fields or DEFAULT_FIELDS[self.endpoint]
@@ -651,14 +671,73 @@ def _rows(
     return rows
 
 
+def _validate_market_row(row: dict[str, Any], request: TushareQueryRequest) -> None:
+    params = request.params
+    _finite_cells(row, {"ts_code", "trade_date"})
+    day = _date(row["trade_date"])
+    if params.get("trade_date") and day != _date(params["trade_date"]):
+        raise ValueError("requested trade date")
+    if params.get("start_date") and not (
+        _date(params["start_date"]) <= day <= _date(params["end_date"])
+    ):
+        raise ValueError("trade date window")
+    for key in ("open", "high", "low", "close", "vol", "amount"):
+        if key in row and not (request.endpoint == "index_daily" and row[key] is None):
+            number = Decimal(str(row[key]))
+            if (
+                not number.is_finite() or number < 0
+                or (key not in {"vol", "amount"} and number == 0)
+            ):
+                raise ValueError("invalid market number")
+    if all(row.get(key) is not None for key in ("open", "high", "low", "close")):
+        op, high, low, close = (
+            Decimal(str(row[key])) for key in ("open", "high", "low", "close")
+        )
+        if high < max(op, low, close) or low > min(op, high, close):
+            raise ValueError("OHLC")
+
+
+def _validate_financial_row(row: dict[str, Any], request: TushareQueryRequest) -> None:
+    params = request.params
+    end = _date(row["end_date"])
+    if params.get("period") and end != _date(params["period"]):
+        raise ValueError("report period")
+    announcement = row.get("f_ann_date") or row.get("ann_date")
+    if announcement:
+        published = _date(announcement)
+        if published < end:
+            raise ValueError("announcement before report period")
+    for name in ("ann_date", "f_ann_date"):
+        if row.get(name):
+            _date(row[name])
+    if params.get("report_type") and str(row["report_type"]) != params["report_type"]:
+        raise ValueError("report type")
+    for key in ("ann_date", "f_ann_date"):
+        if params.get(key) and row.get(key) != params[key]:
+            raise ValueError("requested announcement date")
+    if params.get("start_date") and row.get("ann_date") and not (
+        _date(params["start_date"]) <= _date(row["ann_date"]) <= _date(params["end_date"])
+    ):
+        raise ValueError("announcement date window")
+    _finite_cells(row, set(IDENTITY_FIELDS[request.endpoint]))
+    # Preserve every update/report type: never collapse restatements to one end_date.
+
+
 def _validate_row(row: dict[str, Any], request: TushareQueryRequest) -> None:
     params = request.params
     if request.endpoint not in {"cn_gdp", "cn_cpi"}:
         code = row["ts_code"]
-        if not isinstance(code, str) or TS_CODE.fullmatch(code) is None:
+        code_pattern = INDEX_CODE if request.endpoint in INDEX_ENDPOINTS else TS_CODE
+        if not isinstance(code, str) or code_pattern.fullmatch(code) is None:
             raise ValueError("security identity")
         if params.get("ts_code") and code != params["ts_code"]:
             raise ValueError("requested security identity")
+        if request.endpoint == "index_basic":
+            if params.get("symbol") and code.split(".")[0] != params["symbol"]:
+                raise ValueError("index symbol identity")
+            if params.get("market") and row["market"] != params["market"]:
+                raise ValueError("index market identity")
+            return
     if request.endpoint == "stock_basic":
         if row["symbol"] != row["ts_code"][:6]:
             raise ValueError("symbol identity")
@@ -669,52 +748,10 @@ def _validate_row(row: dict[str, Any], request: TushareQueryRequest) -> None:
             raise ValueError("listing status")
         if params.get("exchange") and row.get("exchange") != params["exchange"]:
             raise ValueError("exchange filter")
-    elif request.endpoint in MARKET:
-        _finite_cells(row, {"ts_code", "trade_date"})
-        day = _date(row["trade_date"])
-        if params.get("trade_date") and day != _date(params["trade_date"]):
-            raise ValueError("requested trade date")
-        if params.get("start_date") and not (
-            _date(params["start_date"]) <= day <= _date(params["end_date"])
-        ):
-            raise ValueError("trade date window")
-        for key in ("open", "high", "low", "close", "vol", "amount"):
-            if key in row:
-                number = Decimal(str(row[key]))
-                if (
-                    not number.is_finite() or number < 0
-                    or (key not in {"vol", "amount"} and number == 0)
-                ):
-                    raise ValueError("invalid market number")
-        if all(key in row for key in ("open", "high", "low", "close")):
-            op, high, low, close = (
-                Decimal(str(row[key])) for key in ("open", "high", "low", "close")
-            )
-            if high < max(op, low, close) or low > min(op, high, close):
-                raise ValueError("OHLC")
+    elif request.endpoint in MARKET or request.endpoint == "index_daily":
+        _validate_market_row(row, request)
     elif request.endpoint in FINANCIAL:
-        end = _date(row["end_date"])
-        if params.get("period") and end != _date(params["period"]):
-            raise ValueError("report period")
-        announcement = row.get("f_ann_date") or row.get("ann_date")
-        if announcement:
-            published = _date(announcement)
-            if published < end:
-                raise ValueError("announcement before report period")
-        for name in ("ann_date", "f_ann_date"):
-            if row.get(name):
-                _date(row[name])
-        if params.get("report_type") and str(row["report_type"]) != params["report_type"]:
-            raise ValueError("report type")
-        for key in ("ann_date", "f_ann_date"):
-            if params.get(key) and row.get(key) != params[key]:
-                raise ValueError("requested announcement date")
-        if params.get("start_date") and row.get("ann_date") and not (
-            _date(params["start_date"]) <= _date(row["ann_date"]) <= _date(params["end_date"])
-        ):
-            raise ValueError("announcement date window")
-        _finite_cells(row, set(IDENTITY_FIELDS[request.endpoint]))
-        # Preserve every update/report type: never collapse restatements to one end_date.
+        _validate_financial_row(row, request)
     else:
         key, token = ("quarter", "q") if request.endpoint == "cn_gdp" else ("month", "m")
         period = str(row[key])
@@ -740,7 +777,11 @@ def _semantics(endpoint: str) -> dict[str, Any]:
         "authority": "SECONDARY_STRUCTURED", "issuer_original_document": False,
         "null_is_not_zero": True, "source_units_preserved": True,
     }
-    if endpoint == "daily":
+    if endpoint == "index_basic":
+        common.update(temporal_scope="CURRENT_INDEX_DIRECTORY", code="PUBLISHER_QUALIFIED")
+    elif endpoint == "index_daily":
+        common.update(price="INDEX_POINTS", vol="LOT_100_SHARES", amount="THOUSAND_CNY")
+    elif endpoint == "daily":
         common.update(
             price="CNY_UNADJUSTED", vol="LOT_100_SHARES", amount="THOUSAND_CNY",
             pct_chg="PERCENT",

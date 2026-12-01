@@ -7,13 +7,16 @@ from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from enum import StrEnum
 from pathlib import Path
+from socket import gaierror
+from ssl import SSLError
 
 import httpx
 import yaml
 
-from astock.core.errors import AStockError, FailureClass
+from astock.core.errors import AStockError, FailureClass, StorageError
 from astock.core.logging import emit_operational_event
 from astock.core.project_root import resolve_project_root
+from astock.core.request_budget import RequestBudgetExhausted
 from astock.core.state import StateStore
 from astock.schemas.operational import OperationalSeverity
 
@@ -399,6 +402,28 @@ def classify_http_status(status_code: int) -> SourceFailureClass | None:
     if status_code in {502, 503, 504}:
         return SourceFailureClass.REMOTE_5XX
     return None
+
+
+def observed_failure_stage(error: BaseException) -> str:
+    """Only identify transport phases present in the actual exception chain."""
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        for kind, stage in (
+            (gaierror, "DNS"), (SSLError, "TLS"), (ConnectionRefusedError, "TCP"),
+            (httpx.HTTPStatusError, "HTTP"), (StorageError, "LOCAL"),
+            (RequestBudgetExhausted, "LOCAL"),
+        ):
+            if isinstance(current, kind):
+                return stage
+        current = current.__cause__ or current.__context__
+    failure = classify_source_error(error)
+    return {
+        SourceFailureClass.SCHEMA_DRIFT: "SCHEMA",
+        SourceFailureClass.COVERAGE_INCOMPLETE: "COVERAGE",
+        SourceFailureClass.LOCAL_CORRUPTION: "LOCAL",
+    }.get(failure, "UNKNOWN")
 
 
 def classify_source_error(error: BaseException) -> SourceFailureClass:

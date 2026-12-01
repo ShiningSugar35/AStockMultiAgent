@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from itertools import pairwise
 from math import fsum, sqrt
+from typing import Any
 
 import numpy as np
 from sklearn.cluster import AgglomerativeClustering
 from sklearn.covariance import LedoitWolf
+
+from astock.core.hashing import content_hash
+from astock.schemas.portfolio import GapReturn, PortfolioRiskWindow
 
 _ANNUALIZATION = 252.0
 _WEIGHT_TOLERANCE = 1e-10
@@ -21,19 +26,30 @@ class AlignedPortfolioData:
     common_session_count: int
     covariance: np.ndarray
     correlation: np.ndarray
+    sessions: tuple[str, ...] = ()
+    all_asset_edges: np.ndarray | None = None
+    all_benchmark_edges: np.ndarray | None = None
+    return_dates: tuple[str, ...] = ()
+    missing_sessions: dict[str, list[str]] = field(default_factory=dict)
+    gap_returns: tuple[GapReturn, ...] = ()
+
+    @property
+    def path_complete(self) -> bool:
+        return not self.sessions or self.common_session_count == len(self.sessions) - 1
+
 
 
 @dataclass(frozen=True, slots=True)
 class PortfolioRiskStatistics:
-    annualized_return: float
+    annualized_return: float | None
     annualized_volatility: float
     annualized_downside_deviation: float
-    beta_to_benchmark: float
-    annualized_tracking_error: float
-    max_drawdown: float
+    beta_to_benchmark: float | None
+    annualized_tracking_error: float | None
+    max_drawdown: float | None
     historical_var_95: float
     historical_cvar_95: float
-    historical_cdar_95: float
+    historical_cdar_95: float | None
     concentration_hhi: float
     effective_number_of_positions: float
     max_abs_pair_correlation: float
@@ -47,22 +63,41 @@ def align_return_histories(
     *,
     lookback_sessions: int,
     minimum_sessions: int,
+    trading_sessions: tuple[str, ...],
 ) -> AlignedPortfolioData:
-    common_dates = set(benchmark_closes)
-    for history in close_histories:
-        common_dates &= set(history)
-    dates = sorted(common_dates)[-(lookback_sessions + 1) :]
-    if len(dates) < minimum_sessions + 1:
+    if not company_ids or len(company_ids) != len(close_histories):
+        raise ValueError("portfolio asset identities and histories must correspond")
+    if tuple(sorted(set(trading_sessions))) != trading_sessions:
+        raise ValueError("exchange sessions must be ordered and unique")
+    sessions = trading_sessions[-(lookback_sessions + 1) :]
+    missing = {}
+    gaps = []
+    for company, history in [*zip(company_ids, close_histories, strict=True),
+                             ("BENCHMARK", benchmark_closes)]:
+        observed = [i for i, day in enumerate(sessions) if day in history]
+        values = [history[sessions[i]] for i in observed]
+        if any(not np.isfinite(value) or value <= 0 for value in values):
+            raise ValueError("portfolio closes must be finite and positive")
+        missing[company] = [day for day in sessions if day not in history]
+        for before, after in pairwise(observed):
+            if after - before > 1:
+                start, end = sessions[before], sessions[after]
+                gaps.append(GapReturn(asset=company, start_session=start, end_session=end,
+                                      span_sessions=after - before,
+                                      cumulative_return=history[end] / history[start] - 1))
+    def daily_edges(history: dict[str, float]) -> np.ndarray:
+        return np.asarray([
+            history[b] / history[a] - 1 if a in history and b in history else np.nan
+            for a, b in pairwise(sessions)
+        ])
+
+    full_assets = np.column_stack([daily_edges(history) for history in close_histories])
+    full_benchmark = daily_edges(benchmark_closes)
+    valid = np.all(np.isfinite(full_assets), axis=1)
+    asset_returns = full_assets[valid]
+    benchmark_returns = full_benchmark[valid]
+    if len(asset_returns) < max(2, minimum_sessions):
         raise ValueError("portfolio has insufficient common point-in-time sessions")
-    asset_prices = np.array(
-        [[history[date] for history in close_histories] for date in dates],
-        dtype=float,
-    )
-    benchmark_prices = np.array([benchmark_closes[date] for date in dates], dtype=float)
-    asset_returns = asset_prices[1:] / asset_prices[:-1] - 1.0
-    benchmark_returns = benchmark_prices[1:] / benchmark_prices[:-1] - 1.0
-    if not np.isfinite(asset_returns).all() or not np.isfinite(benchmark_returns).all():
-        raise ValueError("portfolio return matrix contains non-finite values")
     if asset_returns.shape[1] == 1:
         variance = float(np.var(asset_returns[:, 0], ddof=1))
         covariance = np.array([[max(variance, 1e-12)]], dtype=float)
@@ -84,6 +119,12 @@ def align_return_histories(
         asset_returns=asset_returns,
         benchmark_returns=benchmark_returns,
         common_session_count=asset_returns.shape[0],
+        sessions=sessions,
+        return_dates=tuple(day for day, ok in zip(sessions[1:], valid, strict=True) if ok),
+        all_asset_edges=full_assets,
+        all_benchmark_edges=full_benchmark,
+        missing_sessions=missing,
+        gap_returns=tuple(gaps),
         covariance=covariance,
         correlation=correlation,
     )
@@ -110,29 +151,23 @@ def portfolio_risk_statistics(
     annualized_downside_deviation = float(
         sqrt(max(float(np.mean(downside**2)), 0.0) * _ANNUALIZATION)
     )
-    benchmark_variance = float(np.var(benchmark_returns, ddof=1))
-    beta = (
-        float(np.cov(portfolio_returns, benchmark_returns, ddof=1)[0, 1])
-        / benchmark_variance
-        if benchmark_variance > 1e-15
-        else 0.0
+    pairs = np.isfinite(benchmark_returns)
+    paired_portfolio = portfolio_returns[pairs]
+    paired_benchmark = benchmark_returns[pairs]
+    beta = benchmark_beta(paired_portfolio, paired_benchmark)
+    tracking_error = (
+        float(np.std(paired_portfolio - paired_benchmark, ddof=1) * sqrt(_ANNUALIZATION))
+        if len(paired_benchmark) >= 2 else None
     )
-    tracking_error = float(
-        np.std(portfolio_returns - benchmark_returns, ddof=1) * sqrt(_ANNUALIZATION)
-    )
-    compounded = float(np.prod(1.0 + portfolio_returns))
-    annualized_return = (
-        compounded ** (_ANNUALIZATION / aligned.common_session_count) - 1.0
-        if compounded > 0
-        else -1.0
-    )
-    cumulative = np.cumprod(1.0 + portfolio_returns)
-    running_peak = np.maximum(1.0, np.maximum.accumulate(cumulative))
-    drawdowns = 1.0 - cumulative / running_peak
-    max_drawdown = float(np.max(drawdowns))
-    drawdown_quantile = float(np.quantile(drawdowns, 0.95))
-    drawdown_tail = drawdowns[drawdowns >= drawdown_quantile]
-    cdar95 = float(drawdown_tail.mean()) if drawdown_tail.size else max_drawdown
+    annualized_return = max_drawdown = cdar95 = None
+    if aligned.path_complete:
+        cumulative = np.cumprod(1.0 + portfolio_returns)
+        annualized_return = float(cumulative[-1] ** (_ANNUALIZATION / len(cumulative)) - 1)
+        running_peak = np.maximum(1.0, np.maximum.accumulate(cumulative))
+        drawdowns = 1.0 - cumulative / running_peak
+        max_drawdown = float(np.max(drawdowns))
+        drawdown_tail = drawdowns[drawdowns >= np.quantile(drawdowns, 0.95)]
+        cdar95 = float(drawdown_tail.mean())
     quantile = float(np.quantile(portfolio_returns, 0.05))
     tail = portfolio_returns[portfolio_returns <= quantile]
     var95 = max(0.0, -quantile)
@@ -168,6 +203,86 @@ def portfolio_risk_statistics(
         effective_number_of_positions=effective_n,
         max_abs_pair_correlation=max_corr,
         risk_contribution_fractions=fractions,
+    )
+
+
+def benchmark_beta(returns: np.ndarray, benchmark: np.ndarray) -> float | None:
+    mask = np.isfinite(benchmark) & np.isfinite(returns)
+    if mask.sum() < 2:
+        return None
+    matched = benchmark[mask]
+    variance = float(np.var(matched, ddof=1))
+    if variance < 1e-15:
+        return None
+    return float(np.cov(returns[mask], matched, ddof=1)[0, 1]) / variance
+
+
+def _pair_correlation(sample: np.ndarray) -> float | None:
+    if len(sample) < 2 or np.any(np.ptp(sample, axis=0) <= 1e-14):
+        return None
+    return float(np.clip(np.corrcoef(sample.T)[0, 1], -1.0, 1.0))
+
+
+def risk_window(
+    aligned: AlignedPortfolioData, weights: np.ndarray, *, target: int,
+    downside_threshold: float, input_versions: dict[str, Any],
+) -> PortfolioRiskWindow:
+    stats = portfolio_risk_statistics(aligned, weights)
+    returns = aligned.asset_returns @ weights
+    # Prices are decimal observations. Ignore machine epsilon around strict threshold equality.
+    benchmark = aligned.benchmark_returns
+    down = (benchmark < downside_threshold) & ~np.isclose(
+        benchmark, downside_threshold, atol=1e-14, rtol=0,
+    )
+    sample = aligned.asset_returns[down]
+    full = aligned.all_asset_edges
+    full_benchmark = aligned.all_benchmark_edges
+    assert full is not None and full_benchmark is not None
+    stress_days = (full_benchmark < downside_threshold) & ~np.isclose(
+        full_benchmark, downside_threshold, atol=1e-14, rtol=0,
+    )
+    pairs = {}
+    conditional = {}
+    pair_counts = {}
+    conditional_counts = {}
+    for i, left in enumerate(aligned.company_ids):
+        for j in range(i + 1, len(aligned.company_ids)):
+            right = aligned.company_ids[j]
+            name = "|".join(sorted((left, right)))
+            values = full[:, [i, j]]
+            valid_pair = np.all(np.isfinite(values), axis=1)
+            pair = values[valid_pair]
+            conditioned = values[valid_pair & stress_days]
+            pair_counts[name] = len(pair)
+            conditional_counts[name] = len(conditioned)
+            pairs[name] = _pair_correlation(pair)
+            conditional[f"{left}:{right}"] = _pair_correlation(conditioned)
+    return PortfolioRiskWindow(
+        target_sessions=target, start_session=aligned.sessions[0], end_session=aligned.sessions[-1],
+        valid_return_count=len(returns), benchmark_pair_count=int(np.isfinite(benchmark).sum()),
+        es_tail_count=int((returns <= np.quantile(returns, .05)).sum()),
+        path_complete=aligned.path_complete, missing_sessions_by_asset=aligned.missing_sessions,
+        lost_adjacent_edges_count=len(aligned.sessions) - 1 - len(returns),
+        excluded_gap_returns_count=len(aligned.gap_returns), gap_returns=list(aligned.gap_returns),
+        annualized_volatility=stats.annualized_volatility,
+        historical_cvar_95=stats.historical_cvar_95,
+        beta_to_benchmark=stats.beta_to_benchmark,
+        annualized_tracking_error=stats.annualized_tracking_error,
+        annualized_return=stats.annualized_return, max_drawdown=stats.max_drawdown,
+        historical_cdar_95=stats.historical_cdar_95, downside_threshold=downside_threshold,
+        market_down_dates=[d for d, use in zip(aligned.return_dates, down, strict=True) if use],
+        conditional_mean_return=float(returns[down].mean()) if down.any() else None,
+        conditional_common_decline_count=int(np.all(sample < 0, axis=1).sum()),
+        pair_correlations=pairs, pair_sample_counts=pair_counts,
+        conditional_pair_sample_counts=conditional_counts,
+        conditional_correlations=conditional, conditional_sample_unstable=len(sample) < 5,
+        signed_risk_contributions=dict(zip(
+            aligned.company_ids, stats.risk_contribution_fractions.tolist(), strict=True,
+        )),
+        window_input_hash=content_hash({"versions": input_versions, "target": target,
+                                       "sessions": aligned.sessions, "edges": aligned.return_dates,
+                                       "threshold": downside_threshold,
+                                       "weights": weights.tolist()}),
     )
 
 

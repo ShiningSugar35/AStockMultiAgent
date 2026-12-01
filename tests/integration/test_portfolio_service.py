@@ -95,6 +95,7 @@ def _history(
         company_id=company_id,
         market=market,
         closes_by_date=closes,
+        trading_sessions=tuple(closes),
         latest_close_fen=int(round(price * 100)),
         release_id=release_id,
         release_object_hash=object_hash,
@@ -262,6 +263,7 @@ def test_portfolio_analysis_persists_risk_metrics_and_audits(tmp_path: Path) -> 
     assert report.status is PortfolioAnalysisStatus.READY
     assert report.metrics is not None
     assert report.metrics.historical_cvar_95 >= report.metrics.historical_var_95
+    assert report.metrics.historical_cdar_95 is not None and report.metrics.max_drawdown is not None
     assert report.metrics.historical_cdar_95 <= report.metrics.max_drawdown + 1e-12
     assert report.metrics.annualized_downside_deviation >= 0
     artifact_id = f"PortfolioAnalysisReport:{report.report_id}"

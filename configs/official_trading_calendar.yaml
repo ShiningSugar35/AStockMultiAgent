@@ -36,3 +36,50 @@ years:
       - {name: 端午节, start: "2026-06-19", end: "2026-06-21"}
       - {name: 中秋节, start: "2026-09-25", end: "2026-09-27"}
       - {name: 国庆节, start: "2026-10-01", end: "2026-10-07"}
+  "2024":
+    published_at: "2023-12-26T23:59:59+08:00"
+    verified_at: "2026-12-01T16:00:00+08:00"
+    sources:
+      XSHG:
+        authority: 上海证券交易所
+        title: 2024年部分节假日休市安排
+        url: https://www.sse.com.cn/disclosure/announcement/general/c/c_20231226_5733939.shtml
+      XSHE:
+        authority: 深圳证券交易所
+        title: 2024年部分节假日休市安排
+        url: https://www.szse.cn/disclosure/notice/t20231226_605108.html
+      BJSE:
+        authority: 北京证券交易所
+        title: 2024年部分节假日休市安排
+        url: https://www.bse.cn/Rest_arrangement/200020259.html
+    closures:
+      - {name: 元旦, start: "2024-01-01", end: "2024-01-01"}
+      - {name: 春节, start: "2024-02-09", end: "2024-02-17"}
+      - {name: 清明, start: "2024-04-04", end: "2024-04-06"}
+      - {name: 劳动节, start: "2024-05-01", end: "2024-05-05"}
+      - {name: 端午, start: "2024-06-10", end: "2024-06-10"}
+      - {name: 中秋, start: "2024-09-15", end: "2024-09-17"}
+      - {name: 国庆, start: "2024-10-01", end: "2024-10-07"}
+  "2025":
+    published_at: "2024-12-23T23:59:59+08:00"
+    verified_at: "2026-12-01T16:00:00+08:00"
+    sources:
+      XSHG:
+        authority: 上海证券交易所
+        title: 2025年部分节假日休市安排
+        url: https://www.sse.com.cn/disclosure/announcement/general/c/c_20241223_10767108.shtml
+      XSHE:
+        authority: 深圳证券交易所
+        title: 2025年部分节假日休市安排
+        url: https://www.szse.cn/disclosure/notice/general/t20241223_611283.html
+      BJSE:
+        authority: 北京证券交易所
+        title: 2025年部分节假日休市安排
+        url: https://www.bse.cn/important_news/200024437.html
+    closures:
+      - {name: 元旦, start: "2025-01-01", end: "2025-01-01"}
+      - {name: 春节, start: "2025-01-28", end: "2025-02-04"}
+      - {name: 清明, start: "2025-04-04", end: "2025-04-06"}
+      - {name: 劳动节, start: "2025-05-01", end: "2025-05-05"}
+      - {name: 端午, start: "2025-05-31", end: "2025-06-02"}
+      - {name: 国庆中秋, start: "2025-10-01", end: "2025-10-08"}

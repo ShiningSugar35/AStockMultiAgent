@@ -9,7 +9,7 @@ from typing import Literal
 from pydantic import AwareDatetime, Field, field_validator, model_validator
 
 from astock.schemas.base import AStockModel
-from astock.schemas.institutional_research import QualitativeResearchBasis
+from astock.schemas.institutional_research import PricePressureAttack, QualitativeResearchBasis
 from astock.schemas.policy_transmission import EvidenceQuote, PolicyMeasure
 
 
@@ -218,6 +218,9 @@ class IndependentBullCase(AStockModel):
 
 class IndependentBearCase(AStockModel):
     schema_version: str = "independent-bear-case-v1"
+    pressure_attack: PricePressureAttack | None = Field(
+        default=None, exclude_if=lambda v: v is None,
+    )
     as_of: AwareDatetime
     company_id: str = Field(pattern=r"^\d{6}$")
     independent_context_id: str = Field(min_length=1)

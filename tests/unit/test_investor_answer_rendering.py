@@ -242,6 +242,19 @@ def test_company_research_without_an_opposing_case_does_not_invent_one(pipeline)
 
 
 def test_domain_internal_text_cannot_cross_the_final_public_audit(pipeline) -> None:
+    _assert_protected_projection_rejected(pipeline, "MarketPriceAnchor CLAIM_IDS_REQUIRED")
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [r"材料位于 C:\Users\fixture\private.txt。", "password=" + "PUBLIC_TEST_ONLY"],
+    ids=["private-path", "synthetic-credential"],
+)
+def test_domain_private_text_cannot_cross_the_final_public_audit(pipeline, statement: str) -> None:
+    _assert_protected_projection_rejected(pipeline, statement)
+
+
+def _assert_protected_projection_rejected(pipeline, statement: str) -> None:
     projector, inputs, _, _, _ = pipeline
     context = inputs.outputs["COMPANY_RESEARCH"][0]
     assert isinstance(context, InstitutionalDecisionContext)
@@ -250,7 +263,7 @@ def test_domain_internal_text_cannot_cross_the_final_public_audit(pipeline) -> N
             "draft": context.draft.model_copy(
                 update={
                     "investment_thesis": context.draft.investment_thesis.model_copy(
-                        update={"statement": "MarketPriceAnchor CLAIM_IDS_REQUIRED"}
+                        update={"statement": statement}
                     ),
                 }
             )

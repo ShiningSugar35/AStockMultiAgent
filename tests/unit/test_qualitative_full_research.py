@@ -26,7 +26,9 @@ from astock.schemas.full_research import (
 )
 from astock.schemas.institutional_research import (
     CompanyArchetype,
+    InstitutionalArtifactStatus,
     InstitutionalDecisionContext,
+    InstitutionalDecisionContextDraft,
     MarketPriceAnchor,
     QualitativeResearchBasis,
     ValuationPack,
@@ -104,8 +106,8 @@ def test_qualitative_receipt_allocates_capital_without_numeric_return_or_kelly(
         assert position.sizing.scenario_kelly_weight is None
         assert position.sizing.kelly_fraction is None
         assert position.sizing.allocation_basis == "EQUAL_BUDGET_QUALIFIED_CANDIDATES"
-    if count == 1:
-        assert receipt.portfolio.positions[0].sizing.budget_before_rounding == Decimal("100000")
+        if count == 1:
+            assert position.sizing.budget_before_rounding == Decimal("100000")
     assert receipt.portfolio.factor_exposures["VALUE"] is None
     for execution in receipt.execution_plans:
         assert execution.scenario_profit_rmb is None
@@ -165,7 +167,8 @@ def test_qualitative_mode_cannot_bypass_company_quality_veto(
 ) -> None:
     receipt = full._build_receipt(
         FullResearchRecommendationService(), full._request("本金10万元，请推荐股票"),
-        **{kind: True},
+        financial_veto=kind == "financial_veto",
+        governance_veto=kind == "governance_veto",
     )
     assert not receipt.portfolio.positions
     assert not receipt.candidate_rankings[0].eligible
@@ -187,7 +190,44 @@ def test_explicit_numeric_factor_limit_remains_binding_when_unquantified(
     portfolio = service.build_portfolio(
         contract, (full._candidate(code, full._factor(code)),), (full._valuation(code),),
     )
+    assert not portfolio.positions
+    assert "ALLOCATION_SEARCH_REQUIRES_CONTINUATION" in portfolio.constraint_violations
     assert "FACTOR_DATA_UNAVAILABLE:VALUE" in portfolio.constraint_violations
+    assert "FACTOR_DATA_UNAVAILABLE:EARNINGS_REVISION" in portfolio.constraint_violations
+    assert portfolio.factor_exposures["VALUE"] is None
+    assert portfolio.factor_exposures["EARNINGS_REVISION"] is None
+    request = full._request("本金10万元，请推荐股票").model_copy(
+        update={"metadata": {"portfolio_assumptions": {"max_factor_abs_exposure": 0.3}}},
+    )
+    receipt = full._build_receipt(service, request, candidate_count=1)
+    assert not receipt.risk_audit.factor_constraint_pass
+    assert receipt.publication.status == "BLOCKED"
+
+
+def test_feasible_factor_allocation_does_not_inherit_an_unselected_names_gaps(
+    qualitative_components,
+) -> None:
+    service = FullResearchRecommendationService()
+    # A small real lattice leaves enough budget to prove maximality under the factor rule.
+    request = full._request("本金1万元，请推荐股票").model_copy(
+        update={"metadata": {"portfolio_assumptions": {"max_factor_abs_exposure": 1}}},
+    )
+    unknown, known = "600001.XSHG", "600002.XSHG"
+    complete = full._factor(known).model_copy(update={
+        "value": Decimal("0.3"), "earnings_revision": Decimal("0.3"),
+    })
+    assert not complete.missing_dimensions()
+    portfolio = service.build_portfolio(
+        service.request_contract(request),
+        (full._candidate(unknown, full._factor(unknown)), full._candidate(known, complete)),
+        (full._valuation(unknown), full._valuation(known)),
+    )
+    assert portfolio.allocation_audit["status"] == "BEST_VERIFIED_FEASIBLE_FOUND"
+    assert set(portfolio.allocation_exclusions) == {unknown}
+    assert tuple(position.instrument_id for position in portfolio.positions) == (known,)
+    assert portfolio.factor_exposures["VALUE"] is not None
+    assert not any(reason.startswith("FACTOR_DATA_UNAVAILABLE:")
+                   for reason in portfolio.constraint_violations)
 
 
 def test_numeric_claims_cannot_hide_inside_a_qualitative_valuation() -> None:
@@ -244,7 +284,7 @@ def test_qualitative_registered_company_and_valuation_use_existing_source_verifi
     )
     pack = ValuationPack(
         valuation_id="qualitative-value", company_id="600001", as_of=NOW,
-        archetype=CompanyArchetype.STABLE_OPERATING, status="READY",
+        archetype=CompanyArchetype.STABLE_OPERATING, status=InstitutionalArtifactStatus.READY,
         forecast_pack_artifact_id=None, forecast_pack_object_hash=None,
         results=[], value_range_low=None, value_range_high=None, qualitative_basis=basis,
         market_implied_expectations=[], sensitivity_table=[],
@@ -268,13 +308,13 @@ def test_qualitative_registered_company_and_valuation_use_existing_source_verifi
         context_id="qualitative-company", company_id="600001", as_of=NOW,
         fundamental_model_bundle_artifact_id=None, fundamental_model_bundle_object_hash=None,
         qualitative_basis=basis,
-        draft={
+        draft=InstitutionalDecisionContextDraft.model_validate({
             "decision_question": "是否可投入本笔规划本金",
             "decision_horizon_end": "2027-09-11",
             "investment_thesis": statement, "variant_perception": statement,
             "key_driver_ids": ["cash_conversion", "competition", "demand"],
             "competing_hypotheses": [statement],
-        },
+        }),
         claim_ids=[], evidence_ids=[evidence_id],
         source_artifact_ids=[registration["artifact_id"]],
         source_object_hashes=[registration["object_hash"]], created_at=NOW,

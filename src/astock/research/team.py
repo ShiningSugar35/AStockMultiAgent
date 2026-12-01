@@ -796,6 +796,13 @@ class ResearchTeamService:
                 raise RoleFieldError(
                     "member_artifact_ids", "role output references an unavailable member artifact",
                 ) from exc
+            if task.role is ResearchTaskRole.VALUATION and record["type"] == "ValuationPack":
+                from astock.research.price_pressure import freeze_role_price_pressure
+
+                valuation = ValuationPack.model_validate_json(original)
+                member_artifact_id, member_hash = freeze_role_price_pressure(
+                    self.state, self.objects, valuation, member_artifact_id, member_hash,
+                )
             if record["type"] in {"PolicyRegimeProfile", "IndustryResearchOutcome"}:
                 model = (
                     PolicyRegimeProfile if record["type"] == "PolicyRegimeProfile"
@@ -1532,6 +1539,7 @@ class ResearchTeamService:
         unknown_checks = set(request.checks) - set(required)
         if unknown_checks:
             raise ValueError("readiness request contains unknown checks")
+        inputs = self._readiness_input_hashes(plan)
         derived = self._derived_readiness_checks(plan)
         passed = {
             check
@@ -1544,16 +1552,22 @@ class ResearchTeamService:
             passed.add("TEAM_DAG_COMPLETE")
         missing = sorted(set(required) - passed)
         ready = not missing
+        if inputs != self._readiness_input_hashes(plan):
+            raise ValueError("research role inputs changed during readiness evaluation; retry")
         timestamp = request.created_at
         identity = {
             "plan_id": request.plan_id,
             "required": required,
             "passed": sorted(passed),
             "missing": missing,
-            "created_at": timestamp.isoformat(),
         }
+        legacy_id = "full-research-input-readiness:" + content_hash(identity)
+        legacy = self.state.artifact_record(f"FullResearchInputReadinessReport:{legacy_id}")
+        report_id = legacy_id if legacy and legacy["input_hashes"] == inputs else (
+            "full-research-input-readiness:" + content_hash({**identity, "inputs": inputs})
+        )
         report = FullResearchInputReadinessReport(
-            report_id="full-research-input-readiness:" + content_hash(identity),
+            report_id=report_id,
             plan_id=request.plan_id,
             status=(
                 FullResearchInputReadinessStatus.READY
@@ -1566,14 +1580,7 @@ class ResearchTeamService:
             full_research_input_ready=ready,
             created_at=timestamp,
         )
-        ref = self.objects.put_json(report.model_dump(mode="json"))
-        self.state.register_artifact(
-            artifact_id=f"FullResearchInputReadinessReport:{report.report_id}",
-            artifact_type="FullResearchInputReadinessReport",
-            schema_version=report.schema_version,
-            object_hash=ref.sha256,
-            input_hashes=self._readiness_input_hashes(plan),
-        )
+        report, object_hash = self._persist_readiness_version(report, inputs)
         self.state.set_checkpoint(
             scope_type="full-research-input-readiness",
             scope_key=request.plan_id,
@@ -1582,7 +1589,7 @@ class ResearchTeamService:
                 "full_research_input_ready": ready,
             },
             status=report.status.value,
-            object_hash=ref.sha256,
+            object_hash=object_hash,
         )
         if plan is not None:
             self.state.set_checkpoint(
@@ -1598,9 +1605,38 @@ class ResearchTeamService:
                     if ready
                     else ResearchTeamTaskState.BLOCKED.value
                 ),
-                object_hash=ref.sha256,
+                object_hash=object_hash,
             )
         return report
+
+    def _persist_readiness_version(
+        self, report: FullResearchInputReadinessReport, inputs: list[str],
+    ) -> tuple[FullResearchInputReadinessReport, str]:
+        """Repeated evaluations of one dependency graph return the first registered bytes."""
+        artifact_id = f"FullResearchInputReadinessReport:{report.report_id}"
+        record = self.state.artifact_record(artifact_id)
+        if record is None:
+            digest = self.objects.put_json(report.model_dump(mode="json")).sha256
+            try:
+                self.state.register_artifact(
+                    artifact_id=artifact_id, artifact_type="FullResearchInputReadinessReport",
+                    schema_version=report.schema_version, object_hash=digest, input_hashes=inputs,
+                )
+            except ValueError:
+                record = self.state.artifact_record(artifact_id)
+                if record is None:
+                    raise
+            else:
+                return report, digest
+        if record["type"] != "FullResearchInputReadinessReport" or record["input_hashes"] != inputs:
+            raise ValueError("readiness registry does not bind these research role results")
+        digest = str(record["object_hash"])
+        frozen = FullResearchInputReadinessReport.model_validate_json(
+            self.objects.get_bytes(digest)
+        )
+        if frozen.model_dump(exclude={"created_at"}) != report.model_dump(exclude={"created_at"}):
+            raise ValueError("registered readiness differs from its evaluated facts")
+        return frozen, digest
 
     def _required_checks(self, plan: ResearchTeamPlan | None) -> tuple[str, ...]:
         if plan is not None and plan.scope is ResearchTeamScope.COMPANY:
@@ -2235,7 +2271,11 @@ class ResearchTeamService:
         if plan_record is not None:
             hashes.add(str(plan_record["object_hash"]))
         for task in plan.tasks:
-            checkpoint = self._task_checkpoint(plan.plan_id, task.task_id)
+            if task.role is ResearchTaskRole.RECOMMENDATION_GATE:
+                continue
+            checkpoint = self.state.get_checkpoint(
+                "research-team-task", f"{plan.plan_id}:{task.task_id}",
+            )
             if checkpoint is not None and checkpoint.get("object_hash"):
                 hashes.add(str(checkpoint["object_hash"]))
         return sorted(hashes)

@@ -55,6 +55,8 @@
 
 material investment request（荐股、买卖判断、持仓处置、组合推荐）统一使用 `FULL_RESEARCH_RECOMMENDATION`，只有最终 `RecommendationResearchReceipt + Publication Gate` 允许 investor view 后才进入本合同。Seed/Candidate/Acquisition/Team/Committee/Portfolio 中间态不具公共投资结论资格；展示层不得用“下一步可以继续研究”把上游仍可自动完成的工作转交用户。完整但非交易决策型公司研究可使用 `DEEP_RESEARCH`；`COMPANY_QUICK_VIEW` 只服务非决策快速事实/研究。canonical narrative 已明确 task type 时，网关只能升级到对应决策级预算，不得反向降级或改变研究事实。
 
+新封存的组合回执在 `public_research_narrative` 中保存同一份 `ResearchNarrativeBundle`。封存时，逐股价格条件须匹配注册的估值工件、委员会对独立反方的原文答复，以及该证券披露原件的页或段落摘录。公开文本保留情景方向、成立条件、独立反证、委员会裁决、复核触发条件和组合实际取舍。快答和正式报告复用 `reviewed_claims_hash` 对应的底稿。编辑超时或改动关键判断时，展示层从已核内容确定性恢复，继续执行隐私和内部信息检查。
+
 ## 4. 事实等价门
 
 事实保护由两个方向共同构成：

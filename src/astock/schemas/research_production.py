@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 from enum import StrEnum
 from typing import Literal
 
@@ -326,6 +327,40 @@ class CatalystKPIRule(AStockModel):
     kpi_id: str = Field(min_length=1)
     comparison: KPIComparison
     threshold: float = Field(allow_inf_nan=False)
+    rule_version: str | None = Field(default=None, min_length=1, exclude_if=lambda v: v is None)
+    unit: str | None = Field(default=None, min_length=1, exclude_if=lambda v: v is None)
+    period_basis: Literal["SINGLE_QUARTER", "SINGLE_YEAR", "CUMULATIVE", "POINT_IN_TIME"] | None = (
+        Field(default=None, exclude_if=lambda v: v is None)
+    )
+    consecutive_periods: int = Field(default=1, ge=1, le=8, exclude_if=lambda v: v == 1)
+    threshold_basis: str | None = Field(default=None, min_length=1, exclude_if=lambda v: v is None)
+    observation_route: Literal["STRUCTURED", "ANNOUNCEMENT"] | None = Field(
+        default=None, exclude_if=lambda v: v is None,
+    )
+    source_fact_path: str | None = Field(default=None, min_length=1, exclude_if=lambda v: v is None)
+    announcement_categories: tuple[str, ...] = Field(default=(), exclude_if=lambda v: not v)
+    report_sections: tuple[str, ...] = Field(default=(), exclude_if=lambda v: not v)
+    independent_risk_reason: str | None = Field(
+        default=None, min_length=1, exclude_if=lambda v: v is None,
+    )
+
+    @model_validator(mode="after")
+    def validate_rule_semantics(self) -> CatalystKPIRule:
+        if self.rule_version is not None and not all(
+            (self.unit, self.period_basis, self.threshold_basis, self.observation_route)
+        ):
+            raise ValueError("versioned thesis rule requires unit, period, basis and route")
+        if self.consecutive_periods > 1 and self.period_basis not in {
+            "SINGLE_QUARTER", "SINGLE_YEAR",
+        }:
+            raise ValueError("continuous windows require comparable standalone periods")
+        if self.observation_route == "STRUCTURED" and not self.source_fact_path:
+            raise ValueError("structured thesis rule requires a registered fact path")
+        if self.observation_route == "ANNOUNCEMENT" and not (
+            self.announcement_categories or self.report_sections
+        ):
+            raise ValueError("announcement thesis rule requires applicable categories or sections")
+        return self
 
 
 class CatalystRecordRequest(AStockModel):
@@ -336,6 +371,9 @@ class CatalystRecordRequest(AStockModel):
     expected_from: AwareDatetime
     expected_to: AwareDatetime
     status: CatalystStatus = CatalystStatus.EXPECTED
+    supersedes_catalyst_id: str | None = Field(
+        default=None, exclude_if=lambda v: v is None,
+    )
     kpi_rules: list[CatalystKPIRule] = Field(default_factory=list)
     affected_modules: list[ResearchModule] = Field(min_length=1)
     source_artifact_ids: list[str] = Field(default_factory=list)
@@ -366,10 +404,37 @@ class CatalystRecord(CatalystRecordRequest):
 
 class ThesisKPIObservation(AStockModel):
     kpi_id: str = Field(min_length=1)
-    value: float = Field(allow_inf_nan=False)
+    value: float | None = Field(default=None, allow_inf_nan=False)
     observed_at: AwareDatetime
     source_artifact_id: str = Field(min_length=1)
     source_object_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    availability: Literal["OBSERVED", "NOT_DISCLOSED", "QUERY_FAILED", "PARSE_FAILED"] = Field(
+        default="OBSERVED", exclude_if=lambda v: v == "OBSERVED",
+    )
+    rule_version: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    unit: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    period_basis: Literal["SINGLE_QUARTER", "SINGLE_YEAR", "CUMULATIVE", "POINT_IN_TIME"] | None = (
+        Field(default=None, exclude_if=lambda v: v is None)
+    )
+    period_start: date | None = Field(default=None, exclude_if=lambda v: v is None)
+    period_end: date | None = Field(default=None, exclude_if=lambda v: v is None)
+    supersedes_object_hash: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda v: v is None,
+    )
+    announcement_category: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    report_section: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    supporting_evidence_ids: tuple[str, ...] = Field(default=(), exclude_if=lambda v: not v)
+
+    @model_validator(mode="after")
+    def validate_observation_semantics(self) -> ThesisKPIObservation:
+        if (self.value is not None) != (self.availability == "OBSERVED"):
+            raise ValueError("only an observed KPI may carry a value")
+        if (self.period_start is None) != (self.period_end is None):
+            raise ValueError("economic period requires both boundaries")
+        if self.period_start is not None and self.period_end is not None:
+            if self.period_start > self.period_end or self.period_end > self.observed_at.date():
+                raise ValueError("observed economic period is reversed or in the future")
+        return self
 
 
 class CatalystMonitorRequest(AStockModel):
@@ -381,9 +446,12 @@ class CatalystMonitorRequest(AStockModel):
 
     @model_validator(mode="after")
     def validate_observations(self) -> CatalystMonitorRequest:
-        ids = [item.kpi_id for item in self.observations]
+        ids = [(item.kpi_id, str(item.period_start or ""), str(item.period_end or ""),
+                item.source_object_hash) for item in self.observations]
         if ids != sorted(set(ids)):
-            raise ValueError("catalyst monitor observations must be sorted and unique")
+            raise ValueError(
+                "catalyst observations must be sorted and unique by period and version"
+            )
         if any(item.observed_at > self.as_of for item in self.observations):
             raise ValueError("catalyst monitor cannot consume future observations")
         return self
@@ -399,6 +467,12 @@ class CatalystMonitorReport(AStockModel):
     triggered_kpi_ids: list[str]
     missing_kpi_ids: list[str]
     rerun_modules: list[ResearchModule]
+    economic_event_id: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    observation_status: dict[str, str] = Field(default_factory=dict, exclude_if=lambda v: not v)
+    availability_reason_codes: list[str] = Field(default_factory=list, exclude_if=lambda v: not v)
+    source_observations: list[ThesisKPIObservation] = Field(
+        default_factory=list, exclude_if=lambda v: not v,
+    )
     no_full_research_rerun: Literal[True] = True
     paper_ledger_write_allowed: Literal[False] = False
 

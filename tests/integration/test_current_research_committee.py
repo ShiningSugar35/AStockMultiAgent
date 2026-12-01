@@ -4,9 +4,12 @@ All company figures and judgments here are synthetic software fixtures, never li
 """
 from __future__ import annotations
 
-from datetime import timedelta
+import json
+from datetime import datetime, time, timedelta
 from decimal import Decimal
+from unittest.mock import patch
 
+import httpx
 import pytest
 from pydantic import BaseModel
 
@@ -19,6 +22,10 @@ from astock.investor_orchestration.models import (
 )
 from astock.investor_orchestration.output_validation import RegisteredOutputVerifier
 from astock.investor_orchestration.store import InvestorOrchestrationStore
+from astock.market_data.official_calendar import load_official_trading_calendar
+from astock.providers.tushare_reference import TushareReferenceProvider
+from astock.providers.tushare_structured import DEFAULT_FIELDS, SHANGHAI
+from astock.research.price_pressure import calculate_price_pressure
 from astock.research.team import ResearchTeamService
 from astock.schemas import CommitteeAssessment, CommitteeRuleConfig, CommitteeVerdict, DecisionPack
 from astock.schemas.full_research import CompanyFundamentalSnapshot
@@ -28,8 +35,12 @@ from astock.schemas.institutional_research import (
     InstitutionalDecisionContext,
     InstitutionalDecisionContextDraft,
     MarketPriceAnchor,
+    PriceAdmissionReasoning,
+    PricePressureAttack,
+    PricePressureInputs,
     ValuationPack,
 )
+from astock.schemas.market import Market
 from astock.schemas.research_team import (
     IndependentBearCase,
     IndependentBullCase,
@@ -46,6 +57,52 @@ from tests.integration.test_committee import (
 )
 from tests.unit import test_full_research_recommendation as full
 from tests.unit.test_research_team import _complete_task
+
+
+def _registered_price_case(state, objects, code, evidence_ids, as_of):
+    local = as_of.astimezone(SHANGHAI)
+    end = local.date() if local.time() >= time(15) else local.date() - timedelta(days=1)
+    calendar = load_official_trading_calendar(
+        PROJECT_ROOT / "configs/official_trading_calendar.yaml"
+    )
+    sessions = calendar.open_dates(Market.XSHG, end - timedelta(days=20), end)
+    assert sessions is not None and len(sessions) >= 2
+    previous, latest = sessions[-2:]
+
+    def respond(request):
+        session = json.loads(request.content)["params"]["trade_date"]
+        row = dict.fromkeys(DEFAULT_FIELDS["daily_basic"])
+        row.update(ts_code=code + ".SH", trade_date=session, close="10", total_share="2",
+                   total_mv="20", pe_ttm="20" if session == latest.strftime("%Y%m%d") else "16")
+        return httpx.Response(200, json={"code": 0, "data": {
+            "fields": list(row), "items": [list(row.values())],
+        }})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        provider = TushareReferenceProvider(objects, state, project_root=PROJECT_ROOT,
+                                            client=client, clock=lambda: as_of)
+        with patch.object(provider, "credential", return_value="fixture"):
+            current = provider.valuation_metrics(code, Market.XSHG, latest)
+            history = provider.valuation_metrics(code, Market.XSHG, previous)
+    quote = MarketPriceAnchor(
+        price=Decimal("10"), observed_at=datetime.combine(latest, time(15), SHANGHAI),
+        available_to_system_at=as_of, source_artifact_id=current.artifact_id,
+        source_object_hash=state.artifact_record(current.artifact_id)["object_hash"],
+        created_at=as_of,
+    )
+    inputs = PricePressureInputs(
+        instrument_id=f"XSHG:{code}", method="constant EPS historical multiple stress",
+        assumption="Cash conversion supports unchanged EPS; a lower multiple is possible.",
+        comparison_scope="HISTORY", multiple_field="pe_ttm", evidence_ids=evidence_ids,
+        source_artifact_id=current.artifact_id, comparison_artifact_ids=(history.artifact_id,),
+    )
+    pressure = calculate_price_pressure(state, objects, inputs, quote, as_of)
+    attack = PricePressureAttack(
+        anchor_id=pressure.anchor_id, challenged_assumption=pressure.assumption,
+        challenged_price_change_ratio=pressure.price_change_ratio, evidence_ids=evidence_ids,
+        argument="A lower cash margin could reduce earnings as well as the multiple.",
+    )
+    return quote, pressure, attack
 
 
 def _current_request(tmp_path, state, *, defect=None, assumptions=None, historical=False):
@@ -98,22 +155,25 @@ def _current_request(tmp_path, state, *, defect=None, assumptions=None, historic
         source_object_hashes=[fundamental_ref.object_sha256], created_at=as_of,
     )
     register(context)
+    valuation_time = as_of + timedelta(days=1) if defect == "new_evidence" else as_of
+    quote, pressure, attack = _registered_price_case(
+        state, committee.object_store, code, tuple(evidence_ids), valuation_time,
+    )
+    bindings = {
+        fundamental_ref.artifact_id: fundamental_ref.object_sha256, **pressure.source_bindings,
+    }
     valuation = ValuationPack(
         valuation_id="test-current-valuation", company_id=code,
-        as_of=as_of + timedelta(days=1) if defect == "new_evidence" else as_of,
+        as_of=valuation_time,
         archetype=CompanyArchetype.STABLE_OPERATING, status=InstitutionalArtifactStatus.READY,
         forecast_pack_artifact_id=None, forecast_pack_object_hash=None,
         results=[], value_range_low=None, value_range_high=None, qualitative_basis=basis,
         market_implied_expectations=[], sensitivity_table=[],
-        market_price_anchor=MarketPriceAnchor(
-            price=Decimal("10"), observed_at=as_of, available_to_system_at=as_of,
-            source_artifact_id=financial_ref.artifact_id,
-            source_object_hash=financial_ref.object_sha256, created_at=as_of,
-        ),
+        market_price_anchor=quote, pressure_anchors=(pressure,),
         assumption_claim_ids=[], assumption_evidence_ids=evidence_ids,
         invalidation_conditions=list(basis.invalidation_conditions), blocking_codes=[],
-        source_artifact_ids=[fundamental_ref.artifact_id],
-        source_object_hashes=[fundamental_ref.object_sha256], created_at=as_of,
+        source_artifact_ids=sorted(bindings),
+        source_object_hashes=[bindings[aid] for aid in sorted(bindings)], created_at=as_of,
     )
     financial_quality = full._financial(code, veto=defect == "financial_veto")
     governance = full._governance(code, veto=defect == "governance_veto")
@@ -133,7 +193,7 @@ def _current_request(tmp_path, state, *, defect=None, assumptions=None, historic
         company_id=code, as_of=as_of, independent_context_id=(
             bull.independent_context_id if defect == "independence" else "test-independent-bear"
         ),
-        case="Synthetic customer concentration can refute the bull mechanism.",
+        case=attack.argument, pressure_attack=attack,
         valuation_per_share=None, qualitative_basis=basis, created_at=as_of,
     )
     challenger = full._challenger(code)
@@ -214,6 +274,11 @@ def _current_request(tmp_path, state, *, defect=None, assumptions=None, historic
             "different-request" if defect == "request" else envelope.request_id
         ),
         "requested_position": Decimal("1"), "portfolio_risk": risk,
+        "price_reasoning": None if defect == "no_price_reason" else PriceAdmissionReasoning(
+            attack=attack, price_requirement="Current price requires cash conversion to hold.",
+            attack_disposition="ACCEPT", decision_reason="Limit exposure and revisit margins.",
+            reconsider_if="Operating cash flow turns negative.",
+        ),
         "protocol": request.assessment.protocol.model_copy(update={
             "skill_versions": {}, "evidence_snapshot_id": context.context_id,
         }),
@@ -226,6 +291,25 @@ def _current_request(tmp_path, state, *, defect=None, assumptions=None, historic
         }),
     })
     return committee, request
+
+
+def test_current_capital_requires_a_concrete_price_response(tmp_path, state):
+    committee, request = _current_request(tmp_path, state, defect="no_price_reason")
+    decision = committee.decide(request).decision
+    assert decision.verdict is CommitteeVerdict.WATCH
+    assert "QUALITATIVE_PRICE_BASIS_INSUFFICIENT" in decision.rationale_codes
+
+
+def test_current_committee_rejects_an_attack_on_a_different_scenario(tmp_path, state):
+    committee, request = _current_request(tmp_path, state)
+    reasoning = request.assessment.price_reasoning
+    assert reasoning is not None
+    changed = reasoning.attack.model_copy(update={"challenged_price_change_ratio": Decimal("0.2")})
+    assessment = request.assessment.model_copy(update={
+        "price_reasoning": reasoning.model_copy(update={"attack": changed}),
+    })
+    with pytest.raises(ValueError, match="independent price attack"):
+        committee.decide(request.model_copy(update={"assessment": assessment}))
 
 
 def test_current_team_members_reach_audited_committee_with_full_capital(tmp_path, state):
@@ -529,10 +613,11 @@ def test_public_allocation_entry_retains_registered_mandate(monkeypatch, state):
     service = InvestorOrchestrationService(InvestorOrchestrationStore(state.path))
     original = full._request("本金8万，推荐不超过4只", intent="FULL_RESEARCH_RECOMMENDATION")
     called = []
-    def consume(request, *, artifacts):
+    def consume(request, artifacts, *, resume_research_receipt_id=None):
+        assert resume_research_receipt_id is None
         called.append((request, artifacts))
         return object(), object(), object()
-    monkeypatch.setattr(service, "execute_registered", consume)
+    monkeypatch.setattr(service, "execute_registered_inputs", consume)
     result = service.execute_current_registered(original, artifacts={})
     assert result.original_request == result.decision_request == original
     assert called == [(original, {})]

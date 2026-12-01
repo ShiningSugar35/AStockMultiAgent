@@ -5,3 +5,13 @@ enabled_methods:
   - INVERSE_VOLATILITY
   - HIERARCHICAL_RISK
   - SHRINKAGE_MIN_VARIANCE
+risk_stress:
+  version: half-year-stress-v1
+  # Descriptive, unweighted scenarios; no probability or portfolio constraint is implied.
+  market_return_shock: -0.05
+  largest_position_return_shock: -0.20
+  periods:
+    - ["2025-01-01", "2025-06-30"]
+    - ["2025-07-01", "2025-12-31"]
+    - ["2026-01-01", "2026-06-30"]
+    - ["2026-07-01", "2026-12-31"]

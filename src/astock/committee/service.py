@@ -788,6 +788,7 @@ class CommitteeService:
             expected_return_range=assessment.expected_return_range,
             downside_range=assessment.downside_range,
             qualitative_basis=assessment.qualitative_basis,
+            price_reasoning=assessment.price_reasoning,
             confidence=assessment.confidence,
             hard_blocks=hard_blocks,
             needs_info_task_ids=task_ids,
@@ -1161,6 +1162,18 @@ class CommitteeService:
                     if request.assessment.company_id not in {code, manifest.scope_key}:
                         raise ValueError("current committee price source company identity mismatch")
                     identities.update({code, manifest.scope_key, f"{code}.{market}"})
+            elif source and source["type"] == "TushareMetricCapture":
+                from astock.providers.tushare_reference import TushareMetricCapture
+
+                capture = TushareMetricCapture.model_validate_json(
+                    self.object_store.get_bytes(str(source["object_hash"]))
+                )
+                market, _, code = capture.subject_id.partition(":")
+                if (source["object_hash"] != anchor.source_object_hash
+                        or market not in {"XSHG", "XSHE", "BJSE"}
+                        or request.assessment.company_id not in {code, capture.subject_id}):
+                    raise ValueError("current committee price source company identity mismatch")
+                identities.update({code, capture.subject_id, f"{code}.{market}"})
         evidence_ids: set[str] = set()
         for name in (*_CURRENT_MEMBER_ROLES, "InstitutionalDecisionContext"):
             model = by_type[name][0]
@@ -1171,9 +1184,32 @@ class CommitteeService:
         self._validate_current_evidence(evidence_ids)
         if not _assessment_evidence_ids(request.assessment).issubset(evidence_ids):
             raise ValueError("committee assessment cites evidence outside the frozen artifact set")
+        self._validate_price_response(request, by_type, valuation, evidence_ids)
         if valuation.qualitative_basis is not None and request.assessment.qualitative_basis is None:
             raise ValueError("qualitative valuation cannot authorize invented quantitative returns")
         return _LoadedInputs(by_type, evidence_ids, set(context.claim_ids), {})
+
+    @staticmethod
+    def _validate_price_response(
+        request: CommitteeDecisionRequest, by_type: dict[str, list[BaseModel]],
+        valuation: ValuationPack, evidence_ids: set[str],
+    ) -> None:
+        reasoning = request.assessment.price_reasoning
+        if reasoning is not None:
+            bear = cast(IndependentBearCase, by_type["IndependentBearCase"][0])
+            matching = next((item for item in valuation.pressure_anchors
+                             if item.anchor_id == reasoning.anchor_id), None)
+            if (matching is None or reasoning.attack != bear.pressure_attack
+                    or reasoning.attack.challenged_assumption != matching.assumption
+                    or reasoning.attack.challenged_price_change_ratio != matching.price_change_ratio
+                    or not set(reasoning.attack.evidence_ids) <= evidence_ids):
+                raise ValueError("committee response does not bind the independent price attack")
+            from astock.research.price_pressure import validate_quote_session
+
+            validate_quote_session(
+                matching.instrument_id, matching.quote_observed_at,
+                max(request.assessment.as_of, valuation.as_of),
+            )
 
     def _validate_current_role_bindings(
         self,
@@ -1440,6 +1476,26 @@ class CommitteeService:
             reject.add("CONSECUTIVE_LOSS_FREEZE")
         return reject
 
+    @staticmethod
+    def _qualitative_verdict(
+        assessment: CommitteeAssessmentSnapshot, loaded: _LoadedInputs,
+        rules: CommitteeRuleConfig, reasons: set[str],
+    ) -> tuple[CommitteeVerdict, list[str], list[str]]:
+        assert assessment.qualitative_verdict is not None
+        if (rules.current_qualitative_price_basis_required
+                and loaded.by_type.get("ResearchTeamPlan")
+                and assessment.qualitative_verdict is CommitteeVerdict.PAPER_ELIGIBLE
+                and assessment.price_reasoning is None):
+            reasons.update({
+                "QUALITATIVE_PRICE_BASIS_INSUFFICIENT", "QUANTITATIVE_RETURN_NOT_ESTIMATED",
+            })
+            return CommitteeVerdict.WATCH, [], sorted(reasons)
+        reasons.update({
+            "QUANTITATIVE_RETURN_NOT_ESTIMATED",
+            f"QUALITATIVE_VERDICT:{assessment.qualitative_verdict.value}",
+        })
+        return assessment.qualitative_verdict, [], sorted(reasons)
+
     def _verdict(
         self,
         assessment: CommitteeAssessmentSnapshot,
@@ -1586,12 +1642,7 @@ class CommitteeService:
             return CommitteeVerdict.PAPER_HOLD, [], sorted(reasons)
 
         if assessment.qualitative_basis is not None:
-            assert assessment.qualitative_verdict is not None
-            reasons.update({
-                "QUANTITATIVE_RETURN_NOT_ESTIMATED",
-                f"QUALITATIVE_VERDICT:{assessment.qualitative_verdict.value}",
-            })
-            return assessment.qualitative_verdict, [], sorted(reasons)
+            return self._qualitative_verdict(assessment, loaded, rules, reasons)
         assert assessment.expected_return_range is not None
         assert assessment.downside_range is not None
         if (

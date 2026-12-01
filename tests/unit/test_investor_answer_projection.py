@@ -86,6 +86,90 @@ def test_verified_answer_can_be_generated_without_an_untrusted_draft(
     assert before == after
 
 
+def test_publish_revalidates_frozen_inputs_once_before_each_release(
+    environment: Environment, monkeypatch: pytest.MonkeyPatch, projection_class,
+) -> None:
+    _, _, _, coverage, _, _ = good_run(environment)
+    service = InvestorOrchestrationService(environment.store)
+    calls = []
+    original_inputs = projection_class.inputs
+
+    def count_inputs(projector, preflight, current):
+        calls.append((preflight.request_id, current.receipt_hash))
+        return original_inputs(projector, preflight, current)
+
+    monkeypatch.setattr(projection_class, "inputs", count_inputs)
+    for release_count in (1, 2):
+        answer = service.publish_verified(coverage_receipt_id=coverage.receipt_id)
+        assert not answer.degraded
+        assert calls == [(answer.request_id, coverage.receipt_hash)] * (2 * release_count)
+
+
+def test_publish_rechecks_current_regime_after_draft_freeze(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, projection_class,
+) -> None:
+    from datetime import UTC, datetime
+
+    from astock.investor_orchestration import output_validation
+    from tests.integration.test_business_scenarios_real_e2e import COMPANY, _build_recorded_bank
+    from tests.integration.test_scheduled_semantic_coverage import _handler_artifact
+    from tests.unit.test_investor_registered_execution import request
+
+    bank = _build_recorded_bank(tmp_path)
+    service = InvestorOrchestrationService(bank.store)
+    current = request(
+        normalized_intent=RequestIntent.MONITOR, entity_ids=(f"XSHG:{COMPANY}",),
+        account_id=None, question_time=bank.question_time,
+    )
+    supplied = {
+        key: (_handler_artifact(bank, key, current),)
+        for key in ("CURRENT_MARKET", "EVENT_RESEARCH")
+    }
+    coverage = service.execute_current_registered(current, artifacts=supplied).coverage
+    assert coverage.coverage_complete and coverage.outputs_verified
+    regime_record = next(r for r in coverage.records if r.capability_id == "MARKET_REGIME")
+    regime = bank.store.valid_regime_by_id(regime_record.artifact_ids[0], datetime.now(UTC))
+    assert regime is not None
+    expires_at = regime.expires_at
+    original_freeze = projection_class.freeze
+    frozen_drafts = []
+
+    def freeze_then_expire(projector, preflight, selected):
+        artifact_id, draft = original_freeze(projector, preflight, selected)
+        frozen_drafts.append(artifact_id)
+        monkeypatch.setattr(output_validation, "utc_now", lambda: expires_at)
+        return artifact_id, draft
+
+    monkeypatch.setattr(projection_class, "freeze", freeze_then_expire)
+    answer = service.publish_verified(coverage_receipt_id=coverage.receipt_id)
+    assert len(frozen_drafts) == 1
+    assert answer.degraded
+
+
+@pytest.mark.parametrize("private_path", [False, True])
+def test_long_locked_fallback_uses_rederived_reference_and_retains_privacy(
+    environment: Environment, monkeypatch: pytest.MonkeyPatch, private_path: bool,
+) -> None:
+    from astock.investor_orchestration import gateway
+
+    _, preflight, _, _, draft, _ = good_run(environment)
+    statement = "600018的估值取决于后续经营现金流和港口装卸业务的收入。"
+    rationale = statement * 200
+    if private_path:
+        rationale += r"原资料存放在C:\Users\private\notes.txt。"
+    reviewed = draft.model_copy(update={
+        "conclusion": "600018继续观察。", "reasons": (rationale,),
+        "internal_metadata": {"reviewed_claims_hash": "a" * 64},
+    })
+    opposite = reviewed.model_copy(update={"conclusion": "600018立即买入。"})
+    monkeypatch.setattr(gateway, "_localized_investor_draft", lambda *_, **__: opposite)
+    assert gateway._reviewed_public_draft(reviewed, preflight, "查看组合") is None
+    restored = gateway._reviewed_public_draft(
+        reviewed, preflight, "查看组合", verified_draft=reviewed,
+    )
+    assert restored == (None if private_path else reviewed)
+
+
 def test_degraded_answer_cannot_receive_a_clean_positive_scenario_score(
     environment: Environment,
 ) -> None:

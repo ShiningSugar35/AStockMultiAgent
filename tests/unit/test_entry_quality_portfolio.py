@@ -3,6 +3,8 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from decimal import Decimal
 
+import pytest
+
 from astock.investor_orchestration.full_research import FullResearchRecommendationService
 from astock.investor_orchestration.models import InvestorRequestEnvelope
 from astock.schemas.entry_quality import EntryQualityState
@@ -130,3 +132,35 @@ def test_entry_quality_keeps_eligible_single_position_fully_invested() -> None:
     )
     excluded = service.build_portfolio(contract, [watch], [valuation])
     assert not excluded.positions and excluded.cash == 1000000
+
+
+@pytest.mark.parametrize(
+    ("max_single", "budget", "shares", "amount", "cash"),
+    [("1", 600000, 59800, 599196, 400804), ("0.3", 300600, 30000, 300600, 699400)],
+)
+def test_single_position_budget_respects_investable_capital_and_position_cap(
+    max_single: str, budget: int, shares: int, amount: int, cash: int,
+) -> None:
+    service = FullResearchRecommendationService()
+    request = InvestorRequestEnvelope.model_validate({
+        "request_id": f"entry-budget-{max_single}",
+        "idempotency_key": f"entry-budget-{max_single}",
+        "question_time": datetime(2026, 9, 11, 1, tzinfo=UTC),
+        "user_timezone": "Asia/Shanghai",
+        "raw_text": "本金100万元，推荐股票",
+        "normalized_intent": "FULL_RESEARCH_RECOMMENDATION",
+        "side_effect": "READ",
+        "metadata": {"portfolio_assumptions": {
+            "max_total_equity_weight": "0.6", "max_single_weight": max_single,
+        }},
+    })
+    portfolio = service.build_portfolio(
+        service.request_contract(request), [_candidate(None)], [_valuation()],
+    )
+    position, = portfolio.positions
+    assert position.sizing is not None
+    assert position.sizing.budget_before_rounding == budget
+    assert position.target_shares == shares
+    assert position.target_amount == amount
+    assert portfolio.cash == cash
+    assert position.target_amount + portfolio.cash == portfolio.capital == 1000000

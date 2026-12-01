@@ -24,6 +24,7 @@ from astock.schemas.research import (
     ResearchSkillStatus,
 )
 from astock.schemas.research_production import (
+    CatalystKPIRule,
     CatalystMonitorReport,
     CatalystMonitorRequest,
     CatalystRecord,
@@ -44,6 +45,7 @@ from astock.schemas.research_production import (
     SkillEfficiencySummary,
     SkillLifecycleRecommendation,
     SkillUsageEvent,
+    ThesisKPIObservation,
 )
 
 _LEVEL_POINTS = {
@@ -659,93 +661,156 @@ class ResearchProductionService:
         return report
 
     def register_catalyst(self, request: CatalystRecordRequest) -> CatalystRecord:
+        from astock.research.catalyst_observations import semantic_payload
+
         self._verify_artifact_sets(request.source_artifact_ids, request.source_object_hashes)
-        semantic = request.model_dump(mode="json", exclude={"created_at"})
-        catalyst_hash = content_hash(semantic)
+        catalyst_hash = content_hash(semantic_payload(request.model_dump(mode="json")))
         catalyst_id = f"catalyst:{catalyst_hash}"
         existing = self._catalyst_row(catalyst_id)
-        if existing is not None:
-            if str(existing["catalyst_hash"]) != catalyst_hash:
+        registered = self.state.artifact_record(catalyst_id)
+        previous = existing if existing is not None else registered
+        if previous is not None:
+            stored_hash = str(previous["object_hash"])
+            record = CatalystRecord.model_validate_json(self.objects.get_bytes(stored_hash))
+            if record.catalyst_sha256 != catalyst_hash:
                 raise ValueError("catalyst identity collision")
-            return CatalystRecord.model_validate_json(
-                self.objects.get_bytes(str(existing["object_hash"]))
+        else:
+            record = CatalystRecord(
+                **request.model_dump(), catalyst_id=catalyst_id, catalyst_sha256=catalyst_hash,
             )
-        record = CatalystRecord(
-            **request.model_dump(),
-            catalyst_id=catalyst_id,
-            catalyst_sha256=catalyst_hash,
+            stored_hash = self.objects.put_json(record.model_dump(mode="json")).sha256
+        # Register the immutable object before publishing its operational index. Retrying
+        # an interrupted write reuses that exact object and repairs either missing side.
+        self.state.register_artifact(
+            artifact_id=record.catalyst_id, artifact_type="CatalystRecord",
+            schema_version=record.schema_version, object_hash=stored_hash,
+            input_hashes=record.source_object_hashes,
         )
-        object_ref = self.objects.put_json(record.model_dump(mode="json"))
         with self.state.transaction() as connection:
+            if connection.execute(
+                "SELECT 1 FROM catalyst_registry_index WHERE catalyst_id=?", (catalyst_id,),
+            ).fetchone() is not None:
+                return record
+            active = connection.execute(
+                "SELECT catalyst_id FROM catalyst_registry_index WHERE company_id=? "
+                "AND thesis_id=? AND status NOT IN ('CLOSED','INVALIDATED')",
+                (request.company_id, request.thesis_id),
+            ).fetchall()
+            active_ids = {str(row["catalyst_id"]) for row in active}
+            if request.supersedes_catalyst_id:
+                if active_ids != {request.supersedes_catalyst_id}:
+                    raise ValueError("revision must supersede the sole active thesis version")
+                changed = connection.execute(
+                    "UPDATE catalyst_registry_index SET status='CLOSED' WHERE catalyst_id=? "
+                    "AND company_id=? AND thesis_id=? AND status NOT IN ('CLOSED','INVALIDATED')",
+                    (request.supersedes_catalyst_id, request.company_id, request.thesis_id),
+                ).rowcount
+                if changed != 1:
+                    raise ValueError("catalyst predecessor changed during registration")
+            elif active_ids:
+                raise ValueError(
+                    "an active thesis version exists; name it in supersedes_catalyst_id"
+                )
             connection.execute(
                 "INSERT INTO catalyst_registry_index("
                 "catalyst_id,company_id,thesis_id,catalyst_type,expected_from,expected_to,status,"
                 "object_hash,catalyst_hash,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
                 (
-                    record.catalyst_id,
-                    record.company_id,
-                    record.thesis_id,
-                    record.catalyst_type,
+                    record.catalyst_id, record.company_id, record.thesis_id, record.catalyst_type,
                     record.expected_from.astimezone(UTC).isoformat(),
-                    record.expected_to.astimezone(UTC).isoformat(),
-                    record.status.value,
-                    object_ref.sha256,
-                    record.catalyst_sha256,
+                    record.expected_to.astimezone(UTC).isoformat(), record.status.value,
+                    stored_hash, record.catalyst_sha256,
                     record.created_at.astimezone(UTC).isoformat(),
                 ),
             )
-        self.state.register_artifact(
-            artifact_id=record.catalyst_id,
-            artifact_type="CatalystRecord",
-            schema_version=record.schema_version,
-            object_hash=object_ref.sha256,
-            input_hashes=record.source_object_hashes,
-        )
         return record
 
     def monitor_catalyst(self, request: CatalystMonitorRequest) -> CatalystMonitorReport:
+        from astock.research.catalyst_observations import (
+            evaluate_rule,
+            merge_observations,
+            observation_identity,
+            semantic_payload,
+        )
+
         catalyst = self._load_catalyst(request.catalyst_id)
+        row = self._catalyst_row(catalyst.catalyst_id)
+        assert row is not None
+        if str(row["status"]) in {CatalystStatus.CLOSED.value, CatalystStatus.INVALIDATED.value}:
+            raise ValueError("retired catalyst cannot consume new observations")
+        previous = self._latest_catalyst_report(catalyst.catalyst_id)
+        if previous is not None and request.as_of < previous.as_of:
+            raise ValueError("catalyst observations must advance the monitor checkpoint")
+        rules = {rule.kpi_id: rule for rule in catalyst.kpi_rules}
         for observation in request.observations:
-            self._verify_artifact_pair(
-                observation.source_artifact_id, observation.source_object_hash
-            )
-        prior_status = self._latest_catalyst_status(catalyst.catalyst_id) or catalyst.status
-        values = {item.kpi_id: item.value for item in request.observations}
-        triggered = sorted(
-            rule.kpi_id
-            for rule in catalyst.kpi_rules
-            if rule.kpi_id in values
-            and self._compare(values[rule.kpi_id], rule.comparison, rule.threshold)
+            if observation.kpi_id not in rules:
+                raise ValueError("observation references a KPI outside the frozen thesis")
+            self._verify_thesis_observation(catalyst, rules[observation.kpi_id], observation)
+        observations = merge_observations(
+            previous.source_observations if previous else [], request.observations,
         )
-        missing = sorted(rule.kpi_id for rule in catalyst.kpi_rules if rule.kpi_id not in values)
-        if request.observed_status is not None:
-            evaluated = request.observed_status
-        elif catalyst.kpi_rules and len(triggered) == len(catalyst.kpi_rules):
+        prior_status = previous.evaluated_status if previous else catalyst.status
+        statuses: dict[str, str] = {}
+        decisive = []
+        for rule in catalyst.kpi_rules:
+            status, window = evaluate_rule(rule, observations)
+            if status == "NOT_DISCLOSED" and request.as_of < catalyst.expected_from:
+                status = "NOT_DUE"
+            statuses[rule.kpi_id] = status
+            decisive.extend(window)
+        triggered = sorted(key for key, value in statuses.items() if value == "TRIGGERED")
+        missing = sorted(
+            key for key, value in statuses.items()
+            if value not in {"TRIGGERED", "NOT_TRIGGERED"}
+        )
+        evaluated = CatalystStatus.EXPECTED if rules else prior_status
+        if rules and len(triggered) == len(rules):
             evaluated = CatalystStatus.CONFIRMED
-        elif request.as_of > catalyst.expected_to and (
-            missing or len(triggered) < len(catalyst.kpi_rules)
-        ):
+        elif rules and not missing and request.as_of > catalyst.expected_to:
             evaluated = CatalystStatus.MISSED
-        else:
-            evaluated = prior_status
-        should_rerun = evaluated is not prior_status or bool(triggered)
-        rerun_modules = catalyst.affected_modules if should_rerun else []
-        input_hash = content_hash(
-            {
+        if request.observed_status is not None:
+            if any(rule.rule_version for rule in rules.values()):
+                if request.observed_status != evaluated:
+                    raise ValueError("business status cannot override verified thesis facts")
+            else:
+                evaluated = request.observed_status
+        economic_event_id = None
+        if decisive and not missing:
+            economic_event_id = "thesis-event:" + content_hash({
                 "catalyst": catalyst.catalyst_sha256,
-                "as_of": request.as_of.isoformat(),
-                "observations": [item.model_dump(mode="json") for item in request.observations],
-                "observed_status": request.observed_status,
-            }
+                "facts": [observation_identity(item) for item in decisive],
+                "status": evaluated.value,
+            })
+        changed = bool(
+            economic_event_id
+            and (previous is None or economic_event_id != previous.economic_event_id)
         )
-        monitor_id = "catalyst-monitor:" + content_hash(
-            {"catalyst": catalyst.catalyst_id, "input": input_hash}
-        )
+        rerun_modules = catalyst.affected_modules if changed else []
+        input_hash = content_hash({
+            "catalyst": catalyst.catalyst_sha256,
+            "as_of": request.as_of.isoformat(),
+            "observations": semantic_payload([
+                item.model_dump(mode="json") for item in observations
+            ]),
+            "observed_status": request.observed_status,
+        })
+        monitor_id = "catalyst-monitor:" + content_hash({
+            "catalyst": catalyst.catalyst_id, "input": input_hash,
+        })
         existing = self._monitor_row(monitor_id)
         if existing is not None:
-            return CatalystMonitorReport.model_validate_json(
+            report = CatalystMonitorReport.model_validate_json(
                 self.objects.get_bytes(str(existing["object_hash"]))
             )
+            self.state.register_artifact(
+                artifact_id=report.monitor_id, artifact_type="CatalystMonitorReport",
+                schema_version=report.schema_version, object_hash=str(existing["object_hash"]),
+                input_hashes=sorted({str(row["object_hash"]), *[
+                    item.source_object_hash for item in report.source_observations
+                ]}),
+            )
+            self._dispatch_catalyst_event(catalyst, report)
+            return report
         report = CatalystMonitorReport(
             monitor_id=monitor_id,
             catalyst_id=catalyst.catalyst_id,
@@ -755,40 +820,214 @@ class ResearchProductionService:
             triggered_kpi_ids=triggered,
             missing_kpi_ids=missing,
             rerun_modules=rerun_modules,
+            economic_event_id=economic_event_id,
+            observation_status=statuses,
+            availability_reason_codes=sorted({
+                value for value in statuses.values()
+                if value not in {"TRIGGERED", "NOT_TRIGGERED"}
+            }),
+            source_observations=observations,
             created_at=request.as_of,
         )
+        registered = self.state.artifact_record(report.monitor_id)
+        if registered is not None:
+            report = CatalystMonitorReport.model_validate_json(
+                self.objects.get_bytes(str(registered["object_hash"]))
+            )
         object_ref = self.objects.put_json(report.model_dump(mode="json"))
+        self.state.register_artifact(
+            artifact_id=report.monitor_id, artifact_type="CatalystMonitorReport",
+            schema_version=report.schema_version, object_hash=object_ref.sha256,
+            input_hashes=sorted({
+                str(row["object_hash"]), *[item.source_object_hash for item in observations],
+            }),
+        )
         with self.state.transaction() as connection:
+            active = connection.execute(
+                "SELECT status FROM catalyst_registry_index WHERE catalyst_id=?",
+                (catalyst.catalyst_id,),
+            ).fetchone()
+            latest = connection.execute(
+                "SELECT monitor_id FROM catalyst_monitor_index WHERE catalyst_id=? "
+                "ORDER BY as_of DESC,rowid DESC LIMIT 1", (catalyst.catalyst_id,),
+            ).fetchone()
+            if active is None or str(active["status"]) in {"CLOSED", "INVALIDATED"}:
+                raise ValueError("catalyst retired while observations were being verified")
+            if (str(latest["monitor_id"]) if latest else None) != (
+                previous.monitor_id if previous else None
+            ):
+                raise ValueError(
+                    "catalyst checkpoint changed; retry against its latest observations"
+                )
             connection.execute(
                 "INSERT INTO catalyst_monitor_index("
                 "monitor_id,catalyst_id,as_of,prior_status,evaluated_status,rerun_module_count,"
                 "object_hash,input_hash,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
                 (
-                    report.monitor_id,
-                    report.catalyst_id,
+                    report.monitor_id, report.catalyst_id,
                     report.as_of.astimezone(UTC).isoformat(),
-                    report.prior_status.value,
-                    report.evaluated_status.value,
-                    len(report.rerun_modules),
-                    object_ref.sha256,
-                    input_hash,
+                    report.prior_status.value, report.evaluated_status.value,
+                    len(report.rerun_modules), object_ref.sha256, input_hash,
                     report.created_at.astimezone(UTC).isoformat(),
                 ),
             )
-        catalyst_row = self._catalyst_row(catalyst.catalyst_id)
-        assert catalyst_row is not None
-        inputs = [
-            str(catalyst_row["object_hash"]),
-            *[item.source_object_hash for item in request.observations],
-        ]
         self.state.register_artifact(
             artifact_id=report.monitor_id,
             artifact_type="CatalystMonitorReport",
             schema_version=report.schema_version,
             object_hash=object_ref.sha256,
-            input_hashes=sorted(set(inputs)),
+            input_hashes=sorted({
+                str(row["object_hash"]), *[item.source_object_hash for item in observations],
+            }),
         )
+        self._dispatch_catalyst_event(catalyst, report)
         return report
+
+    def _verify_thesis_observation(
+        self, catalyst: CatalystRecord, rule: CatalystKPIRule,
+        observation: ThesisKPIObservation,
+    ) -> None:
+        import json
+
+        from astock.research.catalyst_observations import validate_fact_binding
+
+        self._verify_artifact_pair(observation.source_artifact_id, observation.source_object_hash)
+        if not rule.rule_version or observation.availability != "OBSERVED":
+            return
+        if (observation.rule_version, observation.unit, observation.period_basis) != (
+            rule.rule_version, rule.unit, rule.period_basis,
+        ):
+            raise ValueError("observation does not match the frozen rule version/unit/period")
+        payload = json.loads(self.objects.get_bytes(observation.source_object_hash))
+        if not isinstance(payload, dict):
+            raise ValueError("thesis source must expose a registered fact object")
+        available = (
+            payload.get("available_to_system_at") or payload.get("fetched_at")
+            or payload.get("captured_at")
+        )
+        if available is None and rule.observation_route == "STRUCTURED":
+            raise ValueError("versioned thesis fact requires source availability time")
+        if available is not None:
+            available_at = datetime.fromisoformat(str(available).replace("Z", "+00:00"))
+            if available_at.tzinfo is None or available_at > observation.observed_at:
+                raise ValueError("thesis fact was not yet available at observation time")
+        source_record = self.state.artifact_record(observation.source_artifact_id)
+        assert source_record is not None
+        if rule.observation_route == "STRUCTURED" and str(source_record["type"]) not in {
+            "KPIObservationSource", "TushareMetricCapture", "TushareStructuredCapture",
+            "FinancialMetric", "NormalizedFinancialFact",
+        }:
+            raise ValueError("thesis fact is not a recognized structured source")
+        if rule.observation_route == "ANNOUNCEMENT":
+            from astock.evidence.repository import EvidenceRepository
+
+            if (
+                observation.announcement_category not in rule.announcement_categories
+                and observation.report_section not in rule.report_sections
+            ):
+                raise ValueError("announcement is outside this thesis rule's applicable sections")
+            evidence_repo = EvidenceRepository(self.state)
+            bundle = evidence_repo.get_claim_bundle(str(payload.get("claim_id", "")))
+            if (
+                bundle is None or bundle.claim.status.value != "VALIDATED"
+                or bundle.claim.claim_type.value != "FACT"
+                or bundle.claim.subject_id != catalyst.company_id
+                or bundle.conflict is not None
+                and bundle.conflict.resolution_status.value != "RESOLVED"
+            ):
+                raise ValueError("announcement observation requires a validated, unconflicted fact")
+            supports = {
+                link.evidence_id for link in bundle.links
+                if link.relation.value == "SUPPORT"
+                and link.reviewer_status.value in {"AUTO_VALIDATED", "HUMAN_APPROVED"}
+            }
+            if not observation.supporting_evidence_ids or not set(
+                observation.supporting_evidence_ids
+            ).issubset(supports):
+                raise ValueError("announcement fact lacks verified support spans")
+            for evidence_id in observation.supporting_evidence_ids:
+                evidence = evidence_repo.get_evidence(evidence_id)
+                from astock.documents.repository import DocumentRepository
+
+                document = (
+                    DocumentRepository(self.state).get_model(evidence.document_id)
+                    if evidence is not None else None
+                )
+                if document is None or catalyst.company_id not in document.company_ids:
+                    raise ValueError("thesis support document issuer is unavailable or mismatched")
+                category = observation.announcement_category
+                section = observation.report_section
+                if category and category != document.document_type.value and (
+                    category not in document.title
+                ):
+                    raise ValueError("thesis announcement category is not bound to its document")
+                if section and (evidence is None or section not in evidence.locator.section_path):
+                    raise ValueError("thesis report section is not bound to its support span")
+                if (
+                    evidence is None or evidence.fact_status.value != "DIRECT"
+                    or catalyst.company_id not in evidence.entity_ids
+                    or evidence.available_to_system_at > observation.observed_at
+                    or evidence.valid_to is not None
+                    and evidence.valid_to < observation.observed_at
+                    or not self.objects.verify(evidence.excerpt_object_sha256)
+                ):
+                    raise ValueError("announcement support is stale, mismatched, or unavailable")
+            payload = {**bundle.claim.object_json, "company_id": bundle.claim.subject_id}
+        validate_fact_binding(
+            observation, payload, rule.source_fact_path or "value",
+            company_id=catalyst.company_id,
+        )
+
+    def _latest_catalyst_report(self, catalyst_id: str) -> CatalystMonitorReport | None:
+        row = self._one(
+            "SELECT object_hash FROM catalyst_monitor_index WHERE catalyst_id=? "
+            "ORDER BY as_of DESC,rowid DESC LIMIT 1", (catalyst_id,),
+        )
+        return (
+            CatalystMonitorReport.model_validate_json(
+                self.objects.get_bytes(str(row["object_hash"]))
+            ) if row is not None else None
+        )
+
+    def _dispatch_catalyst_event(
+        self, catalyst: CatalystRecord, report: CatalystMonitorReport,
+    ) -> None:
+        if not report.economic_event_id or not report.rerun_modules:
+            return
+        from astock.monitoring.repository import ContinuousMonitorRepository
+        from astock.monitoring.service import _catalyst_research_modules
+        from astock.schemas.continuous_monitoring import (
+            MonitorEvent,
+            MonitorEventType,
+            MonitorSeverity,
+            MonitorSource,
+        )
+
+        repository = ContinuousMonitorRepository(self.state, self.objects)
+        targets = repository.active_targets(company_id=catalyst.company_id)
+        for target in targets:
+            payload = {
+                "catalyst_id": catalyst.catalyst_id,
+                "economic_event_id": report.economic_event_id,
+                "evaluated_status": report.evaluated_status.value,
+                "triggered_kpi_ids": report.triggered_kpi_ids,
+                "observation_status": report.observation_status,
+            }
+            dedupe = content_hash({
+                "target": target.target_id, "economic_event": report.economic_event_id,
+            })
+            event = MonitorEvent(
+                event_id="monitor-event:" + dedupe, target_id=target.target_id,
+                company_id=target.company_id, event_type=MonitorEventType.CATALYST_CHANGED,
+                severity=MonitorSeverity.MATERIAL, observed_at=report.as_of,
+                available_at=report.as_of, source=MonitorSource.CATALYST,
+                source_ref=report.monitor_id, payload=payload, payload_hash=content_hash(payload),
+                dedupe_key=dedupe,
+                affected_modules=_catalyst_research_modules(report.rerun_modules),
+                requires_research=True, created_at=report.as_of,
+            )
+            stored, _ = repository.record_event(event)
+            repository.ensure_task(stored)
 
     def audit(self, artifact_id: str) -> dict[str, Any]:
         record = self.state.artifact_record(artifact_id)
@@ -893,7 +1132,7 @@ class ResearchProductionService:
         with closing(self.state.connect()) as connection:
             row = connection.execute(
                 "SELECT evaluated_status FROM catalyst_monitor_index WHERE catalyst_id=? "
-                "ORDER BY as_of DESC,monitor_id DESC LIMIT 1",
+                "ORDER BY as_of DESC,rowid DESC LIMIT 1",
                 (catalyst_id,),
             ).fetchone()
         return CatalystStatus(str(row["evaluated_status"])) if row is not None else None

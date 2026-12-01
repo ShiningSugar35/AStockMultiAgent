@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from math import sqrt
 from pathlib import Path
 from typing import Any
@@ -11,7 +12,7 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 
-from astock.core.errors import PolicyError
+from astock.core.errors import PolicyError, ProviderError
 from astock.core.hashing import canonical_json_bytes, content_hash, sha256_bytes
 from astock.core.object_store import ObjectStore
 from astock.core.project_root import resolve_project_root
@@ -28,10 +29,12 @@ from astock.portfolio.allocators import (
 from astock.portfolio.analytics import (
     AlignedPortfolioData,
     align_return_histories,
+    benchmark_beta,
     constrain_scores,
     hierarchical_risk_weights,
     minimum_variance_weights,
     portfolio_risk_statistics,
+    risk_window,
 )
 from astock.portfolio.total_return import build_total_return_research_series
 from astock.schemas.committee import CommitteeRuleConfig, TradeProtocolOutcome
@@ -47,6 +50,7 @@ from astock.schemas.portfolio import (
     PortfolioConstructionRequest,
     PortfolioHoldingInput,
     PortfolioRiskMetrics,
+    PortfolioRiskWindow,
 )
 from astock.schemas.reference_data import (
     CorporateActionStatus,
@@ -75,6 +79,7 @@ class _History:
     corporate_action_release_id: str | None = None
     corporate_action_release_object_hash: str | None = None
     research_series_warning_codes: tuple[str, ...] = ()
+    trading_sessions: tuple[str, ...] = ()
 
 
 _Aligned = AlignedPortfolioData
@@ -154,15 +159,18 @@ class PortfolioService:
         try:
             histories: list[_History] = []
             cutoff = request.as_of
+            target = max((request.lookback_sessions, *request.comparison_windows))
             for holding in holdings:
                 history = self._history(
                     holding.company_id,
                     holding.market,
                     as_of=cutoff,
-                    lookback_sessions=request.lookback_sessions,
+                    lookback_sessions=target,
                     minimum_sessions=request.minimum_common_sessions,
                     live=request.live,
                     allow_live_capture=True,
+                    return_end=request.return_end_session,
+                    price_only=request.return_basis == "PRICE_ONLY",
                 )
                 cutoff = max(cutoff, history.cutoff_at)
                 histories.append(history)
@@ -174,18 +182,12 @@ class PortfolioService:
                 ):
                     source_ids.append(f"market-reference:{history.corporate_action_release_id}")
                     source_hashes.append(history.corporate_action_release_object_hash)
-            benchmark = self._history(
-                request.benchmark_symbol,
-                request.benchmark_market,
-                as_of=cutoff,
-                lookback_sessions=request.lookback_sessions,
-                minimum_sessions=request.minimum_common_sessions,
-                live=request.live,
-                allow_live_capture=True,
-            )
-            cutoff = max(cutoff, benchmark.cutoff_at)
-            source_ids.append(f"market-reference:{benchmark.release_id}")
-            source_hashes.append(benchmark.release_object_hash)
+            benchmark = self._analysis_benchmark(request, cutoff, target)
+            if benchmark is not None:
+                cutoff = max(cutoff, benchmark.cutoff_at)
+                source_ids.append(benchmark.release_id if benchmark.release_id.startswith(
+                    "TushareStructuredCapture:") else f"market-reference:{benchmark.release_id}")
+                source_hashes.append(benchmark.release_object_hash)
             holdings = self._materialize_account_weights(
                 request,
                 holdings,
@@ -219,6 +221,105 @@ class PortfolioService:
             )
         self._persist_report(report, report.source_object_hashes, "portfolio-analysis")
         return report
+
+    def analyze_with_price_fallback(
+        self, request: PortfolioAnalysisRequest,
+    ) -> PortfolioAnalysisReport:
+        """Keep the failed action audit linked to separately labelled raw-price diagnostics."""
+        gross = self.analyze(request)
+        if (request.return_basis != "VERIFIED_GROSS_TOTAL_RETURN"
+                or "PORTFOLIO_CORPORATE_ACTION_REVIEW_REQUIRED" not in gross.warning_codes):
+            return gross
+        price_request = request.model_copy(update={
+            "return_basis": "PRICE_ONLY", "benchmark_symbol": "000300",
+            "benchmark_capture_id": None,
+        })
+        price = self.analyze(price_request)
+        evidence_id = f"PortfolioAnalysisReport:{gross.report_id}"
+        evidence = self.state.artifact_record(evidence_id)
+        if evidence is None:
+            raise ValueError("gross-return risk report is missing from the artifact registry")
+        evidence_hash = str(evidence["object_hash"])
+        report = price.model_copy(update={
+            "report_id": "portfolio-analysis:" + content_hash(
+                {"gross": gross.report_id, "price": price.report_id}
+            ),
+            "requested_benchmark_symbol": request.benchmark_symbol,
+            "warning_codes": sorted(
+                {*price.warning_codes, *gross.warning_codes, "PRICE_ONLY_FALLBACK"}
+            ),
+            "source_artifact_ids": sorted({*price.source_artifact_ids, evidence_id}),
+            "source_object_hashes": sorted({*price.source_object_hashes, evidence_hash}),
+        })
+        self._persist_report(report, report.source_object_hashes, "portfolio-analysis")
+        return report
+
+    def compare_feasible_portfolios(
+        self, request: PortfolioAnalysisRequest, weights_by_variant: dict[str, dict[str, float]],
+    ) -> dict[str, Any]:
+        """Compare frozen feasible baskets on identical versions. Acquisition stays upstream."""
+        if request.live or not request.holdings:
+            raise ValueError("risk comparison requires frozen holdings and offline inputs")
+        markets = {holding.company_id: holding.market for holding in request.holdings}
+        symbols = sorted(set().union(*(weights.keys() for weights in weights_by_variant.values())))
+        if set(symbols) - set(markets):
+            raise ValueError("portfolio variant outside the frozen roster")
+        for weights in weights_by_variant.values():
+            invalid_weight = any(not np.isfinite(w) or w <= 0 for w in weights.values())
+            if invalid_weight or sum(weights.values()) > 1.0000001:
+                raise ValueError("variant requires positive nominal fractions of total capital")
+        windows = sorted({request.lookback_sessions, *request.comparison_windows})
+        histories = {}
+        missing = {}
+        basis = request.return_basis
+        for price_only in ([True] if basis == "PRICE_ONLY" else [False, True]):
+            histories.clear()
+            missing.clear()
+            for code in symbols:
+                try:
+                    histories[code] = self._history(
+                        code, markets[code], as_of=request.as_of, lookback_sessions=max(windows),
+                        minimum_sessions=2, live=False, allow_live_capture=False,
+                        return_end=request.return_end_session, price_only=price_only,
+                    )
+                except (PolicyError, ValueError) as exc:
+                    missing[code] = self._reason_code(exc)
+            if price_only:
+                basis = "PRICE_ONLY"
+            if "PORTFOLIO_CORPORATE_ACTION_REVIEW_REQUIRED" not in missing.values():
+                break
+        selected = request if basis == request.return_basis else request.model_copy(update={
+            "return_basis": basis, "benchmark_symbol": "000300", "benchmark_capture_id": None,
+        })
+        benchmark = self._analysis_benchmark(selected, request.as_of, max(windows))
+        versions = {
+            "estimator": "adjacent-open-sessions-ledoit-wolf-v2", "return_basis": basis,
+            "calendar_version": self.reference.official_calendar.config.schema_version,
+            "benchmark": benchmark.company_id if benchmark else None,
+            "benchmark_hash": benchmark.release_object_hash if benchmark else None,
+            "assets": {code: [h.release_object_hash, h.corporate_action_release_object_hash]
+                       for code, h in histories.items()},
+        }
+        results = {}
+        for variant, mapping in weights_by_variant.items():
+            codes = sorted(mapping)
+            comparison = []
+            reasons = {missing[key] for key in codes if key in missing}
+            if not reasons and codes:
+                vector = np.asarray([mapping[code] for code in codes])
+                for target in windows:
+                    try:
+                        data = self._align([histories[key] for key in codes], benchmark,
+                                           lookback_sessions=target, minimum_sessions=2)
+                        comparison.append(risk_window(
+                            data, vector, target=target,
+                            downside_threshold=request.downside_threshold,
+                            input_versions=versions,
+                        ).model_dump(mode="json"))
+                    except ValueError as exc:
+                        reasons.add(self._reason_code(exc))
+            results[variant] = {"weights": mapping, "windows": comparison, "gaps": sorted(reasons)}
+        return {"versions": versions, "missing": missing, "variants": results}
 
     def construct(self, request: PortfolioConstructionRequest) -> PortfolioConstructionReport:
         request_artifact, request_hash = self._freeze_input(
@@ -521,6 +622,87 @@ class PortfolioService:
             for holding in holdings
         ]
 
+    def prepare_benchmark_capture(self, symbol: str, start: date, end: date) -> str:
+        """Capture documented index levels for research; no stock OHLC or volume is inferred."""
+        from astock.providers.tushare_structured import (
+            TushareQueryRequest,
+            TushareStructuredProvider,
+        )
+
+        if symbol not in {"H00300", "N00300"}:
+            raise ValueError("unsupported return index")
+        provider = TushareStructuredProvider(
+            self.objects, self.state, project_root=self.reference.project_root,
+        )
+        try:
+            directory = provider.query(TushareQueryRequest(
+                endpoint="index_basic", params={"symbol": symbol, "market": "CSI"}, max_rows=8,
+            ))
+            matches = directory["rows"]
+            if len(matches) != 1 or matches[0]["ts_code"] != symbol + ".CSI":
+                raise ValueError("index directory did not establish unique benchmark identity")
+            result = provider.query(TushareQueryRequest(
+                endpoint="index_daily", params={"ts_code": matches[0]["ts_code"],
+                                                "start_date": start.strftime("%Y%m%d"),
+                                                "end_date": end.strftime("%Y%m%d")},
+                fields=("close",),
+            ))
+            if len(result["rows"]) < 2:
+                raise ValueError("index history did not return two observations")
+            return str(result["artifact_id"])
+        finally:
+            provider.close()
+
+    def _analysis_benchmark(
+        self, request: PortfolioAnalysisRequest, cutoff: datetime, target: int,
+    ) -> _History | None:
+        symbol = request.benchmark_symbol
+        captured = request.benchmark_capture_id
+        if symbol in {"H00300", "N00300"}:
+            if not captured and self._live_current_allowed(request.live, cutoff):
+                end = cutoff.astimezone(_SHANGHAI).date()
+                try:
+                    captured = self.prepare_benchmark_capture(
+                        symbol, end - timedelta(days=int(target * 1.7) + 35), end,
+                    )
+                    cutoff = datetime.now(UTC)
+                except (ProviderError, OSError, ValueError):
+                    captured = None
+            if captured is not None:
+                row = self.state.artifact_record(captured)
+                if row is None or row["type"] != "TushareStructuredCapture":
+                    raise ValueError("benchmark capture is unavailable")
+                digest = str(row["object_hash"])
+                if (captured != "TushareStructuredCapture:" + digest
+                        or not self.objects.verify(digest)):
+                    raise ValueError("benchmark capture content hash mismatch")
+                payload = json.loads(self.objects.get_bytes(digest))
+                identity = payload["request"]
+                observed_at = datetime.fromisoformat(payload["available_to_system_at"])
+                if (observed_at > cutoff or identity["endpoint"] != "index_daily"
+                        or identity["params"].get("ts_code") != symbol + ".CSI"
+                        or not self.objects.verify(payload["source_object_hash"])):
+                    raise ValueError("benchmark capture identity or availability mismatch")
+                levels = {}
+                for item in payload["rows"]:
+                    day = datetime.strptime(item["trade_date"], "%Y%m%d").date().isoformat()
+                    if item["ts_code"] != symbol + ".CSI" or day in levels:
+                        raise ValueError("ambiguous benchmark index date or identity")
+                    levels[day] = float(item["close"])
+                if levels:
+                    return _History(
+                        symbol, Market.INDEX, levels, int(round(levels[max(levels)] * 100)),
+                        captured, digest, cutoff,
+                    )
+            symbol = "000300"
+        try:
+            return self._history(symbol, request.benchmark_market, as_of=cutoff,
+                                 lookback_sessions=target,
+                                 minimum_sessions=2, live=request.live, allow_live_capture=True,
+                                 return_end=request.return_end_session)
+        except (PolicyError, ProviderError, OSError, ValueError):
+            return None
+
     def _history(
         self,
         company_id: str,
@@ -531,12 +713,13 @@ class PortfolioService:
         minimum_sessions: int,
         live: bool,
         allow_live_capture: bool,
+        return_end: date | None = None,
+        price_only: bool = False,
     ) -> _History:
-        start = as_of.astimezone(_SHANGHAI).date() - timedelta(
-            days=max(120, int(lookback_sessions * 2.2))
-        )
-        end = as_of.astimezone(_SHANGHAI).date()
+        end = return_end or as_of.astimezone(_SHANGHAI).date()
+        start = end - timedelta(days=max(120, int(lookback_sessions * 1.65) + 35))
         cutoff = as_of
+        acquired_daily = False
         try:
             bars, release_id = self.verifier.visible_daily_history(
                 market,
@@ -546,6 +729,7 @@ class PortfolioService:
         except PolicyError:
             if not allow_live_capture or not self._live_current_allowed(live, as_of):
                 raise
+            acquired_daily = True
             report = self.reference.sync_daily(company_id, market, start, end, live=True)
             if report.status is ReferenceCoverageStatus.FAILED or report.release_id is None:
                 raise ValueError("live daily synchronization did not publish a release") from None
@@ -560,9 +744,14 @@ class PortfolioService:
             for item in bars
             if start <= item.session_date <= end and item.available_to_system_at <= cutoff
         ]
+        calendar = self.reference.official_calendar.config
+        exchange = calendar.quote_exchange(market, company_id)
+        expected = calendar.open_dates(exchange, start, end)
+        target_days = set(expected[-(lookback_sessions + 1):]) if expected else set()
+        missing_target = target_days - {item.session_date for item in bars}
         if (
-            len(bars) < minimum_sessions + 1
-            and allow_live_capture
+            (len(bars) < lookback_sessions + 1 or missing_target)
+            and not acquired_daily and allow_live_capture
             and self._live_current_allowed(live, as_of)
         ):
             report = self.reference.sync_daily(company_id, market, start, end, live=True)
@@ -597,40 +786,25 @@ class PortfolioService:
         corporate_action_release_id: str | None = None
         corporate_action_release_hash: str | None = None
         research_warnings: set[str] = set()
-        if market is not Market.INDEX:
-            action_release = self.state.get_market_reference_release(
-                ReferenceDatasetKind.CORPORATE_ACTION.value,
-                f"{market.value}:{company_id}",
-                as_of=cutoff,
+        if market is not Market.INDEX and not price_only:
+            research_closes, corporate_action_release_id, corporate_action_release_hash, cutoff = (
+                self._gross_return_history(
+                    company_id, market, closes, bars[0].session_date, bars[-1].session_date,
+                    cutoff=cutoff,
+                    acquire=allow_live_capture and self._live_current_allowed(live, as_of),
+                )
             )
-            if action_release is None:
-                raise ValueError("corporate-action release unavailable for total-return risk")
-            corporate_action_release_id = str(action_release["release_id"])
-            corporate_action_release_hash = str(action_release["artifact_object_hash"])
-            if not self.objects.verify(corporate_action_release_hash):
-                raise ValueError("corporate-action release object is unavailable")
-            manifest = DatasetReleaseManifest.model_validate_json(
-                self.objects.get_bytes(corporate_action_release_hash)
-            )
-            coverage = manifest.coverage
-            if (coverage.requested_start is None or coverage.requested_end is None
-                    or coverage.requested_start > bars[0].session_date
-                    or coverage.requested_end < bars[-1].session_date):
-                raise ValueError("corporate-action release does not cover observed return window")
-            actions = self.verifier.corporate_actions(
-                market, corporate_action_release_id, visible_at=cutoff,
-            )
-            if any(item.status is not CorporateActionStatus.TERMS_VERIFIED or item.ex_date is None
-                   for item in actions):
-                raise ValueError("corporate-action release lacks verified effective terms")
-            if any(bars[0].session_date < item.ex_date <= bars[-1].session_date
-                   and item.ex_date.isoformat() not in closes for item in actions if item.ex_date):
-                raise ValueError("corporate-action ex date has no verified trading close")
-            total_return = build_total_return_research_series(closes, actions, as_of=cutoff)
-            if total_return.warning_codes:
-                raise ValueError("gross total-return series lacks verified terms")
-            research_closes = total_return.closes_by_date
+        observed_end = bars[-1].session_date
+        calendar_end = end
+        if end == as_of.astimezone(_SHANGHAI).date() and as_of.astimezone(_SHANGHAI).hour < 15:
+            calendar_end -= timedelta(days=1)
+        # The selected release can predate the evaluation. Preserve trailing unobserved sessions.
+        session_dates = calendar.open_dates(exchange, bars[0].session_date,
+                                            max(observed_end, calendar_end))
+        if session_dates is None and market is not Market.INDEX:
+            raise ValueError("exchange trading calendar unavailable for requested return history")
         return _History(
+            trading_sessions=tuple(day.isoformat() for day in (session_dates or ())),
             company_id=company_id,
             market=market,
             closes_by_date=closes,
@@ -645,6 +819,64 @@ class PortfolioService:
             research_series_warning_codes=tuple(sorted(research_warnings)),
         )
 
+    def _gross_return_history(
+        self, company_id: str, market: Market, closes: dict[str, float], start: date, end: date,
+        *, cutoff: datetime, acquire: bool,
+    ) -> tuple[dict[str, float], str, str, datetime]:
+        action_release = self.state.get_market_reference_release(
+            ReferenceDatasetKind.CORPORATE_ACTION.value,
+            f"{market.value}:{company_id}",
+            as_of=cutoff,
+        )
+        if acquire:
+            action_coverage = None
+            if action_release is not None:
+                digest = str(action_release["artifact_object_hash"])
+                if self.objects.verify(digest):
+                    action_coverage = DatasetReleaseManifest.model_validate_json(
+                        self.objects.get_bytes(digest)
+                    ).coverage
+            if (action_coverage is None or action_coverage.requested_start is None
+                    or action_coverage.requested_end is None
+                    or action_coverage.requested_start > start
+                    or action_coverage.requested_end < end):
+                self.reference.sync_corporate_actions(
+                    company_id, market, start, end, live=True,
+                )
+                cutoff = datetime.now(UTC)
+                action_release = self.state.get_market_reference_release(
+                    ReferenceDatasetKind.CORPORATE_ACTION.value, f"{market.value}:{company_id}",
+                    as_of=cutoff,
+                )
+        if action_release is None:
+            raise ValueError("corporate-action release unavailable for total-return risk")
+        corporate_action_release_id = str(action_release["release_id"])
+        corporate_action_release_hash = str(action_release["artifact_object_hash"])
+        if not self.objects.verify(corporate_action_release_hash):
+            raise ValueError("corporate-action release object is unavailable")
+        manifest = DatasetReleaseManifest.model_validate_json(
+            self.objects.get_bytes(corporate_action_release_hash)
+        )
+        coverage = manifest.coverage
+        if (coverage.requested_start is None or coverage.requested_end is None
+                or coverage.requested_start > start
+                or coverage.requested_end < end):
+            raise ValueError("corporate-action release does not cover observed return window")
+        actions = self.verifier.corporate_actions(
+            market, corporate_action_release_id, visible_at=cutoff,
+        )
+        if any(item.status is not CorporateActionStatus.TERMS_VERIFIED or item.ex_date is None
+               for item in actions):
+            raise ValueError("corporate-action release lacks verified effective terms")
+        if any(start < item.ex_date <= end
+               and item.ex_date.isoformat() not in closes for item in actions if item.ex_date):
+            raise ValueError("corporate-action ex date has no verified trading close")
+        total_return = build_total_return_research_series(closes, actions, as_of=cutoff)
+        if total_return.warning_codes:
+            raise ValueError("gross total-return series lacks verified terms")
+        research_closes = total_return.closes_by_date
+        return research_closes, corporate_action_release_id, corporate_action_release_hash, cutoff
+
     @staticmethod
     def _live_current_allowed(live: bool, as_of: datetime) -> bool:
         if not live:
@@ -655,7 +887,7 @@ class PortfolioService:
     @staticmethod
     def _align(
         histories: list[_History],
-        benchmark: _History,
+        benchmark: _History | None,
         *,
         lookback_sessions: int,
         minimum_sessions: int,
@@ -663,7 +895,8 @@ class PortfolioService:
         return align_return_histories(
             [item.company_id for item in histories],
             [item.research_closes_by_date or item.closes_by_date for item in histories],
-            benchmark.research_closes_by_date or benchmark.closes_by_date,
+            (benchmark.research_closes_by_date or benchmark.closes_by_date) if benchmark else {},
+            trading_sessions=tuple(sorted(set().union(*(h.trading_sessions for h in histories)))),
             lookback_sessions=lookback_sessions,
             minimum_sessions=minimum_sessions,
         )
@@ -674,7 +907,7 @@ class PortfolioService:
         request: PortfolioAnalysisRequest,
         holdings: list[PortfolioHoldingInput],
         histories: list[_History],
-        benchmark: _History,
+        benchmark: _History | None,
         aligned: _Aligned,
         data_cutoff_at: datetime,
         source_ids: list[str],
@@ -686,7 +919,8 @@ class PortfolioService:
         if invested <= 0 or invested > 1.0000001:
             raise ValueError("portfolio invested weight must be within 0..1")
         stats = portfolio_risk_statistics(aligned, weights)
-        benchmark_returns = aligned.benchmark_returns
+        assert aligned.all_asset_edges is not None and aligned.all_benchmark_edges is not None
+        benchmark_returns = aligned.all_benchmark_edges
         contribution_fractions = stats.risk_contribution_fractions
         top_risk = (
             float(np.max(np.abs(contribution_fractions))) if len(contribution_fractions) else 0.0
@@ -696,7 +930,17 @@ class PortfolioService:
             code for history in histories for code in history.research_series_warning_codes
         }
         warnings: set[str] = set(research_warning_codes)
-        if research_warning_codes:
+        if benchmark is None:
+            warnings.add("BENCHMARK_UNAVAILABLE_OWN_RISK_PRESERVED")
+        elif benchmark.company_id != request.benchmark_symbol:
+            warnings.add("PRICE_INDEX_FALLBACK_TO_000300")
+        if not aligned.path_complete:
+            warnings.add("NONCONTIGUOUS_FULL_WINDOW_PATH_METRICS_UNAVAILABLE")
+        if aligned.common_session_count < request.lookback_sessions:
+            warnings.add("PRIMARY_RISK_WINDOW_BELOW_TARGET")
+        if request.return_basis == "PRICE_ONLY":
+            warnings.add("PRICE_ONLY_EXCLUDES_DISTRIBUTIONS")
+        elif research_warning_codes:
             warnings.add("TOTAL_RETURN_RESEARCH_SERIES_PARTIAL")
         else:
             warnings.add("TOTAL_RETURN_RESEARCH_SERIES")
@@ -723,7 +967,8 @@ class PortfolioService:
             hard.add("MAX_INDUSTRY_EXPOSURE_BREACH")
         if stats.max_abs_pair_correlation > float(self.committee_rules.max_abs_correlation) + 1e-9:
             hard.add("MAX_CORRELATION_BREACH")
-        if stats.max_drawdown > float(self.committee_rules.max_portfolio_drawdown) + 1e-9:
+        drawdown_limit = float(self.committee_rules.max_portfolio_drawdown)
+        if stats.max_drawdown is not None and stats.max_drawdown > drawdown_limit + 1e-9:
             hard.add("MAX_DRAWDOWN_BREACH")
         metrics = PortfolioRiskMetrics(
             invested_weight=invested,
@@ -745,14 +990,10 @@ class PortfolioService:
             created_at=request.as_of,
         )
         asset_metrics: list[PortfolioAssetRisk] = []
-        benchmark_var = float(np.var(benchmark_returns, ddof=1))
         for index, history in enumerate(histories):
-            series = aligned.asset_returns[:, index]
-            asset_beta = (
-                float(np.cov(series, benchmark_returns, ddof=1)[0, 1]) / benchmark_var
-                if benchmark_var > 1e-15
-                else 0.0
-            )
+            raw = aligned.all_asset_edges[:, index]
+            series = raw[np.isfinite(raw)]
+            asset_beta = benchmark_beta(raw, benchmark_returns)
             pair_corr = (
                 float(np.max(np.abs(np.delete(aligned.correlation[index], index))))
                 if len(histories) > 1
@@ -765,7 +1006,10 @@ class PortfolioService:
                     market=history.market,
                     weight=float(weights[index]),
                     latest_close_fen=history.latest_close_fen,
-                    observation_count=aligned.common_session_count,
+                    observation_count=len(series),
+                    beta_observation_count=int(
+                        np.sum(np.isfinite(raw) & np.isfinite(benchmark_returns))
+                    ),
                     annualized_volatility=float(np.std(series, ddof=1) * sqrt(_ANNUALIZATION)),
                     beta_to_benchmark=asset_beta,
                     risk_contribution_fraction=float(contribution_fractions[index]),
@@ -776,10 +1020,34 @@ class PortfolioService:
                     created_at=request.as_of,
                 )
             )
+        version = "adjacent-open-sessions-ledoit-wolf-v2"
+        versions = {
+            "estimator": version, "return_basis": request.return_basis,
+            "source_hashes": sorted(set(source_hashes)),
+            "calendar_version": self.reference.official_calendar.config.schema_version,
+            "benchmark": benchmark.company_id if benchmark else None,
+        }
+        windows = []
+        for target in sorted({request.lookback_sessions, *request.comparison_windows}):
+            try:
+                sample = aligned if target == request.lookback_sessions else self._align(
+                    histories, benchmark, lookback_sessions=target, minimum_sessions=2,
+                )
+            except ValueError:
+                warnings.add(f"RISK_WINDOW_{target}_INSUFFICIENT_EDGES")
+                continue
+            windows.append(risk_window(sample, weights, target=target, input_versions=versions,
+                                       downside_threshold=request.downside_threshold))
+        stress_windows, stress_returns = self._stress_results(
+            request, histories, benchmark, weights, stats.beta_to_benchmark, versions, warnings,
+        )
         report_seed = {
             "request": request.model_dump(mode="json", exclude={"created_at"}),
             "cutoff": data_cutoff_at.isoformat(),
+            "stress_windows": {key: w.window_input_hash for key, w in stress_windows.items()},
+            "stress_returns": stress_returns,
             "source_hashes": sorted(set(source_hashes)),
+            "windows": [item.window_input_hash for item in windows],
             "metrics": metrics.model_dump(mode="json", exclude={"created_at"}),
         }
         return PortfolioAnalysisReport(
@@ -791,14 +1059,58 @@ class PortfolioService:
             common_session_count=aligned.common_session_count,
             assets=sorted(asset_metrics, key=lambda item: item.company_id),
             metrics=metrics,
-            benchmark_release_id=benchmark.release_id,
-            benchmark_release_object_hash=benchmark.release_object_hash,
+            estimator_version=version, risk_windows=windows, return_basis=request.return_basis,
+            stress_windows=stress_windows, stress_portfolio_returns=stress_returns,
+            requested_benchmark_symbol=request.benchmark_symbol,
+            benchmark_symbol=benchmark.company_id if benchmark else None,
+            benchmark_release_id=benchmark.release_id if benchmark else None,
+            benchmark_release_object_hash=benchmark.release_object_hash if benchmark else None,
             warning_codes=sorted(warnings),
             hard_breach_codes=sorted(hard),
             source_artifact_ids=sorted(set(source_ids)),
             source_object_hashes=sorted(set(source_hashes)),
             created_at=request.as_of,
         )
+
+    def _stress_results(
+        self, request: PortfolioAnalysisRequest, histories: list[_History],
+        benchmark: _History | None, weights: np.ndarray, beta: float | None,
+        versions: dict[str, Any], warnings: set[str],
+    ) -> tuple[dict[str, PortfolioRiskWindow], dict[str, float | None]]:
+        stress_windows = {}
+        stress_returns: dict[str, float | None] = {}
+        policy = self.allocator_policy
+        if request.comparison_windows:
+            dates = sorted(set().union(*(h.trading_sessions for h in histories)))
+            for start, end in policy.stress_periods:
+                period = tuple(day for day in dates if start.isoformat() <= day <= end.isoformat())
+                if len(period) < 3:
+                    continue
+                label = f"{start}/{end}"
+                try:
+                    sample = align_return_histories(
+                        [h.company_id for h in histories],
+                        [h.research_closes_by_date or h.closes_by_date for h in histories],
+                        benchmark.closes_by_date if benchmark else {}, trading_sessions=period,
+                        lookback_sessions=len(period)-1, minimum_sessions=2,
+                    )
+                except ValueError:
+                    warnings.add(f"STRESS_WINDOW_{label}_INSUFFICIENT_EDGES")
+                    continue
+                stress_windows[label] = risk_window(
+                    sample, weights, target=len(period)-1, input_versions=versions,
+                    downside_threshold=request.downside_threshold,
+                )
+            if policy.market_return_shock is not None:
+                label = f"LINEAR_BETA_MARKET_SHOCK_{policy.market_return_shock:g}"
+                stress_returns[label] = (
+                    beta * policy.market_return_shock
+                    if beta is not None else None
+                )
+            if policy.largest_position_return_shock is not None:
+                label = f"LARGEST_POSITION_SHOCK_{policy.largest_position_return_shock:g}"
+                stress_returns[label] = float(weights.max()) * policy.largest_position_return_shock
+        return stress_windows, stress_returns
 
     def _analysis_needs_info(
         self,
@@ -1086,10 +1398,10 @@ class PortfolioService:
         message = str(exc).casefold()
         if "unknown paper account" in message:
             return "PORTFOLIO_ACCOUNT_REQUIRED"
+        if "corporate-action" in message or "total-return" in message or "price jump" in message:
+            return "PORTFOLIO_CORPORATE_ACTION_REVIEW_REQUIRED"
         if "daily" in message or "session" in message or "reference" in message:
             return "PORTFOLIO_MARKET_HISTORY_REQUIRED"
-        if "corporate-action" in message or "price jump" in message:
-            return "PORTFOLIO_CORPORATE_ACTION_REVIEW_REQUIRED"
         if "classified" in message or "classification" in message:
             return "PORTFOLIO_CANDIDATE_RESEARCH_NOT_CURRENT"
         if "instrument" in message or "market" in message:

@@ -1,8 +1,9 @@
 schema_version: "1.0"
 created_at: "2026-07-17T00:00:00+00:00"
 rule_set_id: generic-a-share-committee
-rules_version: committee-rules-v3
-engine_version: committee-deterministic-v1
+rules_version: committee-rules-v4
+engine_version: committee-deterministic-v2
+current_qualitative_price_basis_required: true
 effective_from: "2026-07-17T00:00:00+08:00"
 min_data_coverage: "0.80"
 min_evidence_coverage: "0.80"

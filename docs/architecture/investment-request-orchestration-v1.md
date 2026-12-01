@@ -1,9 +1,9 @@
 # Investment Request Orchestration v1
 
 > 状态：CURRENT
-> 实现状态：IMPLEMENTED_ENABLED（`full-research-recommendation-v1`，package v0.4.1 release candidate）。所有可直接形成证券选择、买卖判断、价格、数量或仓位的请求统一进入 `FULL_RESEARCH_RECOMMENDATION`；正式投资建议只允许由不可变 `RecommendationResearchReceipt + Publication Gate` 发布。`FullResearchInputReadinessReport` 仅证明上游输入完整，不具有正式荐股权。
+> 当前策略：`full-research-recommendation-v2`；启用与验收由版本化配置和本轮记录决定。所有可直接形成证券选择、买卖判断、价格、数量或仓位的请求统一进入 `FULL_RESEARCH_RECOMMENDATION`；正式投资建议只允许由不可变 `RecommendationResearchReceipt + Publication Gate` 发布。`FullResearchInputReadinessReport` 仅证明上游输入完整，不具有正式荐股权。
 > 当前恢复合同：账户读取只消费 canonical external-account 事件与 paper ledger；0068 revision 与同一只读事务冻结状态，禁止按表名推测事实。快照跨账户拒绝、变更失效、历史不可得阻断、并发复用及原子回滚继续由机器测试约束。生产启用状态不由“实现完成”自动改变。
-> 更新日期：2026-09-11
+> 更新日期：2026-12-01
 > 关联 ADR：`docs/adr/0001-documentation-as-code-with-machine-contracts.md`、`docs/adr/0002-market-regime-as-risk-overlay.md`
 > 关联验收：`docs/acceptance/business-question-capability-matrix-v1.md`
 
@@ -67,7 +67,7 @@ User message
   → FullResearchInputReadiness (upstream only)
   → FullResearchReceiptAssembler
        ├─ Request Contract + principal (current → verified history → default), target (current only or null)
-       ├─ one Point-in-Time source/evidence graph
+       ├─ one source/evidence graph (CURRENT acquisition window; historical PIT)
        ├─ Financial/Governance CriticalVeto
        ├─ multi-model valuation + factor/ranking
        ├─ portfolio/risk/execution + quote freshness
@@ -187,15 +187,35 @@ Agent 文字中说“综合宏观、行业、财务”不算覆盖证据；必�
 
 发布分为执行与展示两步。`VerifiedAnswerProjector`（`answer_projection.py`）只读取已认证请求、preflight、coverage 与真实领域工件，从这些输入确定性生成正文，不接收任意自由草稿。`publish_verified` 生成并冻结答复，绑定全部来源对象及 preflight/coverage 哈希；`publish_registered` 读取原冻结答复时重新生成同一份正文并逐字段比较。工件登记只能证明字节与来源，不能使草稿中虚构的余额、动作或风险成为事实。整个发布过程不重跑经济处理器。公开层统一审计结论、理由、风险、动作、改变条件及持仓段落；错误来源、损坏对象、未知时间、任意字段改写均拒绝或整体降级，不保留未经核验的精确价格和交易指令。
 
+当前 `publish_verified` 每次保留两次完整输入认证：冻结答稿一次，实际交付前一次；交付阶段从注册库读取答稿和来源哈希，并用最新认证输入重新派生、逐字段核对，同时直接读取同一输入的原始问题，避免第三次仅为问题文本遍历。整次发布认证不跨调用复用，可变角色/就绪检查点和 CURRENT 市场资格每次重验；不可变工件仍可使用现有验证缓存。公开长稿的事实审计原文只取自这一重新派生一致的注册稿，调用方自由草稿不能自授长文或事实可信权限；隐私、凭据与内部路径检查继续有效。这一实现边界不意味着发布耗时已达标，真实性能结果由原请求 trace 与最近验收记录。
+
 模拟账户余额还必须与同一 preflight 的现金及净值恒等式对账。账户选择来自显式请求；未给账户时仅在恰好存在一个账户时自动解析，多个账户必须明确指定，不能把调用者传入的某个净值工件或未认证的 metadata 默认值当作用户选择。空持仓章节继续静默。非 material 的公司研究与事件研究继续走各自只读呈现；所有 material 投资判断、组合风险动作和持仓处置统一从 `RecommendationResearchReceipt` 确定性投影，旧的独立投资结论/组合/持仓公共分支已删除。
 
 CLI 新增 `investor publish <coverage_receipt_id>` 与 `investor execute-registered <input.json>`，仅消费已注册、类型与来源通过验证的只读结果。`--current` 显式执行既有采集后冻结；缺状态库不自动创建空库，经济权限和安全边界覆盖被拒绝；普通输出只给投资者答复，诊断身份仅在显式 `--diagnostics` 下输出。`ScenarioContractRunner` 未提供草稿时走确定性发布，并把降级答案记为 `ANSWER_NOT_CERTIFIED`、未认证覆盖记为 `COVERAGE_NOT_CERTIFIED`，不能再以 coverage=1 而正文全部降级计作成功。研究标的回执按本次 event 主键核验，要求完整覆盖本次已解析实体，不扫描全部历史。
 
 领域输出已绑定现有模型：行业使用 `IndustryProfile`，财务使用 `FinancialIntegrityEvidencePack`，公司研究使用 `InstitutionalDecisionContext`，组合使用 `PortfolioAnalysisReport`，持仓复核使用 `HoldingReviewPack`，全市场上游准入使用 `FullResearchInputReadinessReport`，最终 material 投资发布使用 `RecommendationResearchReceipt`，ETF研究使用 `ETFResearchMetrics`。`domain_contracts.py` 对完成状态、缺口、证据及角色语义另行检查；治理、催化剂和独立复核即使都通过 `ResearchRoleOutput` 传输，也必须绑定对应的真实 Research Team 计划、角色、完成 checkpoint、成员与依赖哈希，不能互相替代。依赖在单次校验内复用，结束时复核 checkpoint，避免旧结果与新依赖混合。来源数组按注册关系核验，不按两个独立排序数组的位置配对；嵌套可得时间必须通过有界递归检查，预测年份不视为输入可得时间。
 
+显式多公司 CURRENT 请求可以消费 `FULL_MARKET` 计划中的治理、事件和独立复核角色。消费者按同一计划已经完成的证券名册核实每个成员的公司与市场，要求与请求范围完整相等；不能因计划的单公司字段为空而误拒，也不能接收缺股、额外证券、错误市场或跨计划成员。请求已有计划绑定时精确匹配；未显式绑定的请求使用既有委员会输入登记核实同一请求与计划，不新增调度依赖。价格压力锚只在明确的估值类型内按成组来源逐对核对注册对象；公开收据还要与原冻结估值包的完整压力锚内容一致，任意同形字典不获得来源豁免。
+
 当前研究采用唯一的 `DecisionFreezeService`：保留原始 `question_time` 与民用日期解释，在采集完成后冻结独立 `decision_time`，子请求通过 `evidence_cutoff` 读取该截止时间；历史请求不能推进截止时间。`freeze_current_request`、`execute_registered_inputs` 及其薄入口 `execute_registered`／`execute_current_registered` 消费现有注册工件，不自行采集数据，也不调用经济写入处理器。完整请求内容绑定原 request ID；同 ID 换文本或语义被拒绝。子请求工件必须属于已认证冻结清单，禁止能力在发出覆盖回执前即拒绝；稳定重试复用原回执并重新校验输入，不创建第二个调度或事实账本。
 
+登记输入执行在原覆盖回执内保存 capability 对应的原始 ID／对象哈希绑定。失败续接保留原请求、preflight、计划和累计预算，已完成输出也重新验证；新终态追加新覆盖回执，旧失败字节不改写。旧版本未保留失败输入时，只接受既有决策冻结，或由同请求、旧覆盖之前已登记且唯一匹配成功依赖的封存研究收据证明完整原输入；证据不足、替换输入或策略变化均拒绝。此兼容路径使用原注册库和覆盖投影，不增加输入账本或直接改库。
+
 正反回归位于 `tests/unit/test_investor_orchestration_guards.py`、`test_investor_domain_contracts.py`、`test_investor_decision_inputs.py`、`test_investor_registered_execution.py` 与 Full Research 专项测试；它们覆盖真实隔离账本净值、机构研究确定性计算、Research Team 登记、错误角色／来源／时间拒绝、最终 receipt seal/replay/tamper、Publication Gate 与重启重试零经济表变化。业务矩阵另由 recorded 68 场景 E2E（含扩展边界用例）验证，不能用单一成功桩、全部降级或守卫通过数替代完整验收。
+
+### 4.8 价格准入、配仓与原稿的冻结消费
+
+`ValuationPack` 的价格压力锚经注册来源、单位、经济期间及当前报价核验后进入同一委员会。条件计算与预期收益分开保存；独立反方针对该数值及假设回应，委员会明确裁决。当前供应商版本的历史倍数是描述统计，未核当时版本就不能标成严格历史 PIT。研究完成、价格准入、组合入选与正式发布是不同事实，完整的定性研究也可以形成有理由的投资 WATCH。
+
+原生组装复用 `portfolio.selection` 的唯一全额投资内核。冻结完整经济合格名册、k*=min(N,K)、报价、有效证券申报规则、费用、滑点、用户限制及搜索预算。对合法且无法继续增持的候选，以名义权重和剩余现金的 `D_full` 比较；费用单列。回执保存数量、目标、余额、搜索覆盖、最高部署及含/不含关键证券的可行对照，不把代理 MILP 最优误报为 L2 全局最优。相应方法与风险窗口详见[组合/持仓合同](portfolio-holding-decision-v1.md)。
+
+荐股数量满足检查也消费这一冻结分配验证结果。现代离散收据不再要求某一仓位的旧预算字段包含全部零钱；合法数量与真实费用留下的尾差不会把“最多四只、已配置三只”误判为必须继续扩展。单股或行业上限导致仍可用于其他候选的资金，仍按未完成供给处理；全市场分母、显式最低数量及未决研究不能被满额标记绕过。
+
+新回执封存时核验当前版本策略、完整经济名册、显式限制、实际申报/费用，重算所列备选及决胜；相关性约束绑定已注册风险报告、250会话窗口输入hash、证券市场、收益定义与真实数值。缺少必要来源不能反向证明只选一股或空组合满足约束。已注册实投风险报告同时核对本次估计时点、证券/市场/行业和名义权重，以原始分析请求证明主窗为250会话，并核主窗实际样本和统计量；79日主窗附带250日比较窗不能冒充主窗。原生缓存、封存及相关性来源共用截止日和基准校验：默认截止沿本次决策的可见行情，显式截止仅允许官方日历最近完成的交易日，不能借同一as_of套入一年前的压力窗口；基准限沪深300全收益及有记录的价格基准降级，其他指数的低Beta不能冒充本次上限判定。真实缺样本仍披露，不把休市或行情缺测等同于人为回溯。窗口、收益定义及用户显式上限从同一来源重放，改低披露风险或删掉超限原因不能获得发布权。历史回执按原冻结版本重放，不用新算法回写历史名单。
+
+`source_snapshot.captured_at` 保留本轮信息实际取得时间；CURRENT 风险截点由该窗口与原分析时间共同确定，历史请求仍用原历史截点。新闻聚合使用相同信息截止，不改变原提问时间；实际事件包成员及其哈希进入封存输入，内容逐项核回原包。经济事件的未来生效日不等于资料尚未可得，原包资料截止也不冒充本轮新增抓取。多窗口风险、降级收益定义与各指标实际样本进入回执。候选经营证伪条件绑定同一回执的发行人及经济来源，全部验证后接入现有 Catalyst/Continuous Monitor；监控事件只申请受影响研究，不改变持仓或账本。
+
+封存的 `public_research_narrative` 是快答和报告共同消费的研究原稿。表达返修不重新计算价格或配置，也不丢掉反方、限定和改变判断的条件。运行资源使用同一请求原始起点；子请求继承父预算，缺父合同先从已注册父请求恢复，未知父来源不产生新的预算时钟。各维度未测即未验证，超限记录性能结果，不能据此把未研究证券判为经济否决。
 
 ## 5. 统一请求前置流程
 

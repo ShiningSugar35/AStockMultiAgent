@@ -42,10 +42,15 @@ class ResearchTraceSpan(AStockModel):
     finished_at: AwareDatetime
     candidate_id: str | None = None
     wait_reason: str | None = None
-    provider_calls: int = Field(default=0, ge=0)
-    retries: int = Field(default=0, ge=0)
+    provider_calls: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
+    retries: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
     cache_hits: int = Field(default=0, ge=0)
     cache_misses: int = Field(default=0, ge=0)
+    input_count: int | None = Field(default=None, ge=0, exclude_if=lambda v: v is None)
+    output_count: int | None = Field(default=None, ge=0, exclude_if=lambda v: v is None)
+    parsed_objects: int | None = Field(default=None, ge=0, exclude_if=lambda v: v is None)
+    parsed_pages: int | None = Field(default=None, ge=0, exclude_if=lambda v: v is None)
+    stage: str | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @model_validator(mode="after")
     def validate_span(self) -> ResearchTraceSpan:
@@ -69,11 +74,38 @@ class ResearchResourceUsage(BaseModel):
     cache_read_tokens: int | None = Field(default=None, ge=0, exclude_if=lambda v: v is None)
     cost_cny: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     peak_memory_bytes: int | None = Field(default=None, ge=0)
+    llm_calls: int | None = Field(default=None, ge=0, exclude_if=lambda v: v is None)
+    cpu_seconds: float | None = Field(
+        default=None, ge=0, allow_inf_nan=False, exclude_if=lambda v: v is None,
+    )
+    max_concurrency: int | None = Field(default=None, ge=0, exclude_if=lambda v: v is None)
 
     @model_validator(mode="after")
     def cache_usage_origin(self) -> ResearchResourceUsage:
         if self.cache_read_tokens is not None and self.source == "LOCAL_MEASURED":
             raise ValueError("cache usage requires host or provider telemetry")
+        return self
+
+
+class ResearchResourceBudget(BaseModel):
+    """Frozen finite limits; exhaustion is a performance finding, never an economic verdict."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    wall_time_ms: int = Field(gt=0)
+    provider_calls: int = Field(gt=0)
+    retries: int = Field(ge=0)
+    llm_calls: int = Field(gt=0)
+    input_tokens: int = Field(gt=0)
+    output_tokens: int = Field(gt=0)
+    peak_memory_bytes: int = Field(gt=0)
+    max_concurrency: int = Field(gt=0)
+    stage_wall_time_ms: dict[str, int] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def validate_stages(self) -> ResearchResourceBudget:
+        if any(not name or value <= 0 for name, value in self.stage_wall_time_ms.items()):
+            raise ValueError("resource stage limits require a name and positive milliseconds")
         return self
 
 
@@ -109,6 +141,12 @@ class ResearchRequestTrace(AStockModel):
     spans: list[ResearchTraceSpan] = Field(default_factory=list)
     usage: ResearchResourceUsage | None = None
     evaluation: ResearchEvaluationContext | None = None
+    resource_budget: ResearchResourceBudget | None = Field(
+        default=None, exclude_if=lambda v: v is None,
+    )
+    complete_resource_dimensions: tuple[str, ...] = Field(
+        default=(), exclude_if=lambda v: not v,
+    )
     finding_codes: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
@@ -281,6 +319,7 @@ __all__ = [
     "ResearchRequestSourceGroup",
     "ResearchRequestTrace",
     "ResearchResourceUsage",
+    "ResearchResourceBudget",
     "ResearchEvaluationContext",
     "ResearchRequestTraceStatus",
     "ResearchTraceSpan",

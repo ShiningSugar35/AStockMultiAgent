@@ -1,7 +1,7 @@
 # 持续投研与模拟交易生命周期架构 v1
 
 > 状态：RELEASED（migration 0059 与 Continuous Monitor 已进入 `main`；External Dependency Resilience v0.1.0 已完成正式集成发布）
-> 日期：2026-08-22；现行集成校正：2026-08-28
+> 日期：2026-08-22；现行集成校正：2026-12-01
 > 适用范围：AStockMultiAgent 当前主线
 > 安全边界：仅自动化投研、监控、模拟账户与模拟调仓；活动合同不包含真实券商执行权限字段，也没有真实券商执行实现。
 
@@ -183,7 +183,7 @@ Agent 可从正式研究生成 typed rule，但必须显式落盘；daemon 禁�
 
 ### 3.6 公告和新闻
 
-**官方公告 lane**：CNINFO `ALL` 分类，按 target 的 disclosure cursor 从上次成功时间到当前 UTC/上海日历窗口增量查询，announcement id 去重；标题、发布时间、官方 URL、raw snapshot 冻结。
+**官方公告 lane**：CNINFO `ALL` 分类按 target 的 disclosure cursor 增量查询，先完成实际分页再推进游标；标题、发布时间、官方 URL 与原件hash冻结。版本化论题按各自公告类别白名单和财报章节匹配，同一新原件合并适用规则，只下载/抽取一次；经济事件身份绑定公告原件版本及规则集合，单改轮询时间或包装快照不重复派发，更正原件产生新的必要复核。重大风险公告仍沿现有通用事件路径处理。
 
 **新闻 lane**：GDELT ArticleList，只抓 headline/url/domain/language/seendate 作为 lead。规则：
 
@@ -194,11 +194,13 @@ Agent 可从正式研究生成 typed rule，但必须显式落盘；daemon 禁�
 
 ### 3.7 Catalyst 与基本面
 
-- 未关闭 `CatalystRecord` 在 expected window 内按 cadence 检查；
-- 到 `expected_to` 且 KPI 缺失/未达成时生成 due/missed 复核；
-- 已有 `catalyst-monitor` 决定 affected modules；
-- 财报/业绩预告/重大公告默认影响 `EVIDENCE/FUNDAMENTAL_MODEL/VALUATION`；
-- 普通价格变化只影响 `MARKET_TRADE_CONTEXT/RISK`，禁止无意义重跑全文研究。
+现有 `CatalystKPIRule` 保存稳定规则版本、单位、经济期间、连续窗口、阈值依据和受影响模块。结构化路线只消费已注册事实字段；公告路线需绑定适用类别、实际章节及具有直接支持关系的已核 Evidence，页码存在不能自行授予事实权威。新增推荐的条件来源属于同一发行人，并在回执输入hash或来源清单中冻结。
+
+`ThesisKPIObservation` 区分 OBSERVED、未披露和查询/解析失败，连续两期要求两个相邻且同口径的真实期间，累计季报不能代替单季。只有真实比较结果可形成触发或未触发；期限到了但未披露继续等待，技术失败进入恢复，不能误标经营 MISSED。最新经济期间缺测不被旧期成功掩盖。
+
+更正显式引用同一期间的前版本hash。既有监控报告保留 A→B→C 更正链，重送旧A不复活旧事实；同hash解析失败不能抹掉已验证 OBSERVED。未经更正的矛盾版本保持冲突。规则更新需 CAS 指向唯一活动前版本，退役版本不再接受新监控。
+
+轮询回执与经济事件分开：相同规则、期间、已核事实及状态重复轮询不会重复派发；更正、新期间或实际状态变化触发必要增量。派发复用 `ContinuousMonitorRepository` 按公司选择全部活动目标，并以稳定事件键保持幂等。普通行情仍只影响 `MARKET_TRADE_CONTEXT/RISK`，经营证伪条件按既有 affected modules 申请证据、估值、委员会或持仓复核；任务本身不创建持仓或改变账本。
 
 ### 3.8 模拟交易与自动调仓边界
 

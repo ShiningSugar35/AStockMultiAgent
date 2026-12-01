@@ -557,10 +557,48 @@ class ContinuousMonitorService:
         assert_lease()
         events = tasks = 0
         latest = cursor_dt
-        for item in sorted(batch.announcements, key=lambda value: value.published_at):
+        catalysts = self._active_catalysts(target.company_id)
+        batches = (
+            self.disclosures.search_all(batch.request)
+            if batch.has_more or batch.total_count > len(batch.announcements) else [batch]
+        )
+        announcements = [item for page in batches for item in page.announcements]
+        for item in sorted(announcements, key=lambda value: value.published_at):
             latest = max(latest, item.published_at) if latest else item.published_at
             material = _contains_material_term(item.title, _MATERIAL_DISCLOSURE_TERMS)
             modules = _disclosure_modules(item.title)
+            routes = []
+            for catalyst in catalysts:
+                for rule in catalyst.kpi_rules:
+                    if rule.observation_route != "ANNOUNCEMENT":
+                        continue
+                    category_match = any(
+                        value == item.document_type.value or value in item.title
+                        for value in rule.announcement_categories
+                    )
+                    section_match = bool(rule.report_sections) and item.document_type.value in {
+                        "ANNUAL_REPORT", "SEMIANNUAL_REPORT", "QUARTERLY_REPORT",
+                    }
+                    if category_match or section_match:
+                        routes.append({
+                            "catalyst_id": catalyst.catalyst_id, "kpi_id": rule.kpi_id,
+                            "rule_version": rule.rule_version,
+                            "sections": list(rule.report_sections),
+                        })
+                        modules = sorted(
+                            {*modules, *_catalyst_research_modules(catalyst.affected_modules)},
+                            key=lambda module: module.value,
+                        )
+            # One document version creates one combined extraction task across relevant rules.
+            document_hash = None
+            if routes:
+                assert_lease()
+                downloaded = self.disclosures.download(item)
+                from astock.documents.repository import DocumentRepository
+
+                DocumentRepository(self.state).register(downloaded.document, downloaded.snapshot)
+                document_hash = downloaded.snapshot.object_sha256
+                assert_lease()
             event = self._event(
                 target,
                 event_type=MonitorEventType.OFFICIAL_DISCLOSURE,
@@ -573,10 +611,12 @@ class ContinuousMonitorService:
                     "announcement_id": item.announcement_id,
                     "title": item.title,
                     "source_url": item.source_url,
-                    "raw_snapshot_id": batch.raw_snapshot_id,
+                    "document_id": item.document_id,
+                    "document_object_hash": document_hash,
+                    "thesis_observation_routes": routes,
                 },
                 affected_modules=modules,
-                requires_research=material,
+                requires_research=material or bool(routes),
                 dedupe_suffix=item.announcement_id,
             )
             assert_lease()
@@ -651,6 +691,18 @@ class ContinuousMonitorService:
             _, task_inserted = self.repo.ensure_task(stored)
             tasks += int(task_inserted)
         return events, tasks, (latest.astimezone(UTC).isoformat() if latest else now.isoformat())
+
+    def _active_catalysts(self, company_id: str) -> list[CatalystRecord]:
+        with closing(self.state.connect()) as connection:
+            rows = connection.execute(
+                "SELECT object_hash FROM catalyst_registry_index WHERE company_id=? "
+                "AND status NOT IN ('CLOSED','INVALIDATED') ORDER BY catalyst_id",
+                (company_id,),
+            ).fetchall()
+        return [
+            CatalystRecord.model_validate_json(self.objects.get_bytes(str(row["object_hash"])))
+            for row in rows
+        ]
 
     def _process_catalysts(
         self,

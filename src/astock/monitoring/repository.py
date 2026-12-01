@@ -168,13 +168,22 @@ class ContinuousMonitorRepository:
             }
         )
 
-    def active_targets(self, *, limit: int) -> list[ContinuousMonitorTarget]:
+    def active_targets(
+        self, *, limit: int | None = None, company_id: str | None = None,
+    ) -> list[ContinuousMonitorTarget]:
+        if limit is None and company_id is None:
+            raise ValueError("active monitor lookup requires a limit or company identity")
+        query = "SELECT target_id FROM continuous_monitor_target WHERE status='ACTIVE'"
+        parameters: list[str | int] = []
+        if company_id is not None:
+            query += " AND company_id=?"
+            parameters.append(company_id)
+        query += " ORDER BY updated_at,target_id"
+        if limit is not None:
+            query += " LIMIT ?"
+            parameters.append(limit)
         with closing(self.state.connect()) as connection:
-            rows = connection.execute(
-                "SELECT target_id FROM continuous_monitor_target WHERE status='ACTIVE' "
-                "ORDER BY updated_at,target_id LIMIT ?",
-                (limit,),
-            ).fetchall()
+            rows = connection.execute(query, parameters).fetchall()
         return [
             target for row in rows if (target := self.get_target(str(row["target_id"]))) is not None
         ]

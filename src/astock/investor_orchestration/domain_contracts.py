@@ -14,13 +14,17 @@ from typing import TYPE_CHECKING
 from pydantic import BaseModel
 
 from astock.evidence.repository import EvidenceRepository
+from astock.investor_orchestration.canonical_state import normalized_instrument
 from astock.investor_orchestration.models import CapabilityNode, InvestorRequestEnvelope
-from astock.investor_orchestration.utils import utc_now
+from astock.investor_orchestration.utils import content_hash, utc_now
 from astock.schemas.committee import CommitteeDecisionScope, DecisionPack, TradeProtocolOutcome
 from astock.schemas.financial import FinancialIntegrityEvidencePack
 from astock.schemas.full_research import (
+    ChallengerAssessment,
     CompanyFundamentalSnapshot,
     FinancialQualityAssessment,
+    GovernanceAssessment,
+    NewsEventResearchPack,
     RecommendationResearchReceipt,
 )
 from astock.schemas.institutional_research import (
@@ -34,6 +38,7 @@ from astock.schemas.paper import ReplayExecutionReport
 from astock.schemas.portfolio import PortfolioAnalysisReport
 from astock.schemas.portfolio_decision import ETFResearchMetrics
 from astock.schemas.research_runtime import ClassifiedTradeProtocol
+from astock.schemas.research_seeds import ResearchSeedReport
 from astock.schemas.research_team import (
     FullResearchInputReadinessReport,
     ResearchRoleOutput,
@@ -49,6 +54,25 @@ _ROLE_CONTRACTS = {
     "EVENT_RESEARCH": ("CATALYST", "CATALYST_RISK"),
     "RED_TEAM": ("REVIEWER", "INDEPENDENT_REVIEW"),
 }
+type _RoleMember = GovernanceAssessment | NewsEventResearchPack | ChallengerAssessment
+_ROLE_MEMBERS: dict[str, type[_RoleMember]] = {
+    "GOVERNANCE": GovernanceAssessment,
+    "EVENT_RESEARCH": NewsEventResearchPack,
+    "RED_TEAM": ChallengerAssessment,
+}
+
+
+def _seed_identity(identity: str, markets: dict[str, set[str]]) -> str:
+    normalized = normalized_instrument(identity)
+    market, separator, code = normalized.partition(":")
+    if separator:
+        if market not in markets.get(code, set()):
+            raise ValueError("research security market differs from the plan's seed roster")
+        return normalized
+    matches = markets.get(normalized, set())
+    if len(matches) != 1:
+        raise ValueError("research security has no unique market in the plan's seed roster")
+    return f"{next(iter(matches))}:{normalized}"
 
 
 def uses_current_research_evidence(
@@ -307,7 +331,11 @@ class DomainContractAudit:
         plan = self.verifier.load(f"ResearchTeamPlan:{output.plan_id}", ResearchTeamPlan)
         assert isinstance(plan, ResearchTeamPlan)
         self.verifier._check_time(plan.model_dump(mode="json"), self._cutoff)
-        self._require_company(plan.company_id, request)
+        scoped_market = (
+            plan.scope.value == "FULL_MARKET" and self._current_allocation and request.entity_ids
+        )
+        if not scoped_market:
+            self._require_company(plan.company_id, request)
         task = next((item for item in plan.tasks if item.task_id == output.task_id), None)
         if (
             task is None
@@ -324,12 +352,91 @@ class DomainContractAudit:
         completed = self._completed_task(plan, task.task_id, set())
         if artifact_id not in completed.output_artifact_ids:
             raise ValueError("research role output is not the canonical completed task output")
+        if scoped_market:
+            self._verify_scoped_market_role(plan, node.capability_id, output, request)
         self._evidence(output.evidence_ids)
         if node.capability_id == "RED_TEAM":
             bull = self._completed_task(plan, "bull-case", set())
             bear = self._completed_task(plan, "bear-case", set())
             if bull.independent_context_id == bear.independent_context_id:
                 raise ValueError("red-team review requires independent bull and bear contexts")
+
+    def _verify_scoped_market_role(
+        self, plan: ResearchTeamPlan, capability: str, output: ResearchRoleOutput,
+        request: InvestorRequestEnvelope,
+    ) -> None:
+        self._verify_request_plan(plan, request)
+        markets = self._seed_markets(plan)
+        expected = {_seed_identity(item, markets) for item in request.entity_ids}
+        identities = [
+            _seed_identity(
+                self.verifier.load(member_id, _ROLE_MEMBERS[capability]).instrument_id, markets,
+            )
+            for member_id in output.member_artifact_ids
+        ]
+        if len(identities) != len(expected) or set(identities) != expected:
+            raise ValueError("research role members must cover the exact requested securities")
+
+    def _seed_markets(self, plan: ResearchTeamPlan) -> dict[str, set[str]]:
+        result = self._completed_task(plan, "universe-acquisition", set())
+        reports: list[ResearchSeedReport] = []
+        for output_id in result.output_artifact_ids:
+            output = self.verifier.load(output_id, ResearchRoleOutput)
+            for member_id in output.member_artifact_ids:
+                record = self.verifier.state.artifact_record(member_id)
+                if record is not None and record["type"] == ResearchSeedReport.__name__:
+                    reports.append(self.verifier.load(member_id, ResearchSeedReport))
+        if len(reports) != 1 or reports[0].status.value != "READY":
+            raise ValueError("scoped research requires one ready seed roster from the same plan")
+        markets: dict[str, set[str]] = {}
+        for seed in reports[0].seeds:
+            markets.setdefault(seed.company_id, set()).add(seed.market.value)
+        return markets
+
+    def _verify_request_plan(
+        self, plan: ResearchTeamPlan, request: InvestorRequestEnvelope,
+    ) -> None:
+        from astock.committee import CommitteeRepository
+
+        request_id = f"InvestorRequestEnvelope:{content_hash(request.request_id)}"
+        if self.verifier.load(request_id, InvestorRequestEnvelope) != request:
+            raise ValueError("research role differs from the registered investor request")
+        pinned = request.metadata.get("reused_research_plan_id")
+        if pinned is not None:
+            if pinned != plan.plan_id:
+                raise ValueError("investor request specifies another research plan")
+            return
+        expected = {}
+        for identifier, name in (
+            (request_id, "InvestorRequestEnvelope"),
+            (f"ResearchTeamPlan:{plan.plan_id}", "ResearchTeamPlan"),
+        ):
+            record = self.verifier.state.artifact_record(identifier)
+            assert record is not None
+            expected[name] = str(record["object_hash"])
+        with self.verifier.state.connect() as connection:
+            rows = connection.execute(
+                "SELECT r.bundle_id FROM committee_bundle_input_index r "
+                "JOIN committee_bundle_input_index p ON r.bundle_id=p.bundle_id "
+                "WHERE r.artifact_type='InvestorRequestEnvelope' AND r.object_hash=? "
+                "AND p.artifact_type='ResearchTeamPlan' AND p.object_hash=? ORDER BY r.bundle_id",
+                (expected["InvestorRequestEnvelope"], expected["ResearchTeamPlan"]),
+            ).fetchall()
+        repository = CommitteeRepository(self.verifier.state, self.verifier.objects)
+        for row in rows:
+            bundle = repository.get_bundle(str(row["bundle_id"]))
+            if bundle is None:
+                continue
+            refs = [ref for ref in bundle.artifact_references if ref.artifact_type in {
+                "ResearchTeamPlan", "InvestorRequestEnvelope",
+            }]
+            if len(refs) == 2 and {
+                ref.artifact_type: ref.object_sha256 for ref in refs
+            } == expected:
+                for ref in refs:
+                    self.verifier._verify_reference(ref.artifact_id, ref.object_sha256)
+                return
+        raise ValueError("no frozen committee input binds this investor request and research plan")
 
     def _checkpoint_result(
         self, plan_id: str, task_id: str,
@@ -407,7 +514,7 @@ class DomainContractAudit:
                 ):
                     raise ValueError("research member belongs to another company")
                 self.verifier._check_time(member_payload, self._cutoff)
-                self.verifier._verify_linked_hashes(member_payload)
+                self.verifier._verify_model_lineage(model)
                 if (
                     isinstance(model, FinancialIntegrityEvidencePack)
                     and model.coverage_status.value == "PARTIAL"
@@ -496,3 +603,4 @@ class DomainContractAudit:
         for task in plan.tasks:
             if task.required_for_recommendation:
                 self._completed_task(plan, task.task_id, set())
+

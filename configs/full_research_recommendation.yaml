@@ -1,11 +1,11 @@
 schema_version: full-research-recommendation-policy-v1
-policy_id: full-research-recommendation-v1
+policy_id: full-research-recommendation-v2
 status: ENABLED
 
 model_portfolio_defaults:
   capital_rmb: 100000
   target_annual_return: null
-  risk_profile: MEDIUM
+  risk_profile: null
   horizon_min_months: 3
   horizon_max_months: 12
   long_only: true
@@ -98,6 +98,14 @@ factor_dimensions:
   - CROWDING
 
 portfolio:
+  selection:
+    method_source: portfolio-manager/EQUAL_WEIGHT_CONSTRAINED/v1
+    absolute_distance_tolerance: '0.000000000001'
+    # Dimensionless absolute D_full tolerance, numerical equivalence only.
+    subset_budget: 128
+    quantity_budget: 4096
+    time_limit_seconds: 10
+    min_count: 1
   max_single_weight: 1.0
   max_industry_weight: 1.0
   max_factor_abs_exposure: 1.0
@@ -149,3 +157,42 @@ tracking:
     - INDUSTRY_REGIME_CHANGE
     - THESIS_INVALIDATION
   immutable_historical_receipts: true
+
+# Frozen before the WP-101/103/104 integrated acceptance runs.
+# Performance limits never turn unfinished coverage into an investment rejection.
+resource_profiles:
+  COLD:
+    wall_time_ms: 2700000
+    provider_calls: 2000
+    retries: 150
+    llm_calls: 240
+    input_tokens: 1500000
+    output_tokens: 180000
+    peak_memory_bytes: 4294967296
+    max_concurrency: 4
+    stage_wall_time_ms: {BREADTH: 300000, DEEP_RESEARCH: 1800000, PORTFOLIO: 180000, PRESENTATION: 120000}
+  HOT:
+    wall_time_ms: 1800000
+    provider_calls: 500
+    retries: 75
+    llm_calls: 160
+    input_tokens: 1000000
+    output_tokens: 120000
+    peak_memory_bytes: 4294967296
+    max_concurrency: 4
+    stage_wall_time_ms: {BREADTH: 180000, DEEP_RESEARCH: 1200000, PORTFOLIO: 180000, PRESENTATION: 120000}
+  SINGLE_SOURCE_FAILURE:
+    wall_time_ms: 3600000
+    provider_calls: 2500
+    retries: 250
+    llm_calls: 260
+    input_tokens: 1700000
+    output_tokens: 200000
+    peak_memory_bytes: 4294967296
+    max_concurrency: 4
+    stage_wall_time_ms: {BREADTH: 600000, DEEP_RESEARCH: 2400000, PORTFOLIO: 300000, PRESENTATION: 120000}
+resource_budget_basis:
+  wall_time: Existing 45-minute normal request objective; hot reuse target 30 minutes; fault recovery 60 minutes.
+  calls: Finite full-request envelopes; existing provider quota and 1800-second recovery budgets still apply.
+  memory: Four concurrent workers within a 4-GiB measured process-tree envelope; missing telemetry is unverified.
+  exhaustion: Checkpoint remaining coverage under the same request; never reset cumulative usage or mark unresearched candidates rejected.

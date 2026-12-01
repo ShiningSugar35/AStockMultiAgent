@@ -4,6 +4,7 @@ import json
 from collections.abc import Mapping
 from contextlib import closing
 from typing import Any, NamedTuple
+from uuid import NAMESPACE_URL, uuid5
 
 from astock.core.errors import StorageError
 from astock.investor_orchestration.capabilities import (
@@ -28,19 +29,23 @@ from astock.investor_orchestration.gateway import InvestorAnswerGateway
 from astock.investor_orchestration.models import (
     CapabilityCoverageReceipt,
     CapabilityExecutionPlan,
+    CapabilityRequirement,
+    CapabilityRunStatus,
     InvestorAnswer,
     InvestorAnswerDraft,
     InvestorRequestEnvelope,
     InvestorSessionPreflightReceipt,
     SubjectEventKind,
 )
+from astock.investor_orchestration.output_validation import RegisteredOutputVerifier
 from astock.investor_orchestration.preflight import InvestorSessionPreflightService
 from astock.investor_orchestration.recommendation_fulfillment import (
     RecommendationFulfillmentService,
 )
 from astock.investor_orchestration.store import InvestorOrchestrationStore
 from astock.investor_orchestration.subjects import ResearchSubjectRegistryService
-from astock.investor_orchestration.utils import utc_now
+from astock.investor_orchestration.utils import content_hash, utc_now
+from astock.schemas.full_research import RecommendationResearchReceipt
 from astock.schemas.research_continuation import (
     CurrentResearchContinuation,
     PublicRecoveryCoverage,
@@ -117,6 +122,7 @@ class InvestorOrchestrationService:
         request: InvestorRequestEnvelope,
         *,
         artifacts: Mapping[str, tuple[str, ...]],
+        resume_research_receipt_id: str | None = None,
     ) -> CurrentRegisteredExecution:
         """Execute CURRENT registered inputs without a historical evidence-cutoff freeze."""
         request = InvestorRequestEnvelope.model_validate(request.model_dump())
@@ -128,18 +134,21 @@ class InvestorOrchestrationService:
         if set(artifacts) & set(self._built_in_handlers()):
             raise ValueError("registered inputs cannot override a built-in safety boundary")
         if uses_current_research_evidence(request) or request.decision_time is not None:
-            preflight, plan, coverage = self.execute_registered(request, artifacts=artifacts)
+            preflight, plan, coverage = self.execute_registered_inputs(
+                request, artifacts, resume_research_receipt_id=resume_research_receipt_id,
+            )
             return CurrentRegisteredExecution(request, request, preflight, plan, coverage)
         input_ids = tuple(sorted({identifier for ids in artifacts.values() for identifier in ids}))
         decision = self.freeze_current_request(request, artifact_ids=input_ids)
-        preflight, plan, coverage = self.execute_registered_inputs(decision, artifacts)
+        preflight, plan, coverage = self.execute_registered_inputs(
+            decision, artifacts, resume_research_receipt_id=resume_research_receipt_id,
+        )
         return CurrentRegisteredExecution(request, decision, preflight, plan, coverage)
 
     def _bind_original_request(self, request: InvestorRequestEnvelope) -> None:
         """A source request ID cannot silently acquire different semantics on retry."""
         from astock.core.object_store import ObjectStore
         from astock.core.state import StateStore
-        from astock.investor_orchestration.utils import content_hash
 
         objects = ObjectStore(self.store.path.parent / "objects" / "sha256")
         state = StateStore(self.store.path)
@@ -169,6 +178,8 @@ class InvestorOrchestrationService:
         self,
         request: InvestorRequestEnvelope,
         capability_artifacts: Mapping[str, tuple[str, ...]],
+        *,
+        resume_research_receipt_id: str | None = None,
     ) -> tuple[InvestorSessionPreflightReceipt, CapabilityExecutionPlan, CapabilityCoverageReceipt]:
         """Consume registered read-only domain results; never invoke economic adapters.
 
@@ -180,9 +191,7 @@ class InvestorOrchestrationService:
             validate_request_permissions,
         )
         from astock.investor_orchestration.models import SideEffectClass
-        from astock.investor_orchestration.output_validation import RegisteredOutputVerifier
         from astock.investor_orchestration.run_ownership import schedule_run_ownership
-        from astock.investor_orchestration.utils import content_hash
 
         request = InvestorRequestEnvelope.model_validate(request.model_dump())
         if request.decision_time is not None:
@@ -216,73 +225,232 @@ class InvestorOrchestrationService:
         with schedule_run_ownership(
             self.store.path, "investor-registered-inputs", request.request_id
         ):
-            with self.store.connect() as connection:
-                row = connection.execute(
-                    "SELECT c.payload_json,p.payload_json FROM capability_coverage_receipts c "
-                    "JOIN capability_execution_plans p ON p.plan_id=c.plan_id "
-                    "WHERE c.request_id=? ORDER BY c.rowid DESC LIMIT 1",
-                    (request.request_id,),
-                ).fetchone()
-            if row is not None:
-                coverage = CapabilityCoverageReceipt.model_validate_json(str(row[0]))
-                plan = CapabilityExecutionPlan.model_validate_json(str(row[1]))
-                preflight = self.store.get_preflight_for_request(request.request_id)
-                if preflight is None or coverage.request_fingerprint != content_hash(request):
-                    raise ValueError(
-                        "registered request identity differs from its persisted execution"
-                    )
-                nodes = {node.capability_id: node for node in plan.nodes}
-                records = {record.capability_id: record for record in coverage.records}
-                if plan.policy_version != self.planner.policy_version or any(
-                    key not in records or records[key].artifact_ids != ids
-                    for key, ids in references.items()
-                ):
-                    raise ValueError("request is already bound to different inputs or policy")
-                external_used = {
-                    key
-                    for key, record in records.items()
-                    if key not in self._built_in_handlers() and record.artifact_ids
-                }
-                if external_used != set(references):
-                    raise ValueError("request is already bound to different capability inputs")
-                if not verifier.authenticated_preflight(
-                    preflight
-                ) or not verifier.authenticated_coverage(
-                    request.request_id, coverage.receipt_id, coverage.receipt_hash
-                ):
-                    raise ValueError("persisted execution has not passed verified coverage")
-                for key, ids in references.items():
-                    verifier.verify(nodes[key], ids, request, preflight)
-                return preflight, plan, coverage
-
-            def handler_for(ids: tuple[str, ...]) -> CapabilityHandler:
-                def consume(
-                    _request: InvestorRequestEnvelope,
-                    _preflight: InvestorSessionPreflightReceipt,
-                ) -> CapabilityExecutionResult:
-                    return CapabilityExecutionResult(artifact_ids=ids, reused=True)
-
-                return consume
-
-            from astock.investor_orchestration.models import CapabilityRequirement
-
-            preflight, plan = self.prepare(request)
-            selected = {node.capability_id: node for node in plan.nodes}
-            if any(
-                key not in selected or selected[key].requirement is CapabilityRequirement.PROHIBITED
-                for key in references
-            ):
-                raise ValueError(
-                    "registered capability is prohibited or not selected by this request"
-                )
-            handlers = {
-                **{key: handler_for(ids) for key, ids in references.items()},
-                **self._built_in_handlers(),
-            }
-            coverage = CapabilityExecutor(handlers, store=self.store).execute(
-                plan, request, preflight
+            return self._execute_bound_inputs(
+                request, references, verifier, resume_research_receipt_id,
             )
-            return preflight, plan, coverage
+
+    @staticmethod
+    def _reuse_output(ids: tuple[str, ...], revision: str | None = None) -> CapabilityHandler:
+        def consume(
+            _request: InvestorRequestEnvelope, _preflight: InvestorSessionPreflightReceipt,
+        ) -> CapabilityExecutionResult:
+            return CapabilityExecutionResult(
+                artifact_ids=ids, source_revision=revision, reused=True,
+            )
+
+        return consume
+
+    def _execute_bound_inputs(
+        self, request: InvestorRequestEnvelope, references: dict[str, tuple[str, ...]],
+        verifier: RegisteredOutputVerifier, resume_research_receipt_id: str | None,
+    ) -> tuple[InvestorSessionPreflightReceipt, CapabilityExecutionPlan, CapabilityCoverageReceipt]:
+        with self.store.connect() as connection:
+            row = connection.execute(
+                "SELECT c.payload_json,p.payload_json,c.created_at "
+                "FROM capability_coverage_receipts c "
+                "JOIN capability_execution_plans p ON p.plan_id=c.plan_id "
+                "WHERE c.request_id=? ORDER BY c.rowid DESC LIMIT 1", (request.request_id,),
+            ).fetchone()
+        bindings = {}
+        for key, ids in references.items():
+            if len(ids) != len(set(ids)):
+                raise ValueError("registered capability contains duplicate input identities")
+            pairs = []
+            for aid in ids:
+                record = verifier.state.artifact_record(aid)
+                pairs.append((aid, str(record["object_hash"]) if record else None))
+            bindings[key] = tuple(pairs)
+        handlers = {**{key: self._reuse_output(ids) for key, ids in references.items()},
+                    **self._built_in_handlers()}
+        if row is None:
+            if resume_research_receipt_id is not None:
+                raise ValueError("no existing failed registered execution to resume")
+            preflight, plan = self.prepare(request)
+        else:
+            prior = CapabilityCoverageReceipt.model_validate_json(row[0])
+            plan = CapabilityExecutionPlan.model_validate_json(row[1])
+            preflight = self._bound_preflight(request, plan, prior, verifier)
+            self._verify_retry_bindings(
+                request, plan, prior, references, bindings, resume_research_receipt_id,
+                str(row[2]), verifier,
+            )
+            if prior.coverage_complete:
+                if not verifier.authenticated_coverage(request.request_id, prior.receipt_id,
+                                                       prior.receipt_hash):
+                    raise ValueError("persisted execution has not passed verified coverage")
+                nodes = {node.capability_id: node for node in plan.nodes}
+                for part in prior.records:
+                    if part.status in {CapabilityRunStatus.COMPLETED, CapabilityRunStatus.REUSED}:
+                        verifier.verify(
+                            nodes[part.capability_id], part.artifact_ids, request, preflight,
+                        )
+                return preflight, plan, prior
+            # A successful dependency reuses its exact original output. The normal executor
+            # still verifies the object and its domain contract before releasing dependants.
+            for part in prior.records:
+                if part.status in {CapabilityRunStatus.COMPLETED, CapabilityRunStatus.REUSED}:
+                    handlers[part.capability_id] = self._reuse_output(
+                        part.artifact_ids, part.source_revision,
+                    )
+        allowed = {node.capability_id for node in plan.nodes
+                   if node.requirement is not CapabilityRequirement.PROHIBITED}
+        if set(references) - allowed:
+            raise ValueError("registered capability is prohibited or not selected by this request")
+        coverage = CapabilityExecutor(handlers, store=self.store).execute(
+            plan, request, preflight, registered_input_bindings=bindings,
+        )
+        return preflight, plan, coverage
+
+    def _bound_preflight(
+        self, request: InvestorRequestEnvelope, plan: CapabilityExecutionPlan,
+        prior: CapabilityCoverageReceipt, verifier: RegisteredOutputVerifier,
+    ) -> InvestorSessionPreflightReceipt:
+        preflight = self.store.get_preflight_for_request(request.request_id)
+        digest = content_hash(prior.model_dump(exclude={"receipt_id", "receipt_hash"}))
+        if (
+            preflight is None or preflight.receipt_id != prior.preflight_receipt_id
+            or not verifier.authenticated_preflight(preflight)
+            or prior.request_id != request.request_id
+            or prior.request_fingerprint != content_hash(request)
+            or plan.plan_id != prior.plan_id or plan.request_id != request.request_id
+            or prior.policy_version != plan.policy_version
+            or plan.policy_version != self.planner.policy_version
+            or content_hash(plan.model_dump(exclude={"plan_id", "plan_hash"})) != plan.plan_hash
+            or digest != prior.receipt_hash
+            or prior.receipt_id != f"coverage-{uuid5(NAMESPACE_URL, digest)}"
+            or not prior.outputs_verified or prior.prohibited_call_count
+        ):
+            raise ValueError("registered request identity differs from its persisted execution")
+        expected_ids = [node.capability_id for node in plan.nodes]
+        if [part.capability_id for part in prior.records] != expected_ids:
+            raise ValueError("registered coverage no longer matches its original capability plan")
+        return preflight
+
+    def _verify_retry_bindings(
+        self, request: InvestorRequestEnvelope, plan: CapabilityExecutionPlan,
+        prior: CapabilityCoverageReceipt, references: dict[str, tuple[str, ...]],
+        bindings: dict[str, tuple[tuple[str, str | None], ...]], anchor_id: str | None,
+        recorded_at: str, verifier: RegisteredOutputVerifier,
+    ) -> None:
+        builtins = set(self._built_in_handlers())
+        known = {part.capability_id: part.artifact_ids for part in prior.records
+                 if part.artifact_ids and part.capability_id not in builtins}
+        if any(references.get(key) != ids for key, ids in known.items()):
+            raise ValueError("request is already bound to different inputs for a capability")
+        if prior.registered_input_bindings is not None:
+            if prior.registered_input_bindings != bindings:
+                raise ValueError("request is already bound to different inputs or policy")
+            if anchor_id:
+                anchor = verifier.load(anchor_id, RecommendationResearchReceipt)
+                if anchor.receipt_id != anchor_id or anchor.request_id != request.request_id:
+                    raise ValueError("resume research receipt belongs to another request")
+            return
+        if prior.coverage_complete:
+            if set(known) != set(references):
+                raise ValueError("request is already bound to different capability inputs")
+            return
+        if request.decision_freeze_artifact_id is not None:
+            from astock.investor_orchestration.decision_freeze import DecisionFreezeService
+
+            frozen = DecisionFreezeService(self.store).get(request.decision_freeze_artifact_id)
+            exact = {item.artifact_id: item.object_hash for item in frozen.input_bindings}
+            offered = {aid: digest for pairs in bindings.values() for aid, digest in pairs}
+            if frozen.capability_bindings == references and exact == offered:
+                return
+        if not anchor_id or not is_current_allocation_research(request):
+            raise ValueError("legacy incomplete coverage requires a frozen source input binding")
+        self._verify_legacy_research_inputs(
+            request, plan, known, references, bindings, anchor_id, recorded_at, verifier,
+        )
+
+    def _verify_legacy_research_inputs(
+        self, request: InvestorRequestEnvelope, plan: CapabilityExecutionPlan,
+        known: dict[str, tuple[str, ...]], references: dict[str, tuple[str, ...]],
+        bindings: dict[str, tuple[tuple[str, str | None], ...]], anchor_id: str | None,
+        recorded_at: str, verifier: RegisteredOutputVerifier,
+    ) -> None:
+        from astock.investor_orchestration.full_research import FullResearchRecommendationService
+
+        if not anchor_id or not known.get("PORTFOLIO"):
+            raise ValueError("legacy coverage lacks a sealed portfolio input binding")
+        expected_gate = next(
+            node for node in plan.nodes if node.capability_id == "FULL_RESEARCH_GATE"
+        )
+        external = set(expected_gate.dependencies) - self._built_in_handlers().keys()
+        if set(references) != external | known.keys():
+            raise ValueError("legacy research requires the entire frozen capability input set")
+        self._require_unique_research_anchor(
+            request, known, bindings, anchor_id, recorded_at, verifier,
+        )
+        research = FullResearchRecommendationService(self.store)
+        receipt, _ = research.load_and_replay(anchor_id)
+        if (
+            receipt.receipt_id != anchor_id or receipt.request_id != request.request_id
+            or receipt.request_contract != research.request_contract(request)
+        ):
+            raise ValueError("legacy research receipt did not freeze this request and contract")
+        sealed_types: dict[str, set[str]] = {}
+        for aid, digest in receipt.input_artifact_hashes.items():
+            record = verifier.state.artifact_record(aid)
+            if not record or record["object_hash"] != digest:
+                raise ValueError("sealed research input is missing or changed")
+            sealed_types.setdefault(str(record["type"]), set()).add(aid)
+        for pairs in bindings.values():
+            if any(not sha or receipt.input_artifact_hashes.get(aid) != sha for aid, sha in pairs):
+                raise ValueError("registered input is outside the sealed research receipt")
+        self._require_legacy_node_inputs(plan, receipt, sealed_types, known, references)
+
+    def _require_unique_research_anchor(
+        self, request: InvestorRequestEnvelope, known: dict[str, tuple[str, ...]],
+        bindings: dict[str, tuple[tuple[str, str | None], ...]], anchor_id: str,
+        recorded_at: str, verifier: RegisteredOutputVerifier,
+    ) -> None:
+        # Use the already verified portfolio and other completed outputs to distinguish
+        # same-request revisions. A later or ambiguous receipt cannot fill an old gap.
+        portfolio_hash = bindings["PORTFOLIO"][0][1]
+        with self.store.connect() as connection:
+            rows = connection.execute(
+                "SELECT artifact_id,object_hash FROM artifact_registry "
+                "WHERE type='RecommendationResearchReceipt' "
+                "AND julianday(created_at)<=julianday(?) "
+                "AND EXISTS (SELECT 1 FROM json_each(input_hashes_json) WHERE value=?)",
+                (recorded_at, portfolio_hash),
+            ).fetchall()
+        matched: list[str] = []
+        for identity, digest in rows:
+            value = json.loads(verifier.objects.get_bytes(str(digest)))
+            if value.get("request_id") != request.request_id:
+                continue
+            inputs = value.get("input_artifact_hashes", {})
+            if all(inputs.get(aid) == sha for key in known for aid, sha in bindings[key]):
+                matched.append(str(identity))
+        if matched != [anchor_id]:
+            raise ValueError("no unique pre-existing research receipt for this failed coverage")
+
+    @staticmethod
+    def _require_legacy_node_inputs(
+        plan: CapabilityExecutionPlan, receipt: RecommendationResearchReceipt,
+        sealed_types: dict[str, set[str]], known: dict[str, tuple[str, ...]],
+        references: dict[str, tuple[str, ...]],
+    ) -> None:
+        role_nodes = {
+            "EVENT_RESEARCH": "NEWS_EVENT", "GOVERNANCE": "GOVERNANCE",
+            "RED_TEAM": "BEAR_CASE_CHALLENGER",
+        }
+        dag = {part.node.value: part.artifact_ids for part in receipt.dag.executions}
+        for node in plan.nodes:
+            key = node.capability_id
+            if key in known or key not in references:
+                continue
+            if key in role_nodes:
+                expected = dag.get(role_nodes[key], ())
+            else:
+                ids = sealed_types.get(node.output_schema, set())
+                if key == "COMMITTEE":
+                    ids = ids | sealed_types.get("DecisionPack", set())
+                expected = tuple(sorted(ids))
+            if not expected or references[key] != expected:
+                raise ValueError(f"{key} inputs differ from the sealed research dependency")
 
     def prepare(
         self,

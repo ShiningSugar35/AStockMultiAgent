@@ -19,7 +19,10 @@ from astock.investor_orchestration.domain_contracts import (
     is_current_allocation_research,
     uses_current_research_evidence,
 )
-from astock.investor_orchestration.full_research import FullResearchRecommendationService
+from astock.investor_orchestration.full_research import (
+    FullResearchRecommendationService,
+    explicit_risk_violations,
+)
 from astock.investor_orchestration.models import (
     InvestorRequestEnvelope,
     InvestorSessionPreflightReceipt,
@@ -363,12 +366,20 @@ class FullResearchReceiptAssembler:
              and report.data_cutoff_at <= risk_as_of),
             key=lambda report: (report.data_cutoff_at, report.report_id),
         )
+        pair_values, pair_source = self._allocation_correlations(
+            candidates, seeds_by_company, ready_risks, request, risk_as_of,
+            required=Decimal(str(contract.portfolio_assumptions.user_constraints.get(
+                "max_pairwise_correlation", 1,
+            ))) < 1,
+        )
         portfolio = self.research.build_portfolio(
             contract, candidates, valuations,
             security_markets={key: seed.market for key, seed in seeds_by_company.items()},
             asset_risks={
                 asset.company_id: asset for report in ready_risks for asset in report.assets
             },
+            pairwise_correlations=pair_values,
+            pairwise_source=pair_source,
         )
         risk_report = None
         portfolio_sources = context.dependency_artifacts["PORTFOLIO"]
@@ -380,6 +391,7 @@ class FullResearchReceiptAssembler:
         risk_audit = self._risk_audit(
             portfolio, seeds_by_company, risk_report, portfolio_sources,
             current_allocation=is_current_allocation_research(request),
+            user_constraints=contract.portfolio_assumptions.user_constraints,
         )
         quote_sources = {
             item.instrument_id: self._market_source_for(
@@ -405,6 +417,14 @@ class FullResearchReceiptAssembler:
             conflicts,
         )
         input_hashes = self._dependency_hashes(context)
+        event_member_ids = tuple(sorted({
+            aid for role in event_roles for aid in role.member_artifact_ids
+        }))
+        input_hashes.update(zip(
+            event_member_ids, self._registered_hashes(event_member_ids), strict=True,
+        ))
+        if pair_source:
+            input_hashes[pair_source["artifact_id"]] = pair_source["object_hash"]
         input_hashes.update(
             zip(risk_audit.source_artifact_ids, risk_audit.source_object_hashes, strict=True)
         )
@@ -1479,8 +1499,9 @@ class FullResearchReceiptAssembler:
                 if base_value is not None else None
             ),
             qualitative_basis=pack.qualitative_basis,
-            historical_percentile=None,
-            peer_relative_percentile=None,
+            pressure_anchors=pack.pressure_anchors,
+            historical_percentile=pack.market_price_anchor.historical_percentile,
+            peer_relative_percentile=pack.market_price_anchor.peer_relative_percentile,
             entry_quality_state=(
                 entry_snapshot.state
                 if entry_snapshot is not None
@@ -1628,6 +1649,9 @@ class FullResearchReceiptAssembler:
                     instrument_id=company_id,
                     investment_thesis=company_context.draft.investment_thesis.statement,
                     why_now=company_context.draft.variant_perception.statement,
+                    price_reasoning=(committee.price_reasoning
+                                     if isinstance(committee, DecisionPack) else None),
+                    thesis_catalysts=company_context.draft.thesis_catalysts,
                     catalysts=catalysts,
                     primary_risks=tuple(
                         item.statement for item in company_context.draft.competing_hypotheses
@@ -1935,6 +1959,80 @@ class FullResearchReceiptAssembler:
             confidence_adjustment=Decimal("0"),
         )
 
+    def _allocation_correlations(
+        self, candidates: tuple[CandidateRankingEntry, ...], seeds: dict[str, ResearchSeed],
+        reports: list[PortfolioAnalysisReport], request: InvestorRequestEnvelope,
+        as_of: datetime, *, required: bool,
+    ) -> tuple[dict[str, Decimal], dict[str, Any]]:
+        names = {
+            normalized_instrument(item.instrument_id).split(":")[-1]: item.instrument_id
+            for item in candidates if item.eligible
+        }
+        if len(names) < 2:
+            return {}, {}
+        eligible = []
+        for report in reports:
+            if (report.as_of != as_of
+                    or not names.keys() <= {asset.company_id for asset in report.assets}):
+                continue
+            try:
+                self.research.verify_primary_risk_window(report)
+            except ValueError:
+                continue
+            eligible.append(report)
+        if not eligible and required:
+            industries = {item.instrument_id: item.industry_id for item in candidates}
+            holdings = [
+                PortfolioHoldingInput(
+                    company_id=company, market=seeds[instrument].market,
+                    industry_tag=industries[instrument], weight=1 / len(names), created_at=as_of,
+                )
+                for company, instrument in sorted(names.items())
+            ]
+            candidate = self._portfolio_service().analyze_with_price_fallback(
+                PortfolioAnalysisRequest(
+                    portfolio_id=f"full-research-roster:{request.request_id}", holdings=holdings,
+                    as_of=as_of, created_at=as_of, live=False, lookback_sessions=250,
+                    comparison_windows=(60, 500), benchmark_symbol="H00300",
+                    benchmark_capture_id=request.metadata.get("benchmark_capture_id"),
+                )
+            )
+            if candidate.status is PortfolioAnalysisStatus.READY:
+                eligible.append(candidate)
+                reports.append(candidate)
+        if not eligible:
+            return {}, {}
+        report = max(eligible, key=lambda item: (item.data_cutoff_at, item.report_id))
+        window = next(item for item in report.risk_windows if item.target_sessions == 250)
+        values = {}
+        for pair, value in window.pair_correlations.items():
+            left, right = pair.split("|", 1)
+            if value is not None and left in names and right in names:
+                values["|".join(sorted((names[left], names[right])))] = Decimal(str(value))
+        artifact_id = f"PortfolioAnalysisReport:{report.report_id}"
+        object_hash = self._registered_hashes((artifact_id,))[0]
+        return values, {
+            "artifact_id": artifact_id, "object_hash": object_hash,
+            "window_input_hash": window.window_input_hash, "target_sessions": 250,
+            "return_basis": report.return_basis, "as_of": report.as_of.isoformat(),
+        }
+
+    def _portfolio_service(self) -> Any:
+        from astock.committee.config import load_committee_rules
+        from astock.market_data.reference import MarketReferenceService
+        from astock.market_data.reference_storage import ReferenceParquetStore
+        from astock.portfolio.service import PortfolioService
+
+        reference = MarketReferenceService(
+            self.state, self.objects,
+            ReferenceParquetStore(self.store.path.parent / "data/parquet"),
+            self.project_root / "tests/fixtures/reference",
+        )
+        return PortfolioService(
+            self.state, self.objects, reference,
+            load_committee_rules(self.project_root / "configs/committee_rules.yaml"),
+        )
+
     def _funded_risk_report(
         self,
         portfolio: PortfolioConstructionSnapshot,
@@ -1959,8 +2057,13 @@ class FullResearchReceiptAssembler:
             (item.company_id, item.market, item.industry_tag): float(item.weight or 0)
             for item in holdings
         }
+        cached_report = None
         for report in reversed(reports):
             if report.as_of != as_of:
+                continue
+            try:
+                self.research.verify_primary_risk_window(report)
+            except ValueError:
                 continue
             weights = {
                 (asset.company_id, asset.market, asset.industry_tag): asset.weight
@@ -1970,27 +2073,42 @@ class FullResearchReceiptAssembler:
                 len(report.assets) == len(expected) and weights.keys() == expected.keys()
                 and all(abs(weight - expected[key]) < 1e-10 for key, weight in weights.items())
             ):
-                return report
+                cached_report = report
+                break
 
         # Reprice only the funded basket against the same visible local histories.
-        from astock.committee.config import load_committee_rules
-        from astock.market_data.reference import MarketReferenceService
-        from astock.market_data.reference_storage import ReferenceParquetStore
-        from astock.portfolio.service import PortfolioService
-
-        reference = MarketReferenceService(
-            self.state, self.objects,
-            ReferenceParquetStore(self.store.path.parent / "data/parquet"),
-            self.project_root / "tests/fixtures/reference",
-        )
-        service = PortfolioService(
-            self.state, self.objects, reference,
-            load_committee_rules(self.project_root / "configs/committee_rules.yaml"),
-        )
-        return service.analyze(PortfolioAnalysisRequest(
+        service = self._portfolio_service()
+        analysis_request = PortfolioAnalysisRequest(
             portfolio_id=f"full-research:{request.request_id}", holdings=holdings,
             as_of=as_of, created_at=as_of, live=False,
-        ))
+            lookback_sessions=250, comparison_windows=(60, 500), benchmark_symbol="H00300",
+            benchmark_capture_id=request.metadata.get("benchmark_capture_id"),
+        )
+        report = cached_report or service.analyze_with_price_fallback(analysis_request)
+        alternatives = portfolio.allocation_audit.get("alternatives", [])
+        if alternatives and report.metrics is not None:
+            roster = portfolio.allocation_audit["roster_inputs"]
+            prices = {item["instrument_id"]: Decimal(str(item["price"])) for item in roster}
+            variants = {
+                f"alternative:{index}": {
+                    code: float(prices[code] * quantity / portfolio.capital)
+                    for code, quantity in alternative["quantities"].items()
+                }
+                for index, alternative in enumerate(alternatives)
+            }
+            full_roster = [
+                PortfolioHoldingInput(
+                    company_id=seeds[item["instrument_id"]].company_id,
+                    market=seeds[item["instrument_id"]].market,
+                    industry_tag=item["industry_id"], weight=0, created_at=as_of,
+                )
+                for item in roster
+            ]
+            portfolio.allocation_audit["risk_comparisons"] = service.compare_feasible_portfolios(
+                analysis_request.model_copy(update={"holdings": full_roster}),
+                weights_by_variant=variants,
+            )
+        return report
 
     def _risk_audit(
         self,
@@ -1999,6 +2117,7 @@ class FullResearchReceiptAssembler:
         report: PortfolioAnalysisReport | None,
         portfolio_source_ids: tuple[str, ...],
         *, current_allocation: bool = False,
+        user_constraints: dict[str, Any] | None = None,
     ) -> Any:
         portfolio_source_hashes = self._registered_hashes(portfolio_source_ids)
         if not portfolio.positions:
@@ -2013,9 +2132,7 @@ class FullResearchReceiptAssembler:
                 source_artifact_ids=portfolio_source_ids,
                 source_object_hashes=portfolio_source_hashes,
             )
-        if report is None or report.metrics is None:
-            raise ValueError("funded portfolio lacks point-in-time risk history")
-        if current_allocation:
+        if current_allocation and report is not None and report.assets:
             from astock.investor_orchestration.regime_reference_views import (
                 CanonicalRegimeReferenceViews,
             )
@@ -2044,34 +2161,43 @@ class FullResearchReceiptAssembler:
                 max_adv = Decimal("1")
                 break
             max_adv = max(max_adv, position.target_amount / amount)
-        portfolio_for_audit = portfolio
-        if report.hard_breach_codes:
-            portfolio_for_audit = portfolio.model_copy(
-                update={
-                    "constraint_violations": tuple(
-                        sorted(
-                            {
-                                *portfolio.constraint_violations,
-                                *(
-                                    f"UPSTREAM_PORTFOLIO:{code}"
-                                    for code in report.hard_breach_codes
-                                ),
-                            }
-                        )
-                    )
-                }
-            )
-        return self.research.audit_portfolio_risk(
+        # Legacy committee defaults remain diagnostics. Only explicit user constraints
+        # can turn statistical thresholds into this request's admission restrictions.
+        constraints = user_constraints or {}
+        metrics = report.metrics if report is not None else None
+        violations = set(portfolio.constraint_violations)
+        violations.update(explicit_risk_violations(constraints, metrics))
+        portfolio_for_audit = portfolio.model_copy(update={
+            "constraint_violations": tuple(sorted(violations)),
+        })
+        audit = self.research.audit_portfolio_risk(
             portfolio_for_audit,
-            portfolio_beta=Decimal(str(report.metrics.beta_to_benchmark)),
-            expected_volatility=Decimal(str(report.metrics.annualized_volatility)),
-            expected_shortfall=Decimal(str(report.metrics.historical_cvar_95)),
-            max_drawdown_proxy=Decimal(str(report.metrics.max_drawdown)),
+            portfolio_beta=(
+                Decimal(str(metrics.beta_to_benchmark))
+                if metrics is not None and metrics.beta_to_benchmark is not None else None
+            ),
+            expected_volatility=(Decimal(str(metrics.annualized_volatility)) if metrics else None),
+            expected_shortfall=(Decimal(str(metrics.historical_cvar_95)) if metrics else None),
+            max_drawdown_proxy=(
+                Decimal(str(metrics.max_drawdown))
+                if metrics is not None and metrics.max_drawdown is not None else None
+            ),
             max_order_adv_fraction=max_adv,
-            turnover=Decimal(str(report.metrics.invested_weight)),
+            turnover=Decimal(str(metrics.invested_weight)) if metrics else sum(
+                (item.reference_price * item.target_shares / portfolio.capital
+                 for item in portfolio.positions), Decimal(0),
+            ),
             source_artifact_ids=portfolio_source_ids,
             source_object_hashes=portfolio_source_hashes,
         )
+        return audit.model_copy(update={
+            "risk_windows": tuple(report.risk_windows) if report else (),
+            "benchmark_symbol": report.benchmark_symbol if report else None,
+            "return_basis": report.return_basis if report else None,
+            "diagnostic_codes": tuple(sorted({
+                *report.warning_codes, *report.hard_breach_codes,
+            })) if report else ("RISK_HISTORY_UNAVAILABLE",),
+        })
 
     def _market_source_for(
         self,
@@ -2115,6 +2241,8 @@ class FullResearchReceiptAssembler:
         required_categories = tuple(
             str(value) for value in self.research.policy.raw["news_categories"]
         )
+        if any(pack.as_of > as_of for pack in packs):
+            raise ValueError("news pack source cutoff is later than the frozen decision")
         ready = bool(packs) and all(
             pack.recommendation_ready(
                 required_windows=required_windows,

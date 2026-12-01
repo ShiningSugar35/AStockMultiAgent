@@ -5,16 +5,17 @@ from __future__ import annotations
 import sqlite3
 import uuid
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import yaml
 
 from astock.core.artifact_reading import decode_registered_artifact
 from astock.core.errors import PolicyError, StorageError
+from astock.core.hashing import canonical_json_bytes
 from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore
 from astock.investor_orchestration.canonical_state import normalized_instrument
@@ -34,10 +35,10 @@ from astock.paper_trading.replay import load_fee_schedule
 from astock.portfolio.research_sizing import (
     research_buy_units,
     scenario_kelly,
-    size_scenario_purchase,
     staged_buy_fee,
 )
 from astock.schemas.adaptation import ResearchModule
+from astock.schemas.agent_observability import ResearchResourceBudget
 from astock.schemas.continuous_monitoring import (
     MonitorComparison,
     MonitorMetric,
@@ -79,8 +80,17 @@ from astock.schemas.full_research import (
 )
 from astock.schemas.market import Market
 from astock.schemas.paper import ReplayFeeSchedule
-from astock.schemas.portfolio import PortfolioAssetRisk
+from astock.schemas.portfolio import (
+    PortfolioAnalysisReport,
+    PortfolioAnalysisRequest,
+    PortfolioAssetRisk,
+    PortfolioRiskMetrics,
+)
+from astock.schemas.research_production import CatalystRecordRequest
 from astock.schemas.research_seeds import ResearchSeed, ResearchSeedReport
+
+if TYPE_CHECKING:
+    from astock.portfolio.selection import SelectionAsset, SelectionCandidate
 
 _POLICY_PATH = Path("configs/full_research_recommendation.yaml")
 
@@ -122,7 +132,9 @@ class FullResearchPolicy:
         self.raw = dict(raw)
         if self.raw.get("schema_version") != "full-research-recommendation-policy-v1":
             raise ValueError("unsupported full research policy schema")
-        if self.raw.get("policy_id") != "full-research-recommendation-v1":
+        if self.raw.get("policy_id") not in {
+            "full-research-recommendation-v1", "full-research-recommendation-v2",
+        }:
             raise ValueError("unexpected full research policy identity")
         if self.raw.get("status") != "ENABLED":
             raise ValueError("full research recommendation policy must be ENABLED")
@@ -212,6 +224,40 @@ def equity_allocation_limits(
                 limit = min(limit, value)
         limits.append(limit)
     return limits[0], limits[1], limits[2]
+
+
+def _full_investment_position_budget(audit: Mapping[str, Any], all_in_amount: Decimal) -> Decimal:
+    """Return the sole unrestricted cash budget or the discrete position's verified cost."""
+    total = Decimal(str(audit["max_total"]))
+    if (
+        int(audit["eligible_count"]) == 1 and not audit["require_factor_data"]
+        and Decimal(str(audit["max_factor"])) == Decimal(str(audit["max_corr"])) == 1
+        and min(Decimal(str(audit["max_single"])), Decimal(str(audit["max_industry"]))) >= total
+    ):
+        return Decimal(str(audit["capital"])) * total
+    return all_in_amount
+
+
+def explicit_risk_violations(
+    constraints: Mapping[str, Any], metrics: PortfolioRiskMetrics | None,
+) -> set[str]:
+    """Use one interpretation of the user's statistical limits in assembly and replay."""
+    violations: set[str] = set()
+    for name, value in (
+        ("max_market_beta", metrics.beta_to_benchmark if metrics else None),
+        ("max_drawdown", metrics.max_drawdown if metrics else None),
+        ("target_annualized_volatility", metrics.annualized_volatility if metrics else None),
+    ):
+        if name not in constraints:
+            continue
+        limit = Decimal(str(constraints[name]))
+        if not limit.is_finite():
+            raise ValueError("explicit risk limit must be finite")
+        if value is None:
+            violations.add(f"EXPLICIT_RISK_LIMIT_UNVERIFIED:{name}")
+        elif Decimal(str(value)) > limit:
+            violations.add(f"EXPLICIT_RISK_LIMIT:{name}")
+    return violations
 
 
 def _explicit_return_limits(
@@ -364,6 +410,10 @@ class FullResearchRecommendationService:
                 raw_text_hash=content_hash(request.raw_text),
                 account_id=request.account_id,
                 portfolio_assumptions=parent.portfolio_assumptions,
+                resource_budget=parent.resource_budget,
+                resource_profile=parent.resource_profile,
+                resource_request_id=parent.resource_request_id,
+                resource_started_at=parent.resource_started_at,
                 requested_instruments=tuple(request.entity_ids),
                 requested_count=parent.requested_count,
                 current_recommendation=request.research_mode == "CURRENT",
@@ -405,10 +455,13 @@ class FullResearchRecommendationService:
             or expectation.target_annual_return is not None
             else PortfolioAssumptionSource.MODEL_PORTFOLIO
         )
-        risk_profile_raw = str(payload.get("risk_profile", defaults["risk_profile"])).upper()
-        if risk_profile_raw not in {"LOW", "MEDIUM", "HIGH"}:
-            raise ValueError("portfolio risk profile must be LOW, MEDIUM or HIGH")
-        risk_profile = cast(Literal["LOW", "MEDIUM", "HIGH"], risk_profile_raw)
+        risk_profile_value = payload.get("risk_profile")
+        risk_profile_raw = (
+            str(risk_profile_value).upper() if risk_profile_value is not None else None
+        )
+        if risk_profile_raw is not None and risk_profile_raw not in {"LOW", "MEDIUM", "HIGH"}:
+            raise ValueError("portfolio risk profile must be LOW, MEDIUM or HIGH when supplied")
+        risk_profile = cast(Literal["LOW", "MEDIUM", "HIGH"] | None, risk_profile_raw)
         assumptions = ModelPortfolioAssumptions(
             source=source,
             capital_rmb=expectation.capital_rmb,
@@ -430,12 +483,22 @@ class FullResearchRecommendationService:
             cash_allowed=bool(payload.get("cash_allowed", defaults["cash_allowed"])),
             user_constraints=user_constraints,
         )
+        resource_profile = str(request.metadata.get("resource_profile", "COLD")).upper()
+        if resource_profile not in {"COLD", "HOT", "SINGLE_SOURCE_FAILURE"}:
+            raise ValueError("unknown full-request resource profile")
+        budget = ResearchResourceBudget.model_validate(
+            self.policy.raw["resource_profiles"][resource_profile]
+        )
         contract = FullResearchRequestContract(
             request_id=request.request_id,
             as_of_timestamp=request.analysis_as_of,
             raw_text_hash=content_hash(request.raw_text),
             account_id=request.account_id,
             portfolio_assumptions=assumptions,
+            resource_budget=budget,
+            resource_profile=cast(Any, resource_profile),
+            resource_request_id=request.request_id,
+            resource_started_at=request.question_time,
             requested_instruments=tuple(request.entity_ids),
             requested_count=requested_count,
             current_recommendation=request.research_mode == "CURRENT",
@@ -460,16 +523,15 @@ class FullResearchRecommendationService:
     def _parent_expectation_contract(
         self, request: InvestorRequestEnvelope
     ) -> FullResearchRequestContract | None:
-        if (
-            request.parent_request_id is None
-            or self.state is None
-            or self.objects is None
-            or not self.state.path.is_file()
-        ):
+        if request.parent_request_id is None:
             return None
+        if self.state is None or self.objects is None or not self.state.path.is_file():
+            raise ValueError("continuation requires its canonical parent request")
         record = self.state.artifact_record(
             f"FullResearchRequestContract:{content_hash(request.parent_request_id)}"
         )
+        if record is None:
+            record = self._recover_parent_expectation(request)
         if record is None:
             return None
         if record["type"] != "FullResearchRequestContract":
@@ -496,6 +558,44 @@ class FullResearchRecommendationService:
         ):
             raise ValueError("child request changes the frozen parent annual target")
         return contract
+
+    def _recover_parent_expectation(
+        self, request: InvestorRequestEnvelope,
+    ) -> Mapping[str, Any] | None:
+        """Recover a known continuation from its original envelopes, never a new budget clock."""
+        assert self.state is not None and self.objects is not None
+        pending = []
+        seen = {request.request_id}
+        parent_id = request.parent_request_id
+        while parent_id is not None:
+            if parent_id in seen or len(seen) > 32:
+                raise ValueError("invalid or unbounded research continuation chain")
+            seen.add(parent_id)
+            if self.state.artifact_record(f"FullResearchRequestContract:{content_hash(parent_id)}"):
+                break
+            record = self.state.artifact_record(
+                f"InvestorRequestEnvelope:{content_hash(parent_id)}",
+            )
+            if record is None or record["type"] != "InvestorRequestEnvelope":
+                raise ValueError("continuation parent is unavailable; resource origin cannot reset")
+            parent = InvestorRequestEnvelope.model_validate_json(
+                self.objects.get_bytes(str(record["object_hash"])),
+            )
+            if parent.request_id != parent_id or parent.account_id != request.account_id:
+                raise ValueError("continuation parent identity or account differs")
+            if parent.question_time > request.question_time:
+                raise ValueError("continuation cannot precede its parent request")
+            if parent.normalized_intent.value != "FULL_RESEARCH_RECOMMENDATION":
+                if not pending:
+                    return None
+                break
+            pending.append(parent)
+            parent_id = parent.parent_request_id
+        for parent in reversed(pending):
+            self.request_contract(parent)
+        return self.state.artifact_record(
+            f"FullResearchRequestContract:{content_hash(request.parent_request_id)}",
+        )
 
     def _cached_expectation_contract(
         self, request: InvestorRequestEnvelope
@@ -680,8 +780,16 @@ class FullResearchRecommendationService:
         *, available_cash: Decimal | None = None,
     ) -> set[str]:
         """Skip only provably unaffordable purchases; unknown prices still need research."""
+        known = self.priced_seed_affordability(contract, seeds, available_cash=available_cash)
+        return {seed_id for seed_id, affordable in known.items() if not affordable}
+
+    def priced_seed_affordability(
+        self, contract: FullResearchRequestContract, seeds: Sequence[ResearchSeed],
+        *, available_cash: Decimal | None = None,
+    ) -> dict[str, bool]:
+        """Price one legal buy including fees. Omit seeds without a price or usable rule."""
         if not seeds or contract.decision_context == "EXISTING_HOLDING":
-            return set()
+            return {}
         config = self.policy.portfolio
         cap = contract.portfolio_assumptions.capital_rmb * min(equity_allocation_limits(
             contract.portfolio_assumptions.user_constraints,
@@ -694,7 +802,7 @@ class FullResearchRecommendationService:
         slippage_rate = Decimal(str(config["default_slippage_bps"])) / 10000
         fees = load_fee_schedule(self.project_root / "configs" / "fee_rules.yaml")
         rules = load_paper_trading_rules(self.project_root / "configs" / "paper_trading_rules.yaml")
-        excluded: set[str] = set()
+        known: dict[str, bool] = {}
         for seed in seeds:
             if seed.current_price is None:
                 continue
@@ -709,9 +817,9 @@ class FullResearchRecommendationService:
                 and fees.effective_from <= contract.as_of_timestamp.date() else None
             )
             fee = staged_buy_fee(minimum, price, minimum, step, transaction_rate, schedule)
-            if minimum * price * (1 + slippage_rate) + fee > cap:
-                excluded.add(seed.seed_id)
-        return excluded
+            affordable = minimum * price * (1 + slippage_rate) + fee <= cap
+            known[seed.seed_id] = known.get(seed.seed_id, True) and affordable
+        return known
 
     def build_portfolio(
         self,
@@ -722,6 +830,7 @@ class FullResearchRecommendationService:
         security_markets: Mapping[str, Market] | None = None,
         asset_risks: Mapping[str, PortfolioAssetRisk] | None = None,
         pairwise_correlations: Mapping[str, Decimal] | None = None,
+        pairwise_source: Mapping[str, Any] | None = None,
     ) -> PortfolioConstructionSnapshot:
         config = self.policy.portfolio
         capital = contract.portfolio_assumptions.capital_rmb
@@ -741,7 +850,7 @@ class FullResearchRecommendationService:
         }
         eligible = tuple(item for item in candidates if item.eligible)
         valuation_by_id = {item.instrument_id: item for item in valuations}
-        positions, industry_weights, remaining_capital, exclusions = self._build_positions(
+        positions, industry_weights, cash, exclusions, allocation_audit = self._build_positions(
             capital=capital, investable_capital=capital * max_total,
             return_limits=_explicit_return_limits(contract),
             eligible=eligible,
@@ -761,9 +870,18 @@ class FullResearchRecommendationService:
             minimum_margin=Decimal(
                 str(self.policy.raw["execution"]["minimum_base_case_margin_of_safety"])
             ),
+            selection_policy=config["selection"], max_factor=max_factor, max_corr=max_corr,
+            pairwise_correlations=pairwise_correlations or {},
+            require_factor_data="max_factor_abs_exposure" in (
+                contract.portfolio_assumptions.user_constraints
+            ),
         )
-        factor_exposures = self._portfolio_factor_exposures(positions, eligible)
+        allocation_audit["pairwise_source"] = dict(pairwise_source or {})
+        factor_exposures = self._portfolio_factor_exposures(positions, eligible, capital)
+        for dimension in self._unfunded_factor_gaps(allocation_audit, eligible):
+            factor_exposures[dimension] = None
         violations = self._portfolio_constraint_violations(
+            capital=capital,
             positions=positions,
             eligible=eligible,
             industry_weights=industry_weights,
@@ -777,7 +895,8 @@ class FullResearchRecommendationService:
                 contract.portfolio_assumptions.user_constraints
             ),
         )
-        cash = capital * (1 - max_total) + remaining_capital
+        if allocation_audit["status"] == "NO_VERIFIED_SOLUTION_IN_SEARCH":
+            violations.add("ALLOCATION_SEARCH_REQUIRES_CONTINUATION")
         objective = objective_projection(contract.portfolio_assumptions, positions, valuation_by_id)
         return PortfolioConstructionSnapshot(
             capital=capital,
@@ -785,6 +904,7 @@ class FullResearchRecommendationService:
             positions=positions,
             cash=cash,
             allocation_exclusions=exclusions,
+            allocation_audit=allocation_audit,
             cash_weight=cash / capital,
             industry_weights=dict(sorted(industry_weights.items())),
             factor_exposures=dict(sorted(factor_exposures.items())),
@@ -816,26 +936,127 @@ class FullResearchRecommendationService:
         asset_risks: Mapping[str, PortfolioAssetRisk],
         kelly_fraction: Decimal,
         minimum_margin: Decimal,
-    ) -> tuple[tuple[PortfolioPositionPlan, ...], dict[str, Decimal], Decimal, dict[str, str]]:
+        selection_policy: Mapping[str, Any],
+        max_factor: Decimal,
+        max_corr: Decimal,
+        pairwise_correlations: Mapping[str, Decimal],
+        require_factor_data: bool,
+    ) -> tuple[
+        tuple[PortfolioPositionPlan, ...], dict[str, Decimal], Decimal,
+        dict[str, str], dict[str, Any],
+    ]:
+        from astock.portfolio.selection import select_full_investment
+
         if not 0 < kelly_fraction <= 1:
             raise ValueError("Kelly fraction must be in (0, 1]")
+        assets, exclusions = FullResearchRecommendationService._selection_assets(
+            eligible=eligible, return_limits=return_limits, valuations=valuations,
+            rules=rules, fees=fees, as_of=as_of,
+            transaction_cost_rate=transaction_cost_rate, slippage_rate=slippage_rate,
+            security_markets=security_markets, minimum_margin=minimum_margin,
+        )
+        by_candidate = {item.instrument_id: item for item in eligible}
+        def feasible(weights: Mapping[str, Decimal]) -> bool:
+            return FullResearchRecommendationService._selection_feasible(
+                weights, by_candidate, max_factor, max_corr, require_factor_data,
+                pairwise_correlations,
+            )
+
+        result = select_full_investment(
+            assets, capital=capital, max_count=requested_count or max(1, len(assets)),
+            max_total=investable_capital / capital, max_single=max_single,
+            max_industry=max_industry, fee_rate=transaction_cost_rate,
+            slippage_rate=slippage_rate,
+            epsilon_d=Decimal(str(selection_policy["absolute_distance_tolerance"])),
+            min_count=int(selection_policy.get("min_count", 1)),
+            feasible=feasible if max_factor < 1 or require_factor_data or max_corr < 1 else None,
+            subset_budget=int(selection_policy["subset_budget"]),
+            quantity_budget=int(selection_policy["quantity_budget"]),
+            time_limit=float(selection_policy["time_limit_seconds"]),
+        )
+        audit = {
+            **result.audit, "method_source": str(selection_policy["method_source"]),
+            "max_factor": max_factor, "max_corr": max_corr,
+            "require_factor_data": require_factor_data,
+            "pairwise_correlations": dict(pairwise_correlations),
+            "roster_inputs": [{
+                "instrument_id": item.instrument_id, "industry_id": item.industry_id,
+                "price": item.price, "declaration_rule": item.rule.model_dump(mode="json"),
+                "fee_schedule": item.schedule.model_dump(mode="json") if item.schedule else None,
+                "net_edge": item.net_edge,
+            } for item in assets],
+        }
+        chosen = result.selected
+        if chosen is None:
+            for item in assets:
+                exclusions[item.instrument_id] = "ALLOCATION_SEARCH_REQUIRES_CONTINUATION"
+            return (), {}, capital, exclusions, audit
+        positions = []
+        industries: defaultdict[str, Decimal] = defaultdict(lambda: Decimal(0))
+        by_asset = {item.instrument_id: item for item in assets}
+        for instrument, shares in sorted(chosen.quantities.items()):
+            asset = by_asset[instrument]
+            candidate, valuation = by_candidate[instrument], valuations[instrument]
+            qualitative = valuation.qualitative_basis is not None
+            fee, slip = chosen.fees[instrument], chosen.slippage[instrument]
+            notional = chosen.notional[instrument]
+            total_amount = notional + fee + slip
+            cost_rate = (fee + slip) / notional
+            _, step = research_buy_units(asset.rule)
+            risk = asset_risks.get(instrument)
+            vol = Decimal(str(risk.annualized_volatility)) if risk is not None else None
+            rho = Decimal(str(risk.max_abs_pair_correlation)) if risk is not None else None
+            positions.append(PortfolioPositionPlan(
+                instrument_id=instrument, industry_id=candidate.industry_id,
+                target_weight=total_amount / capital, target_amount=total_amount,
+                reference_price=asset.price, target_shares=shares,
+                lot_size=asset.rule.buy_lot_size, declaration_rule=asset.rule,
+                estimated_cost=fee, estimated_slippage=slip,
+                sizing=ScenarioSizingAudit(
+                    allocation_mode="FULL_INVESTMENT",
+                    allocation_basis="EQUAL_BUDGET_QUALIFIED_CANDIDATES" if qualitative else None,
+                    scenario_kelly_weight=(
+                        None if qualitative else scenario_kelly(valuation.scenarios, cost_rate)
+                    ),
+                    kelly_fraction=None if qualitative else kelly_fraction,
+                    modeled_entry_cost_rate=cost_rate, risk_budget_weight=notional / capital,
+                    risk_multiplier=Decimal(1),
+                    entry_multiplier=entry_quality_multipliers.get(
+                        (candidate.entry_quality_state.value
+                         if candidate.entry_quality_state else ""),
+                        Decimal(1),
+                    ),
+                    annualized_volatility=vol, max_abs_pair_correlation=rho,
+                    budget_before_rounding=_full_investment_position_budget(audit, total_amount),
+                    research_lot=step, created_at=as_of,
+                ),
+            ))
+            industries[candidate.industry_id] += notional / capital
+        for item in assets:
+            if item.instrument_id not in chosen.quantities:
+                exclusions[item.instrument_id] = "ELIGIBLE_NOT_SELECTED_BY_FULL_INVESTMENT_DISTANCE"
+        return tuple(positions), dict(industries), chosen.cash, exclusions, audit
+
+    @staticmethod
+    def _selection_assets(
+        *,
+        eligible: tuple[CandidateRankingEntry, ...],
+        return_limits: tuple[Decimal | None, Decimal | None],
+        valuations: Mapping[str, RecommendationValuationSnapshot],
+        rules: PaperTradingRuleBook,
+        fees: ReplayFeeSchedule,
+        as_of: datetime,
+        transaction_cost_rate: Decimal,
+        slippage_rate: Decimal,
+        security_markets: Mapping[str, Market],
+        minimum_margin: Decimal,
+    ) -> tuple[list[SelectionAsset], dict[str, str]]:
+        from astock.portfolio.selection import SelectionAsset
+
         exclusions: dict[str, str] = {}
-        positions: dict[str, PortfolioPositionPlan] = {}
-        industry_weights: defaultdict[str, Decimal] = defaultdict(lambda: Decimal("0"))
-        remaining_capital = investable_capital
-        planned_count = min(len(eligible), requested_count or len(eligible))
-        for index, candidate in enumerate((*eligible, *eligible)):
+        assets = []
+        for candidate in sorted(eligible, key=lambda item: item.instrument_id):
             instrument = candidate.instrument_id
-            previous = positions.get(instrument)
-            refill = index >= len(eligible)
-            if (previous is None and requested_count is not None
-                    and len(positions) >= requested_count):
-                continue
-            if (refill and previous is None
-                    and exclusions.get(instrument) != "NET_EDGE_BELOW_TICKET_COST"):
-                continue
-            previous_cost = previous.target_amount if previous else Decimal(0)
-            available = remaining_capital + previous_cost
             valuation = valuations.get(instrument)
             if valuation is None:
                 exclusions[instrument] = "VALUATION_OR_SAFETY_MARGIN"
@@ -859,16 +1080,6 @@ class FullResearchRecommendationService:
                 if edge <= transaction_cost_rate + slippage_rate:
                     exclusions[instrument] = "NONPOSITIVE_NET_EXPECTATION"
                     continue
-            industry_room = max(
-                Decimal("0"),
-                max_industry - industry_weights[candidate.industry_id] + previous_cost / capital,
-            )
-            timing_multiplier = entry_quality_multipliers.get(
-                candidate.entry_quality_state.value
-                if candidate.entry_quality_state is not None
-                else "",
-                Decimal("1"),
-            )
             try:
                 identity = normalized_instrument(instrument)
                 if ":" not in identity and instrument in security_markets:
@@ -878,80 +1089,78 @@ class FullResearchRecommendationService:
             except (ValueError, PolicyError):
                 exclusions[instrument] = "DECLARATION_RULE_UNAVAILABLE"
                 continue
-            minimum, step = research_buy_units(unit)
             fee_schedule = (
                 fees if Market(market) in fees.applicable_markets
                 and fees.effective_from <= as_of.date() else None
             )
-            price = valuation.current_price
-            minimum_cost = minimum * price * (1 + slippage_rate) + staged_buy_fee(
-                minimum, price, minimum, step, transaction_cost_rate, fee_schedule
-            )
-            slots = 1 if refill else min(planned_count - len(positions), len(eligible) - index)
-            diversified_amount = max(minimum_cost, available / slots)
-            budget = min(
-                available, max_single * capital, industry_room * capital, diversified_amount,
-            )
-            risk_weight = budget / capital
-            risk = asset_risks.get(instrument)
-            vol = rho = None
-            risk_multiplier = Decimal(1)
-            if risk is not None and risk.market.value == market and risk.company_id == symbol:
-                vol = Decimal(str(risk.annualized_volatility))
-                rho = Decimal(str(risk.max_abs_pair_correlation))
-                # Retain the legacy risk measure as a diagnostic.
-                risk_multiplier = 1 / (1 + vol * (1 + rho))
-            purchase = size_scenario_purchase(
-                scenarios=None if qualitative else valuation.scenarios,
-                price=price, minimum=minimum, step=step,
-                maximum=unit.maximum_order_quantity, cash=budget,
-                fee_rate=transaction_cost_rate,
-                slippage_rate=slippage_rate, schedule=fee_schedule,
-            )
-            if purchase is None:
-                exclusions[instrument] = "RISK_BUDGET_BELOW_ONE_LOT"
-                continue
-            shares, transaction_cost, cost_rate, kelly, planned_amount = purchase
-            notional = price * shares
-            slippage = notional * slippage_rate
-            if edge is not None and edge * notional <= transaction_cost + slippage:
-                exclusions[instrument] = "NET_EDGE_BELOW_TICKET_COST"
-                continue
-            exclusions.pop(instrument, None)
-            total_amount = notional + transaction_cost + slippage
-            actual_weight = total_amount / capital
-            positions[instrument] = PortfolioPositionPlan(
-                instrument_id=candidate.instrument_id,
-                industry_id=candidate.industry_id,
-                target_weight=actual_weight,
-                target_amount=total_amount,
-                reference_price=valuation.current_price,
-                target_shares=shares,
-                lot_size=unit.buy_lot_size,
-                declaration_rule=unit,
-                estimated_cost=transaction_cost,
-                estimated_slippage=slippage,
-                sizing=ScenarioSizingAudit(
-                    allocation_mode="FULL_INVESTMENT", scenario_kelly_weight=kelly,
-                    kelly_fraction=None if qualitative else kelly_fraction,
-                    allocation_basis="EQUAL_BUDGET_QUALIFIED_CANDIDATES" if qualitative else None,
-                    modeled_entry_cost_rate=cost_rate,
-                    risk_budget_weight=risk_weight, entry_multiplier=timing_multiplier,
-                    risk_multiplier=risk_multiplier, annualized_volatility=vol,
-                    max_abs_pair_correlation=rho,
-                    budget_before_rounding=planned_amount, research_lot=step, created_at=as_of,
-                ),
-            )
-            remaining_capital -= total_amount - previous_cost
-            industry_weights[candidate.industry_id] += actual_weight - (
-                previous.target_weight if previous else Decimal(0)
-            )
-        return tuple(positions.values()), dict(industry_weights), remaining_capital, exclusions
+            if fee_schedule is not None and "created_at" not in fee_schedule.model_fields_set:
+                fee_schedule = fee_schedule.model_copy(update={"created_at": as_of})
+            assets.append(SelectionAsset(
+                instrument_id=instrument, industry_id=candidate.industry_id,
+                price=valuation.current_price, rule=unit, schedule=fee_schedule, net_edge=edge,
+            ))
+
+        return assets, exclusions
+
+    @staticmethod
+    def _selection_feasible(
+        weights: Mapping[str, Decimal], candidates: Mapping[str, CandidateRankingEntry],
+        max_factor: Decimal, max_corr: Decimal, require_factor_data: bool,
+        pairwise_correlations: Mapping[str, Decimal],
+    ) -> bool:
+        by_candidate = candidates
+        if max_factor < 1 or require_factor_data:
+            dominant: defaultdict[str, Decimal] = defaultdict(lambda: Decimal(0))
+            for name in (
+                "value", "quality", "growth", "momentum", "low_volatility", "liquidity",
+                "size", "earnings_revision", "profitability", "crowding",
+            ):
+                values = [(getattr(by_candidate[key].factor_snapshot, name), weight)
+                          for key, weight in weights.items()]
+                if any(value is None for value, _ in values):
+                    return False
+                total = sum(Decimal(str(value)) * weight for value, weight in values)
+                if abs(total) > max_factor:
+                    return False
+            for key, weight in weights.items():
+                for name in by_candidate[key].factor_snapshot.dominant_exposures:
+                    dominant[name] += weight
+            if any(weight > max_factor for weight in dominant.values()):
+                return False
+        if max_corr < 1:
+            keys = sorted(weights)
+            for index, left in enumerate(keys):
+                for right in keys[index + 1:]:
+                    pair = "|".join(sorted((left, right)))
+                    value = pairwise_correlations.get(pair)
+                    if value is None or abs(value) > max_corr:
+                        return False
+        return True
+
+
+    @staticmethod
+    def _unfunded_factor_gaps(
+        audit: Mapping[str, Any], eligible: Sequence[CandidateRankingEntry],
+    ) -> set[str]:
+        """Explain missing numeric data only when every admissible name is blocked by it."""
+        if audit["status"] != "NO_VERIFIED_SOLUTION_IN_SEARCH" or not (
+            audit["require_factor_data"] or audit["max_factor"] < 1
+        ):
+            return set()
+        roster = {asset["instrument_id"] for asset in audit["roster_inputs"]}
+        gaps = [
+            candidate.factor_snapshot.missing_dimensions()
+            for candidate in eligible if candidate.instrument_id in roster
+        ]
+        if not gaps or not all(gaps):
+            return set()
+        return {dimension.upper() for missing in gaps for dimension in missing}
 
     @staticmethod
     def _portfolio_factor_exposures(
         positions: tuple[PortfolioPositionPlan, ...],
         eligible: tuple[CandidateRankingEntry, ...],
+        capital: Decimal,
     ) -> dict[str, Decimal | None]:
         by_candidate = {item.instrument_id: item for item in eligible}
         factor_names = (
@@ -979,13 +1188,17 @@ class FullResearchRecommendationService:
                         )
                     exposure = None
                     break
-                exposure += position.target_weight * Decimal(str(value))
+                exposure += (
+                    position.reference_price * position.target_shares / capital
+                    * Decimal(str(value))
+                )
             exposures[name.upper()] = exposure
         return exposures
 
     @staticmethod
     def _portfolio_constraint_violations(
         *,
+        capital: Decimal,
         positions: tuple[PortfolioPositionPlan, ...],
         eligible: tuple[CandidateRankingEntry, ...],
         industry_weights: Mapping[str, Decimal],
@@ -998,7 +1211,8 @@ class FullResearchRecommendationService:
         require_factor_data: bool = False,
     ) -> set[str]:
         violations: set[str] = set()
-        if any(position.target_weight > max_single for position in positions):
+        if any(position.reference_price * position.target_shares / capital > max_single
+               for position in positions):
             violations.add("MAX_SINGLE_WEIGHT")
         if any(value > max_industry for value in industry_weights.values()):
             violations.add("MAX_INDUSTRY_WEIGHT")
@@ -1016,7 +1230,7 @@ class FullResearchRecommendationService:
         dominant: defaultdict[str, Decimal] = defaultdict(lambda: Decimal("0"))
         for position in positions:
             for exposure in by_candidate[position.instrument_id].factor_snapshot.dominant_exposures:
-                dominant[exposure] += position.target_weight
+                dominant[exposure] += position.reference_price * position.target_shares / capital
         violations.update(
             f"DOMINANT_FACTOR_CONCENTRATION:{exposure}"
             for exposure, weight in dominant.items()
@@ -1025,7 +1239,8 @@ class FullResearchRecommendationService:
         violations.update(
             f"PAIRWISE_CORRELATION:{pair}"
             for pair, value in pairwise_correlations.items()
-            if Decimal(str(value)) > max_corr
+            if abs(Decimal(str(value))) > max_corr
+            and set(pair.split("|")) <= {position.instrument_id for position in positions}
         )
         return violations
 
@@ -1033,10 +1248,10 @@ class FullResearchRecommendationService:
         self,
         portfolio: PortfolioConstructionSnapshot,
         *,
-        portfolio_beta: Decimal,
-        expected_volatility: Decimal,
-        expected_shortfall: Decimal,
-        max_drawdown_proxy: Decimal,
+        portfolio_beta: Decimal | None,
+        expected_volatility: Decimal | None,
+        expected_shortfall: Decimal | None,
+        max_drawdown_proxy: Decimal | None,
         max_order_adv_fraction: Decimal,
         turnover: Decimal,
         source_artifact_ids: Sequence[str],
@@ -1406,8 +1621,13 @@ class FullResearchRecommendationService:
             for position in provisional.portfolio.positions
         ):
             raise ValueError("new recommendation receipts require full-investment allocation")
-        if not provisional.portfolio.positions:
-            self._verify_full_investment_allocation(provisional, require_current=True)
+        from astock.investor_orchestration.answer_projection import narrative_from_receipt
+
+        provisional = provisional.model_copy(update={
+            "public_research_narrative": narrative_from_receipt(
+                provisional, state=self.state, objects=self.objects,
+            ),
+        })
         canonical_body = provisional.model_dump(exclude={"receipt_id", "receipt_hash"})
         digest = content_hash(canonical_body)
         receipt = RecommendationResearchReceipt.model_validate(
@@ -1417,7 +1637,7 @@ class FullResearchRecommendationService:
                 "receipt_hash": digest,
             }
         )
-        self.verify_receipt(receipt)
+        self.verify_receipt(receipt, require_current_allocation=True)
         if self.state is not None and self.objects is not None:
             input_hashes = sorted(set(receipt.input_artifact_hashes.values()))
             for artifact_id, expected_hash in receipt.input_artifact_hashes.items():
@@ -1439,6 +1659,7 @@ class FullResearchRecommendationService:
                 object_hash=reference.sha256,
                 input_hashes=input_hashes,
             )
+            self._register_thesis_monitors(receipt)
             if self.store is not None:
                 import logging
                 import sqlite3
@@ -1544,12 +1765,16 @@ class FullResearchRecommendationService:
                     )
         return receipt
 
-    def verify_receipt(self, receipt: RecommendationResearchReceipt) -> dict[str, Any]:
+    def verify_receipt(
+        self, receipt: RecommendationResearchReceipt, *, require_current_allocation: bool = False,
+    ) -> dict[str, Any]:
         receipt = RecommendationResearchReceipt.model_validate(receipt.model_dump())
         self._verify_receipt_identity(receipt)
         self._verify_receipt_dag_lineage(receipt)
+        self._verify_receipt_news_lineage(receipt)
         self._verify_receipt_valuations(receipt)
-        self._verify_receipt_portfolio(receipt)
+        self._verify_receipt_portfolio(receipt, require_current=require_current_allocation)
+        self._verify_funded_risk_audit(receipt)
         self._verify_receipt_holding_lineage(receipt)
         self._verify_receipt_publication(receipt)
         return {
@@ -1599,6 +1824,57 @@ class FullResearchRecommendationService:
             if not set(execution.evidence_ids) <= declared_evidence:
                 raise ValueError("Mandatory Research DAG references undeclared Evidence")
 
+    def _frozen_news_packs(
+        self, receipt: RecommendationResearchReceipt, cutoff: datetime,
+    ) -> list[NewsEventResearchPack]:
+        if self.state is None or self.objects is None:
+            if any(aid.startswith("NewsEventResearchPack:")
+                   for aid in receipt.input_artifact_hashes):
+                raise ValueError("canonical news packs require registered storage")
+            return []
+        packs = []
+        for artifact_id, expected_hash in receipt.input_artifact_hashes.items():
+            row = self.state.artifact_record(artifact_id)
+            if row is None or (
+                artifact_id.startswith("NewsEventResearchPack:")
+                and row["type"] != "NewsEventResearchPack"
+            ):
+                raise ValueError("declared news input is not registered with its canonical type")
+            if row["type"] != "NewsEventResearchPack":
+                continue
+            if row["object_hash"] != expected_hash:
+                raise ValueError("news pack hash differs from frozen recommendation inputs")
+            pack = NewsEventResearchPack.model_validate_json(self.objects.get_bytes(expected_hash))
+            if pack.as_of > cutoff:
+                raise ValueError("news pack source cutoff is later than the frozen decision")
+            packs.append(pack)
+        return packs
+
+    def _verify_receipt_news_lineage(self, receipt: RecommendationResearchReceipt) -> None:
+        if not receipt.portfolio.allocation_audit:
+            return
+        cutoff = self._frozen_risk_time(receipt)
+        packs = self._frozen_news_packs(receipt, cutoff)
+        if packs:
+            frozen = {}
+            for pack in packs:
+                for event in pack.events:
+                    data = event.model_dump(mode="json")
+                    if event.event_id in frozen and frozen[event.event_id] != data:
+                        raise ValueError("news packs conflict on the same frozen event")
+                    frozen[event.event_id] = data
+            actual = {
+                event.event_id: event.model_dump(mode="json") for event in receipt.news_events
+            }
+            if len(actual) != len(receipt.news_events) or actual != frozen:
+                raise ValueError("news event content differs from its canonical frozen pack")
+            return
+        sources = {source.source_id: source for source in receipt.source_manifest}
+        if any(event.source_id not in sources
+               or sources[event.source_id].available_to_system_at > cutoff
+               for event in receipt.news_events):
+            raise ValueError("news event has no available frozen source or canonical pack")
+
     @staticmethod
     def _verify_receipt_valuations(receipt: RecommendationResearchReceipt) -> None:
         for valuation in receipt.valuations:
@@ -1634,7 +1910,9 @@ class FullResearchRecommendationService:
                 elif actual != value:
                     raise ValueError("investment objective projection cannot be replayed")
 
-    def _verify_receipt_portfolio(self, receipt: RecommendationResearchReceipt) -> None:
+    def _verify_receipt_portfolio(
+        self, receipt: RecommendationResearchReceipt, *, require_current: bool = False,
+    ) -> None:
         rankings = {item.instrument_id: item for item in receipt.candidate_rankings}
         valuations = {item.instrument_id: item for item in receipt.valuations}
         assumptions = receipt.request_contract.portfolio_assumptions
@@ -1695,34 +1973,108 @@ class FullResearchRecommendationService:
                     raise ValueError("research budget exceeds the frozen risk-adjusted allocation")
             if position.target_shares % position.lot_size:
                 raise ValueError("portfolio replay violates lot rounding")
-        self._verify_full_investment_allocation(receipt)
+        self._verify_full_investment_allocation(receipt, require_current=require_current)
 
-    def _allocation_markets(self, receipt: RecommendationResearchReceipt) -> dict[str, Market]:
-        markets: dict[str, Market] = {}
-        unresolved: dict[str, str] = {}
-        for candidate in receipt.candidate_rankings:
-            if not candidate.eligible:
-                continue
-            identity = normalized_instrument(candidate.instrument_id)
-            if ":" in identity:
-                markets[candidate.instrument_id] = Market(identity.split(":", 1)[0])
-            else:
-                unresolved[candidate.instrument_id] = identity
-        if unresolved:
-            if self.state is None or self.objects is None:
-                raise ValueError("bare allocation symbols require frozen seed market lineage")
-            symbols = set(unresolved.values())
-            by_symbol: dict[str, Market] = {}
+    def _register_thesis_monitors(self, receipt: RecommendationResearchReceipt) -> None:
+        requests = [
+            (narrative.instrument_id, condition)
+            for narrative in receipt.candidate_narratives
+            for condition in narrative.thesis_catalysts
+        ]
+        if not requests or self.state is None or self.objects is None:
+            return
+        from astock.monitoring.repository import ContinuousMonitorRepository
+        from astock.research.config import load_research_skill_registry
+        from astock.research.production import ResearchProductionService
+        from astock.schemas.continuous_monitoring import (
+            MonitorTargetEnrollRequest,
+            MonitorTargetReason,
+        )
+
+        production = ResearchProductionService(
+            self.state, self.objects,
+            load_research_skill_registry(self.project_root / "configs/research_skills.yaml"),
+        )
+        repository = ContinuousMonitorRepository(self.state, self.objects)
+        markets = self._receipt_markets(receipt, [instrument for instrument, _ in requests])
+        enrollments = []
+        for instrument, condition in requests:
+            company_id = normalized_instrument(instrument).split(":")[-1]
+            self._verify_thesis_condition_sources(receipt, company_id, condition)
+            enrollments.append((condition, MonitorTargetEnrollRequest(
+                symbol=company_id, company_id=company_id, market=markets[instrument],
+                display_name=company_id, reason=MonitorTargetReason.CATALYST,
+                created_at=receipt.as_of,
+            )))
+        for condition, enrollment in enrollments:
+            production.register_catalyst(condition)
+            repository.enroll(enrollment)
+
+    def _verify_thesis_condition_sources(
+        self, receipt: RecommendationResearchReceipt, company_id: str,
+        condition: CatalystRecordRequest,
+    ) -> None:
+        import json
+
+        if condition.company_id != company_id:
+            raise ValueError("thesis monitor issuer differs from the frozen recommendation")
+        if not condition.kpi_rules or any(not rule.rule_version for rule in condition.kpi_rules):
+            raise ValueError("new recommendation thesis monitors require versioned conditions")
+        if not condition.source_artifact_ids or len(condition.source_artifact_ids) != len(
+            condition.source_object_hashes
+        ):
+            raise ValueError("thesis monitor requires registered economic basis")
+        bound = dict(receipt.input_artifact_hashes)
+        bound.update({
+            source.artifact_id: source.object_hash
+            for source in receipt.source_manifest if source.artifact_id
+        })
+        issuer_bound = False
+        assert self.objects is not None
+        expected_hashes = {bound.get(artifact_id) for artifact_id in condition.source_artifact_ids}
+        if None in expected_hashes or expected_hashes != set(condition.source_object_hashes):
+            raise ValueError("thesis basis is absent from the frozen recommendation inputs")
+        for artifact_id in condition.source_artifact_ids:
+            payload = json.loads(self.objects.get_bytes(bound[artifact_id]))
+            if isinstance(payload, dict):
+                issuers = set(str(value) for value in payload.get("company_ids", []))
+                issuers.add(str(payload.get("company_id") or payload.get("subject_id") or ""))
+                issuer_bound = issuer_bound or company_id in issuers
+        if not issuer_bound:
+            raise ValueError("thesis monitor lacks a company-bound economic source")
+
+    def _receipt_markets(
+        self, receipt: RecommendationResearchReceipt, instruments: Sequence[str],
+    ) -> dict[str, Market]:
+        identities = {key: normalized_instrument(key) for key in instruments}
+        symbols = {value.split(":")[-1] for value in identities.values()}
+        by_symbol: dict[str, Market] = {}
+        if self.state is not None and self.objects is not None:
             for report in load_frozen_seed_reports(self.state, self.objects, receipt):
                 for seed in report.seeds:
                     if seed.company_id not in symbols:
                         continue
-                    if seed.company_id in by_symbol and by_symbol[seed.company_id] != seed.market:
-                        raise ValueError("frozen seed markets conflict for an allocation candidate")
+                    prior = by_symbol.get(seed.company_id)
+                    if prior is not None and prior != seed.market:
+                        raise ValueError("frozen seed markets conflict for a research subject")
                     by_symbol[seed.company_id] = seed.market
-            if symbols - by_symbol.keys():
+        markets = {}
+        for instrument, identity in identities.items():
+            company_id = identity.split(":")[-1]
+            seed_market = by_symbol.get(company_id)
+            declared = Market(identity.split(":", 1)[0]) if ":" in identity else None
+            if declared is not None and seed_market is not None and declared != seed_market:
+                raise ValueError("declared security market differs from its frozen seed")
+            market = seed_market or declared
+            if market is None:
                 raise ValueError("bare allocation symbols require frozen seed market lineage")
-            markets.update({key: by_symbol[symbol] for key, symbol in unresolved.items()})
+            markets[instrument] = market
+        return markets
+
+    def _allocation_markets(self, receipt: RecommendationResearchReceipt) -> dict[str, Market]:
+        markets = self._receipt_markets(receipt, [
+            item.instrument_id for item in receipt.candidate_rankings if item.eligible
+        ])
         for position in receipt.portfolio.positions:
             if position.declaration_rule is not None and markets.get(position.instrument_id) != (
                 Market(position.declaration_rule.instrument_id.split(":", 1)[0])
@@ -1730,28 +2082,501 @@ class FullResearchRecommendationService:
                 raise ValueError("portfolio declaration differs from its frozen candidate market")
         return markets
 
+    def _verify_allocation_policy(
+        self, receipt: RecommendationResearchReceipt, assets: Sequence[SelectionAsset], *,
+        require_current: bool,
+    ) -> None:
+        audit = receipt.portfolio.allocation_audit
+        contract = receipt.request_contract
+        constraints = contract.portfolio_assumptions.user_constraints
+        if not (
+            Decimal(str(audit["capital"])) == receipt.portfolio.capital
+            == contract.portfolio_assumptions.capital_rmb
+        ):
+            raise ValueError("selection audit capital differs from the request")
+        count = contract.requested_count or max(1, len(assets))
+        if int(audit["max_count"]) != count or int(audit["eligible_count"]) != len(assets):
+            raise ValueError("selection count differs from the frozen mandate and eligible roster")
+        if int(audit["reference_count"]) != min(len(assets), count):
+            raise ValueError("selection reference count differs from its complete eligible roster")
+        explicit_caps = equity_allocation_limits(constraints, Decimal(1), Decimal(1), Decimal(1))
+        for key, limit in zip(
+            ("max_single", "max_industry", "max_total"), explicit_caps, strict=True,
+        ):
+            value = Decimal(str(audit[key]))
+            if not value.is_finite() or not 0 <= value <= limit:
+                raise ValueError("selection audit relaxes an explicit investor constraint")
+        for key, field in (
+            ("max_factor", "max_factor_abs_exposure"),
+            ("max_corr", "max_pairwise_correlation"),
+        ):
+            if Decimal(str(audit[key])) > Decimal(str(constraints.get(field, 1))):
+                raise ValueError("selection audit relaxes an explicit exposure constraint")
+        if bool(audit["require_factor_data"]) != ("max_factor_abs_exposure" in constraints):
+            raise ValueError("selection factor-data mandate differs from the investor request")
+        if require_current:
+            self._verify_current_selection_inputs(receipt, assets)
+
+    def _verify_current_selection_inputs(
+        self, receipt: RecommendationResearchReceipt, assets: Sequence[SelectionAsset],
+    ) -> None:
+        config = self.policy.portfolio
+        audit = receipt.portfolio.allocation_audit
+        contract = receipt.request_contract
+        caps = equity_allocation_limits(
+            contract.portfolio_assumptions.user_constraints,
+            Decimal(str(config["max_single_weight"])),
+            Decimal(str(config["max_industry_weight"])), Decimal(1),
+        )
+        expected: dict[str, Any] = dict(zip(
+            ("max_single", "max_industry", "max_total"), caps, strict=True,
+        ))
+        expected.update({
+            "max_factor": _weight_limit(contract, config, "max_factor_abs_exposure"),
+            "max_corr": _weight_limit(contract, config, "max_pairwise_correlation"),
+            "cost_rate": Decimal(str(config["transaction_cost_bps"])) / 10000,
+            "slippage_rate": Decimal(str(config["default_slippage_bps"])) / 10000,
+            **config["selection"],
+        })
+        expected["absolute_distance_tolerance"] = Decimal(str(
+            config["selection"]["absolute_distance_tolerance"],
+        ))
+        for key, value in expected.items():
+            actual = audit[key]
+            if isinstance(value, (Decimal, int, float)):
+                same = Decimal(str(actual)) == Decimal(str(value))
+            else:
+                same = actual == value
+            if not same:
+                raise ValueError("new selection audit differs from the current versioned policy")
+        eligible = tuple(item for item in receipt.candidate_rankings if item.eligible)
+        projected, _ = self._selection_assets(
+            eligible=eligible, return_limits=_explicit_return_limits(contract),
+            valuations={item.instrument_id: item for item in receipt.valuations},
+            rules=load_paper_trading_rules(self.project_root / "configs/paper_trading_rules.yaml"),
+            fees=load_fee_schedule(self.project_root / "configs/fee_rules.yaml"),
+            as_of=contract.as_of_timestamp,
+            transaction_cost_rate=expected["cost_rate"], slippage_rate=expected["slippage_rate"],
+            security_markets=self._allocation_markets(receipt),
+            minimum_margin=Decimal(str(
+                self.policy.raw["execution"]["minimum_base_case_margin_of_safety"],
+            )),
+        )
+        if list(assets) != projected:
+            raise ValueError("selection roster differs from the complete economic admission inputs")
+
+    @staticmethod
+    def _frozen_risk_time(receipt: RecommendationResearchReceipt) -> datetime:
+        if receipt.request_contract.current_recommendation:
+            return max(receipt.as_of, receipt.source_snapshot.captured_at)
+        return receipt.as_of
+
+    def _funded_risk_source(
+        self, receipt: RecommendationResearchReceipt,
+    ) -> PortfolioAnalysisReport | None:
+        audit = receipt.risk_audit
+        constraints = receipt.request_contract.portfolio_assumptions.user_constraints
+        required = bool(
+            {"max_market_beta", "max_drawdown", "target_annualized_volatility"} & constraints.keys()
+            or audit.risk_windows or audit.return_basis
+            or any(aid.startswith("PortfolioAnalysisReport:") for aid in audit.source_artifact_ids)
+        )
+        records = {
+            aid: self.state.artifact_record(aid) if self.state is not None else None
+            for aid in audit.source_artifact_ids
+        }
+        reports = [aid for aid, row in records.items()
+                   if row is not None and row["type"] == "PortfolioAnalysisReport"]
+        if not reports and not required:
+            return None
+        if len(reports) != 1 or self.objects is None:
+            raise ValueError("funded risk audit requires one canonical risk report")
+        for artifact_id, expected_hash in zip(
+            audit.source_artifact_ids, audit.source_object_hashes, strict=True,
+        ):
+            row = records[artifact_id]
+            if row is None or receipt.input_artifact_hashes.get(artifact_id) != row["object_hash"]:
+                raise ValueError("funded risk source is absent from frozen recommendation inputs")
+            if row["object_hash"] != expected_hash:
+                raise ValueError("funded risk audit source hashes differ")
+        row = records[reports[0]]
+        assert row is not None
+        report = PortfolioAnalysisReport.model_validate_json(
+            self.objects.get_bytes(str(row["object_hash"])),
+        )
+        if f"PortfolioAnalysisReport:{report.report_id}" != reports[0]:
+            raise ValueError("funded risk report identity differs")
+        return report
+
+    def _verify_funded_risk_holdings(
+        self, receipt: RecommendationResearchReceipt, report: PortfolioAnalysisReport,
+    ) -> None:
+        if (report.as_of != self._frozen_risk_time(receipt)
+                or report.data_cutoff_at > report.as_of):
+            raise ValueError("funded risk report estimation time differs from the frozen decision")
+        markets = self._receipt_markets(
+            receipt, [item.instrument_id for item in receipt.portfolio.positions],
+        )
+        expected: dict[tuple[str, Market, str | None], Decimal] = {
+            (normalized_instrument(item.instrument_id).split(":")[-1],
+             markets[item.instrument_id], item.industry_id):
+            item.reference_price * item.target_shares / receipt.portfolio.capital
+            for item in receipt.portfolio.positions
+        }
+        actual = {(item.company_id, item.market, item.industry_tag): Decimal(str(item.weight))
+                  for item in report.assets}
+        if len(actual) != len(report.assets) or not actual.keys() <= expected.keys():
+            raise ValueError("funded risk report security set differs")
+        if report.metrics is not None and actual.keys() != expected.keys():
+            raise ValueError("funded risk statistics omit a funded security")
+        if any(abs(value - expected[key]) > Decimal("1e-10") for key, value in actual.items()):
+            raise ValueError("funded risk report nominal weights differ")
+
+    def _risk_analysis_request(self, report: PortfolioAnalysisReport) -> PortfolioAnalysisRequest:
+        if self.state is None or self.objects is None:
+            raise ValueError("funded primary risk window requires canonical request lineage")
+        records = [self.state.artifact_record(aid) for aid in report.source_artifact_ids]
+        inputs = [row for row in records
+                  if row is not None and row["type"] == "PortfolioAnalysisRequest"]
+        if len(inputs) != 1 or inputs[0]["object_hash"] not in report.source_object_hashes:
+            raise ValueError("funded primary risk window requires one frozen analysis request")
+        return PortfolioAnalysisRequest.model_validate_json(
+            self.objects.get_bytes(str(inputs[0]["object_hash"])),
+        )
+
+    def verify_primary_risk_window(self, report: PortfolioAnalysisReport) -> None:
+        """Bind the primary estimator to its canonical request, not a comparison window."""
+        analysis = self._risk_analysis_request(report)
+        if (analysis.lookback_sessions != 250 or analysis.as_of != report.as_of
+                or analysis.portfolio_id != report.portfolio_id):
+            raise ValueError("funded primary risk window must use the frozen 250-session request")
+        self._verify_risk_decision_basis(analysis, report)
+        if report.metrics is None:
+            return
+        windows = [item for item in report.risk_windows if item.target_sessions == 250]
+        if len(windows) != 1 or windows[0].valid_return_count != report.common_session_count:
+            raise ValueError("funded primary risk window sample differs from the main estimator")
+        metrics, window = report.metrics, windows[0]
+        fields = (
+            ("annualized_volatility", "annualized_volatility"),
+            ("historical_cvar_95", "historical_cvar_95"),
+            ("beta_to_benchmark", "beta_to_benchmark"),
+            ("annualized_tracking_error", "annualized_tracking_error"),
+            ("constant_weight_historical_annualized_return", "annualized_return"),
+            ("max_drawdown", "max_drawdown"),
+            ("historical_cdar_95", "historical_cdar_95"),
+        )
+        if any(getattr(metrics, left) != getattr(window, right) for left, right in fields):
+            raise ValueError("funded primary risk window statistics differ from the main estimator")
+
+    def _verify_risk_decision_basis(
+        self, analysis: PortfolioAnalysisRequest, report: PortfolioAnalysisReport,
+    ) -> None:
+        """Keep historical stress windows and other indices out of the decision estimator."""
+        if (analysis.benchmark_market is not Market.INDEX
+                or analysis.benchmark_symbol not in {"H00300", "000300"}):
+            raise ValueError("funded risk benchmark differs from the decision benchmark")
+        allowed_benchmarks = {analysis.benchmark_symbol, None}
+        if analysis.benchmark_symbol == "H00300":
+            allowed_benchmarks.add("000300")
+        requested_matches = report.requested_benchmark_symbol in {None, analysis.benchmark_symbol}
+        if not requested_matches:
+            requested_matches = self._bound_price_benchmark_fallback(analysis, report)
+        if (not requested_matches or report.benchmark_symbol not in allowed_benchmarks
+                or (report.benchmark_symbol is None and report.metrics is not None
+                    and report.metrics.beta_to_benchmark is not None)):
+            raise ValueError("funded risk benchmark lineage differs from its frozen request")
+        if analysis.return_end_session is None:
+            return
+        from astock.market_data.official_calendar import (
+            latest_expected_daily_close,
+            load_official_trading_calendar,
+        )
+
+        calendar = load_official_trading_calendar(
+            self.project_root / "configs/official_trading_calendar.yaml",
+        )
+        exchanges = {calendar.quote_exchange(item.market, item.company_id)
+                     for item in analysis.holdings} or {Market.XSHG}
+        closes = [latest_expected_daily_close(calendar, market, analysis.as_of)
+                  for market in exchanges]
+        if any(close is None or analysis.return_end_session != close.date() for close in closes):
+            raise ValueError("funded risk window end differs from the latest completed session")
+
+    def _bound_price_benchmark_fallback(
+        self, analysis: PortfolioAnalysisRequest, report: PortfolioAnalysisReport,
+    ) -> bool:
+        if (self.state is None or self.objects is None
+                or analysis.benchmark_symbol != "000300" or analysis.return_basis != "PRICE_ONLY"
+                or report.requested_benchmark_symbol != "H00300"
+                or report.return_basis != "PRICE_ONLY"
+                or "PRICE_ONLY_FALLBACK" not in report.warning_codes):
+            return False
+        parents = [self.state.artifact_record(aid) for aid in report.source_artifact_ids]
+        parents = [row for row in parents
+                   if row is not None and row["type"] == "PortfolioAnalysisReport"]
+        if len(parents) != 1 or parents[0]["object_hash"] not in report.source_object_hashes:
+            return False
+        parent = PortfolioAnalysisReport.model_validate_json(
+            self.objects.get_bytes(str(parents[0]["object_hash"])),
+        )
+        if (parent.as_of != report.as_of or parent.portfolio_id != report.portfolio_id
+                or parent.return_basis not in {None, "VERIFIED_GROSS_TOTAL_RETURN"}
+                or "PORTFOLIO_CORPORATE_ACTION_REVIEW_REQUIRED" not in parent.warning_codes):
+            return False
+        original = self._risk_analysis_request(parent)
+        omitted = {"return_basis", "benchmark_symbol", "benchmark_capture_id"}
+        return (
+            original.benchmark_symbol == "H00300"
+            and original.return_basis == "VERIFIED_GROSS_TOTAL_RETURN"
+            and original.model_dump(mode="json", exclude=omitted)
+            == analysis.model_dump(mode="json", exclude=omitted)
+        )
+
+    def _verify_funded_risk_audit(self, receipt: RecommendationResearchReceipt) -> None:
+        if not receipt.portfolio.allocation_audit or not receipt.portfolio.positions:
+            return
+        report = self._funded_risk_source(receipt)
+        if report is None:
+            return
+        self._verify_funded_risk_holdings(receipt, report)
+        self.verify_primary_risk_window(report)
+        audit, metrics = receipt.risk_audit, report.metrics
+        for name, value in (
+            ("portfolio_beta", metrics.beta_to_benchmark if metrics else None),
+            ("expected_volatility", metrics.annualized_volatility if metrics else None),
+            ("expected_shortfall", metrics.historical_cvar_95 if metrics else None),
+            ("max_drawdown_proxy", metrics.max_drawdown if metrics else None),
+        ):
+            expected = Decimal(str(value)) if value is not None else None
+            if getattr(audit, name) != expected:
+                raise ValueError("funded risk audit statistics differ from the canonical report")
+        if (audit.risk_windows != tuple(report.risk_windows)
+                or audit.benchmark_symbol != report.benchmark_symbol
+                or audit.return_basis != report.return_basis):
+            raise ValueError("funded risk audit window or return basis differs")
+        constraints = receipt.request_contract.portfolio_assumptions.user_constraints
+        required = explicit_risk_violations(constraints, metrics)
+        reported = {code for code in audit.violations if code.startswith("EXPLICIT_RISK_LIMIT")}
+        if required != reported:
+            raise ValueError("funded risk audit changes an explicit risk limit result")
+        if required and (audit.status != FullResearchNodeStatus.FAIL
+                         or receipt.publication.formal_recommendation_allowed):
+            raise ValueError(
+                "explicit risk limits cannot publish an unverified or excess risk basket"
+            )
+
+    def _verify_frozen_correlations(self, receipt: RecommendationResearchReceipt) -> None:
+        from astock.schemas.portfolio import PortfolioAnalysisReport
+
+        audit = receipt.portfolio.allocation_audit
+        pairs = {key: Decimal(str(value)) for key, value in audit["pairwise_correlations"].items()}
+        source = audit.get("pairwise_source") or {}
+        required = (
+            Decimal(str(audit["max_corr"])) < 1
+            and min(len(audit["roster_inputs"]), int(audit["max_count"])) > 1
+        )
+        if not source:
+            if pairs or required:
+                raise ValueError("pairwise constraints require a frozen risk source")
+            return
+        if self.state is None or self.objects is None:
+            raise ValueError("frozen correlations require canonical risk artifacts")
+        artifact_id, expected_hash = str(source["artifact_id"]), str(source["object_hash"])
+        record = self.state.artifact_record(artifact_id)
+        if (
+            record is None or record["type"] != "PortfolioAnalysisReport"
+            or record["object_hash"] != expected_hash
+            or receipt.input_artifact_hashes.get(artifact_id) != expected_hash
+        ):
+            raise ValueError("correlation source is not bound to the frozen recommendation")
+        report = PortfolioAnalysisReport.model_validate_json(self.objects.get_bytes(expected_hash))
+        self.verify_primary_risk_window(report)
+        if (
+            report.as_of != self._frozen_risk_time(receipt)
+            or report.as_of.isoformat() != source["as_of"]
+            or report.return_basis != source["return_basis"]
+            or report.data_cutoff_at > max(receipt.as_of, receipt.source_snapshot.captured_at)
+        ):
+            raise ValueError("correlation source period or return basis differs")
+        if int(source["target_sessions"]) != 250:
+            raise ValueError("correlation source differs from the declared estimation window")
+        windows = [window for window in report.risk_windows
+                   if window.target_sessions == 250
+                   and window.window_input_hash == source["window_input_hash"]]
+        names = {
+            normalized_instrument(item.instrument_id).split(":")[-1]: item.instrument_id
+            for item in receipt.candidate_rankings if item.eligible
+        }
+        if len(windows) != 1 or not names.keys() <= {item.company_id for item in report.assets}:
+            raise ValueError("correlation source lacks the frozen roster or window")
+        markets = self._receipt_markets(receipt, list(names.values()))
+        if any(asset.market != markets[names[asset.company_id]] for asset in report.assets
+               if asset.company_id in names):
+            raise ValueError("correlation source security market differs from its frozen identity")
+        expected = {}
+        for pair, value in windows[0].pair_correlations.items():
+            left, right = pair.split("|", 1)
+            if left in names and right in names and value is not None:
+                expected["|".join(sorted((names[left], names[right])))] = Decimal(str(value))
+        if pairs != expected:
+            raise ValueError("pairwise correlations differ from their frozen risk observations")
+
     def _verify_full_investment_allocation(
         self, receipt: RecommendationResearchReceipt, *, require_current: bool = False,
-    ) -> None:
-        positions = receipt.portfolio.positions
-        audited = tuple(p for p in positions if p.sizing
-                        and p.sizing.allocation_mode == "FULL_INVESTMENT")
-        if not audited and not require_current:
-            return
-        if len(audited) != len(positions):
-            raise ValueError("full-investment allocation cannot mix allocation modes")
-        rebuilt = self.build_portfolio(
-            receipt.request_contract, receipt.candidate_rankings, receipt.valuations,
-            security_markets=self._allocation_markets(receipt),
+    ) -> tuple[SelectionAsset, ...]:
+        from astock.portfolio.selection import (
+            SelectionAsset,
+            validate_frozen_comparisons,
+            validate_frozen_selection,
         )
-        fields = {"instrument_id", "target_shares", "target_amount", "estimated_cost",
-                  "estimated_slippage", "reference_price"}
-        expected = [(p.model_dump(include=fields), p.sizing.budget_before_rounding)
-                    for p in rebuilt.positions if p.sizing is not None]
-        actual = [(p.model_dump(include=fields), p.sizing.budget_before_rounding)
-                  for p in positions if p.sizing is not None]
-        if expected != actual or rebuilt.cash != receipt.portfolio.cash:
-            raise ValueError("full-investment allocation differs from the frozen request inputs")
+        from astock.schemas.portfolio_decision import InstrumentTradingUnitRule
+
+        audit = receipt.portfolio.allocation_audit
+        positions = receipt.portfolio.positions
+        # Historical receipts retain their frozen allocator semantics. Arithmetic,
+        # fees, declarations, provenance and receipt hashes are checked by the caller.
+        if not audit:
+            if require_current:
+                raise ValueError("new recommendation requires a frozen selection audit")
+            return ()
+        if audit.get("schema_version") != "full-investment-discrete-selection-v1":
+            raise ValueError("unknown frozen allocation method")
+        if any(not p.sizing or p.sizing.allocation_mode != "FULL_INVESTMENT" for p in positions):
+            raise ValueError("full-investment allocation cannot mix allocation modes")
+        valuations = {item.instrument_id: item for item in receipt.valuations}
+        candidates = {item.instrument_id: item for item in receipt.candidate_rankings}
+        assets = []
+        for item in audit["roster_inputs"]:
+            key = str(item["instrument_id"])
+            if key not in candidates or not candidates[key].eligible:
+                raise ValueError("selection roster contains an economically ineligible company")
+            if key not in valuations or (
+                Decimal(str(item["price"])) != valuations[key].current_price
+            ):
+                raise ValueError("selection price differs from frozen valuation quote")
+            assets.append(SelectionAsset(
+                instrument_id=key, industry_id=str(item["industry_id"]),
+                price=Decimal(str(item["price"])),
+                rule=InstrumentTradingUnitRule.model_validate(item["declaration_rule"]),
+                schedule=ReplayFeeSchedule.model_validate(item["fee_schedule"])
+                if item["fee_schedule"] else None,
+                net_edge=Decimal(str(item["net_edge"])) if item["net_edge"] is not None else None,
+            ))
+        self._verify_allocation_policy(receipt, assets, require_current=require_current)
+        self._verify_frozen_correlations(receipt)
+        if not positions:
+            validate_frozen_comparisons(assets, audit, [])
+            if audit["selected_index"] is not None:
+                raise ValueError("empty portfolio conflicts with selected allocation")
+            if assets and receipt.publication.formal_recommendation_allowed:
+                raise ValueError("unresolved allocation search cannot publish a completed basket")
+            return ()
+        capital = receipt.portfolio.capital
+        if Decimal(str(audit["capital"])) != capital:
+            raise ValueError("selection audit capital differs from the request")
+        max_factor, max_corr = Decimal(str(audit["max_factor"])), Decimal(str(audit["max_corr"]))
+        require_data = bool(audit["require_factor_data"])
+        pairs = {key: Decimal(str(value)) for key, value in audit["pairwise_correlations"].items()}
+
+        def feasible(weights: Mapping[str, Decimal]) -> bool:
+            return self._selection_feasible(
+                weights, candidates, max_factor, max_corr, require_data, pairs,
+            )
+
+        frozen = validate_frozen_selection(
+            assets, {item.instrument_id: item.target_shares for item in positions},
+            capital=capital, max_count=int(audit["max_count"]), min_count=int(audit["min_count"]),
+            max_total=Decimal(str(audit["max_total"])),
+            max_single=Decimal(str(audit["max_single"])),
+            max_industry=Decimal(str(audit["max_industry"])),
+            fee_rate=Decimal(str(audit["cost_rate"])),
+            slippage_rate=Decimal(str(audit["slippage_rate"])),
+            feasible=feasible if max_factor < 1 or max_corr < 1 or require_data else None,
+            quantity_budget=int(audit["quantity_budget"]),
+            time_limit=float(audit["time_limit_seconds"]),
+        )
+        if frozen.cash != receipt.portfolio.cash:
+            raise ValueError("selection cash differs from frozen quantities and costs")
+        for position in positions:
+            key = position.instrument_id
+            if (
+                position.estimated_cost != frozen.fees[key]
+                or position.estimated_slippage != frozen.slippage[key]
+                or position.target_amount != (
+                    frozen.notional[key] + frozen.fees[key] + frozen.slippage[key]
+                )
+            ):
+                raise ValueError("selection cost differs from its frozen fee model")
+        self._verify_full_investment_budgets(receipt, require_current=require_current)
+        self._verify_selection_alternatives(
+            assets, frozen, audit, capital,
+            feasible if max_factor < 1 or max_corr < 1 or require_data else None,
+        )
+        return tuple(assets)
+
+    def _verify_full_investment_budgets(
+        self, receipt: RecommendationResearchReceipt, *, require_current: bool,
+    ) -> None:
+        for position in receipt.portfolio.positions:
+            assert position.sizing is not None
+            budget = position.sizing.budget_before_rounding
+            expected = _full_investment_position_budget(
+                receipt.portfolio.allocation_audit, position.target_amount,
+            )
+            if budget == expected:
+                continue
+            # Older registered single-name receipts recorded their rounded all-in cost.
+            if (not require_current and budget == position.target_amount
+                    and self.state is not None and self.objects is not None):
+                row = self.state.artifact_record(receipt.receipt_id)
+                if (row is not None and row["type"] == "RecommendationResearchReceipt"
+                        and self.objects.get_bytes(str(row["object_hash"])) ==
+                        canonical_json_bytes(receipt.model_dump(mode="json"))):
+                    continue
+            raise ValueError("full-investment allocation differs from its frozen position budget")
+
+    @staticmethod
+    def _verify_selection_alternatives(
+        assets: Sequence[SelectionAsset], frozen: SelectionCandidate,
+        audit: Mapping[str, Any], capital: Decimal,
+        feasible: Callable[[Mapping[str, Decimal]], bool] | None,
+    ) -> None:
+        from astock.portfolio.selection import (
+            evaluate_frozen_selection,
+            validate_frozen_comparisons,
+        )
+
+        alternatives = audit["alternatives"]
+        selected_index = audit["selected_index"]
+        if type(selected_index) is not int or not 0 <= selected_index < len(alternatives):
+            raise ValueError("selection index is outside its frozen alternatives")
+        selected = alternatives[selected_index]
+        if selected["quantities"] != frozen.quantities:
+            raise ValueError("selection index differs from the actual portfolio")
+        verified_alternatives = []
+        for alternative in alternatives:
+            checked = evaluate_frozen_selection(
+                assets, alternative["quantities"],
+                capital=capital, max_count=int(audit["max_count"]),
+                min_count=int(audit["min_count"]),
+                max_total=Decimal(str(audit["max_total"])),
+                max_single=Decimal(str(audit["max_single"])),
+                max_industry=Decimal(str(audit["max_industry"])),
+                fee_rate=Decimal(str(audit["cost_rate"])),
+                slippage_rate=Decimal(str(audit["slippage_rate"])),
+                feasible=feasible,
+            )
+            verified_alternatives.append(checked)
+            for key, value in checked.summary().items():
+                actual = alternative[key]
+                if isinstance(value, Decimal):
+                    same = abs(value - Decimal(str(actual))) <= Decimal("1e-20")
+                else:
+                    same = value == actual
+                if not same:
+                    raise ValueError("frozen alternative quantities, costs or objective differ")
+        validate_frozen_comparisons(assets, audit, verified_alternatives)
 
     @staticmethod
     def _verify_receipt_holding_lineage(receipt: RecommendationResearchReceipt) -> None:

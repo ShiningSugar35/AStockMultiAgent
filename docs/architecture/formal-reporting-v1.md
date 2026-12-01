@@ -17,6 +17,8 @@
 
 `ReportRequest → 输入工件/ObjectStore 验证 → 目标目录解析 → staging → renderer → 完整性检查 → SHA-256 → 原子 replace → manifest/checkpoint → 安全公共引用`
 
+组合报告在 `input_artifact_ids` 中绑定一份 `RecommendationResearchReceipt`。发布前回放其完整性和正式发布资格，再由封存的 `public_research_narrative` 生成正文、现金或配置理由、价格要求、反证、后续条件与引用。旧回执可由冻结事实投影。报告与快答共用底稿；额外提交的叙事或引用不能覆盖已封存的研究结论。
+
 默认 renderer 为 `python-docx`，不依赖 Microsoft Office。DOCX 生成后执行 ZIP/OpenXML 完整性检查。DOCX renderer 失败时稳定回退 Markdown；PDF 仅在存在可用转换器且转换结果通过 PDF 签名检查时声明成功，缺失或失败时准确降级而不伪造 PDF。
 
 同一请求内容、模板、隐私和目标策略生成稳定幂等键；已发布文件与 checkpoint 哈希一致时直接恢复，不重复发布。中断阶段只存在 staging/checkpoint，不留下伪成功目标。

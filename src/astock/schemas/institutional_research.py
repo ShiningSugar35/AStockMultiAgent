@@ -9,10 +9,12 @@ from typing import Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
+from astock.core.hashing import content_hash
 from astock.schemas.base import AStockModel
 from astock.schemas.entry_quality import EntryQualityState
 from astock.schemas.evidence import ClaimType, EvidenceGrade, FactStatus
 from astock.schemas.market import Market
+from astock.schemas.research_production import CatalystRecordRequest
 
 _SHA256 = r"^[0-9a-f]{64}$"
 
@@ -914,6 +916,12 @@ class ValuationScenarioAssumption(AStockModel):
     method: ValuationMethod
     discount_rate: Decimal | None = None
     terminal_growth: Decimal | None = None
+    discount_rate_basis: Literal["WACC", "COST_OF_EQUITY"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    terminal_roic: Decimal | None = Field(
+        default=None, gt=0, exclude_if=lambda value: value is None,
+    )
     net_debt: Decimal | None = None
     equity_adjustments: EquityValueAdjustments | None = None
     shares_outstanding: Decimal = Field(gt=0)
@@ -931,6 +939,14 @@ class ValuationScenarioAssumption(AStockModel):
     assumption_claim_ids: list[str] = Field(default_factory=list)
     assumption_evidence_ids: list[str] = Field(default_factory=list)
     assumption_note: str = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def validate_terminal_basis(self) -> ValuationScenarioAssumption:
+        if self.method is not ValuationMethod.DCF_FCFF and (
+            self.discount_rate_basis is not None or self.terminal_roic is not None
+        ):
+            raise ValueError("terminal return and discount rate basis require a DCF method")
+        return self
 
 
 class ValuationScenarioResult(AStockModel):
@@ -962,7 +978,111 @@ class MarketImpliedExpectation(AStockModel):
     reason_codes: list[str]
 
 
+class PricePressureInputs(BaseModel):
+    """Economic method chosen by the analyst, with immutable computational inputs."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, str_strip_whitespace=True)
+    instrument_id: str = Field(pattern=r"^(XSHG|XSHE|BJSE):[0-9]{6}$")
+    method: str = Field(min_length=1)
+    assumption: str = Field(min_length=1)
+    evidence_ids: tuple[str, ...] = Field(min_length=1)
+    source_artifact_id: str = Field(min_length=1)
+    # For a registered scenario the source already owns the model and share basis.
+    # For observed multiples the source is the current normalized daily_basic row.
+    peer_group_artifact_id: str | None = None
+    comparison_scope: Literal["HISTORY", "PEERS"] | None = None
+    multiple_field: Literal["pe_ttm", "pe", "pb", "ps_ttm", "ps"] | None = None
+    comparison_artifact_ids: tuple[str, ...] = ()
+
+    @model_validator(mode="after")
+    def validate_comparison(self) -> PricePressureInputs:
+        if (self.comparison_scope == "PEERS") != bool(self.peer_group_artifact_id):
+            raise ValueError("peer comparison requires the registered industry peer set")
+        if (self.comparison_scope is None) != (self.multiple_field is None) or (
+            (self.comparison_scope is not None) != bool(self.comparison_artifact_ids)
+        ):
+            raise ValueError("observed multiple comparison requires field, scope and sample")
+        if self.comparison_artifact_ids != tuple(sorted(set(self.comparison_artifact_ids))):
+            raise ValueError("comparison captures must be unique and sorted")
+        if self.source_artifact_id in self.comparison_artifact_ids:
+            raise ValueError("the current observation cannot serve as its own comparison")
+        if self.evidence_ids != tuple(sorted(set(self.evidence_ids))):
+            raise ValueError("pressure assumption requires unique sorted Evidence")
+        return self
+
+
+class PricePressureAnchor(PricePressureInputs):
+    """Conditional price under stated assumptions. No outcome probability is implied."""
+
+    quote_price: Decimal = Field(gt=0)
+    quote_observed_at: AwareDatetime
+    quote_source_object_hash: str = Field(pattern=_SHA256)
+    price_unit: Literal["CNY/SHARE"] = "CNY/SHARE"
+    denominator_basis: str = Field(min_length=1)
+    conditional_price: Decimal = Field(ge=0)
+    price_change_ratio: Decimal
+    source_bindings: dict[str, str] = Field(min_length=1)
+    observed_multiple: Decimal | None = None
+    comparison_multiple: Decimal | None = None
+    multiple_premium_ratio: Decimal | None = None
+    sample_percentile: Decimal | None = Field(default=None, ge=0, le=1)
+    sample_start: date | None = None
+    sample_end: date | None = None
+    usable_observations: int = Field(default=0, ge=0)
+    excluded_observations: int = Field(default=0, ge=0)
+    shares_outstanding: Decimal | None = Field(default=None, gt=0)
+    historical_vintage_verified: Literal[False] = False
+
+    @property
+    def anchor_id(self) -> str:
+        return content_hash(self.model_dump(mode="json"))
+
+    @model_validator(mode="after")
+    def validate_calculation(self) -> PricePressureAnchor:
+        if self.price_change_ratio != self.conditional_price / self.quote_price - 1:
+            raise ValueError("conditional price change must use the current quote denominator")
+        required = {self.source_artifact_id, *self.comparison_artifact_ids}
+        if self.peer_group_artifact_id:
+            required.add(self.peer_group_artifact_id)
+        if self.source_bindings.keys() != required or any(
+            len(value) != 64 or any(c not in "0123456789abcdef" for c in value)
+            for value in self.source_bindings.values()
+        ):
+            raise ValueError("pressure inputs must bind exact registered objects")
+        return self
+
+
+class PricePressureAttack(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, str_strip_whitespace=True)
+    anchor_id: str = Field(pattern=_SHA256)
+    challenged_assumption: str = Field(min_length=1)
+    challenged_price_change_ratio: Decimal
+    argument: str = Field(min_length=1)
+    evidence_ids: tuple[str, ...] = Field(min_length=1)
+
+
+class PriceAdmissionReasoning(BaseModel):
+    """Committee response to the independent bear's specific conditional stress."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, str_strip_whitespace=True)
+    attack: PricePressureAttack
+    price_requirement: str = Field(min_length=1)
+    attack_disposition: Literal["ACCEPT", "REBUT"]
+    decision_reason: str = Field(min_length=1)
+    reconsider_if: str = Field(min_length=1)
+
+    @property
+    def anchor_id(self) -> str:
+        return self.attack.anchor_id
+
+
 class MarketPriceAnchor(AStockModel):
+    historical_percentile: Decimal | None = Field(
+        default=None, ge=0, le=1, exclude_if=lambda v: v is None,
+    )
+    peer_relative_percentile: Decimal | None = Field(
+        default=None, ge=0, le=1, exclude_if=lambda v: v is None,
+    )
     price: Decimal = Field(gt=0)
     observed_at: AwareDatetime
     available_to_system_at: AwareDatetime
@@ -1024,6 +1144,10 @@ class ValuationBuildRequest(AStockModel):
 
 class ValuationPack(AStockModel):
     schema_version: str = "valuation-pack-v1"
+    pressure_inputs: tuple[PricePressureInputs, ...] = Field(default=(), exclude_if=lambda v: not v)
+    pressure_anchors: tuple[PricePressureAnchor, ...] = Field(
+        default=(), exclude_if=lambda v: not v,
+    )
     valuation_id: str = Field(min_length=1)
     company_id: str = Field(min_length=1)
     as_of: AwareDatetime
@@ -1052,11 +1176,10 @@ class ValuationPack(AStockModel):
     @model_validator(mode="after")
     def validate_pack(self) -> ValuationPack:
         if self.qualitative_basis is not None:
-            if self.results or any(value is not None for value in (
+            if self.results or self.market_implied_expectations or self.sensitivity_table or any(
+                value is not None for value in (
                 self.value_range_low, self.value_range_high,
                 self.forecast_pack_artifact_id, self.forecast_pack_object_hash,
-            )) or any((
-                self.sensitivity_table, self.driver_sensitivity, self.market_implied_expectations,
             )):
                 raise ValueError("qualitative valuation cannot invent numeric forecast outputs")
             if not set(self.qualitative_basis.evidence_ids) <= set(self.assumption_evidence_ids):
@@ -1076,6 +1199,22 @@ class ValuationPack(AStockModel):
             assert self.value_range_low is not None and self.value_range_high is not None
             if self.value_range_high < self.value_range_low:
                 raise ValueError("valuation range is reversed")
+        quote = self.market_price_anchor
+        ids = [anchor.anchor_id for anchor in self.pressure_anchors]
+        if len(set(ids)) != len(ids):
+            raise ValueError("duplicate price pressure anchors")
+        bindings = dict(zip(self.source_artifact_ids, self.source_object_hashes, strict=True))
+        for anchor in self.pressure_anchors:
+            if quote is None or (
+                self.company_id not in {anchor.instrument_id, anchor.instrument_id.split(":")[1]}
+                or anchor.quote_price != quote.price
+                or anchor.quote_observed_at != quote.observed_at
+                or anchor.quote_source_object_hash != quote.source_object_hash
+                or quote.available_to_system_at > self.as_of
+                or not set(anchor.evidence_ids) <= set(self.assumption_evidence_ids)
+                or not anchor.source_bindings.items() <= bindings.items()
+            ):
+                raise ValueError("price pressure must bind the valuation quote, company and inputs")
         for values in (
             self.assumption_claim_ids,
             self.assumption_evidence_ids,
@@ -1178,6 +1317,9 @@ class SampledExpectationComparison(AStockModel):
 
 
 class InstitutionalDecisionContextDraft(AStockModel):
+    thesis_catalysts: tuple[CatalystRecordRequest, ...] = Field(
+        default=(), exclude_if=lambda rows: not rows,
+    )
     decision_question: str = Field(min_length=1)
     decision_horizon_end: date
     investment_thesis: EvidenceBoundStatement
@@ -1349,6 +1491,10 @@ __all__ = [
     "InstitutionalResearchFinalizeRequest",
     "MarketImpliedExpectation",
     "MarketPriceAnchor",
+    "PriceAdmissionReasoning",
+    "PricePressureAnchor",
+    "PricePressureAttack",
+    "PricePressureInputs",
     "QualitativeResearchBasis",
     "SourceEpistemicMetadata",
     "TaxonomyStatus",

@@ -339,3 +339,261 @@ def test_nested_artifact_graph_is_bounded() -> None:
         payload = {"nested": payload}
     with pytest.raises(ValueError, match="bounded"):
         RegisteredOutputVerifier._check_time(payload, datetime.now(UTC))
+
+def _domain_member(state, objects, model, *, identifier=None, inputs=()):
+    body = model.model_dump(mode="json")
+    digest = objects.put_json(body).sha256
+    name = type(model).__name__
+    artifact_id = identifier or f"{name}:{digest}"
+    state.register_artifact(
+        artifact_id=artifact_id, artifact_type=name, object_hash=digest,
+        schema_version=body.get("schema_version", "investor-request-envelope-v1"),
+        input_hashes=sorted(inputs),
+    )
+    return artifact_id
+
+
+def _complete_scoped_role(team, plan, task_id, members, evidence):
+    from astock.schemas.research_team import ResearchRoleOutput, ResearchRoleResult
+
+    task = next(t for t in plan.tasks if t.task_id == task_id)
+    output = ResearchRoleOutput(
+        plan_id=plan.plan_id, task_id=task_id, output_contract=task.output_contract,
+        member_artifact_ids=sorted(members), evidence_ids=[evidence],
+        readiness_check_results={key: True for key in task.readiness_checks},
+        summary="Registered scoped role used to exercise the consumer contract.",
+    )
+    records = [team.state.artifact_record(member) for member in members]
+    assert all(record is not None for record in records)
+    output_id = _domain_member(
+        team.state, team.objects, output, inputs=[record["object_hash"] for record in records],
+    )
+    result = ResearchRoleResult.model_validate({
+        "plan_id": plan.plan_id, "task_id": task_id, "state": "COMPLETE",
+        "independent_context_id": task_id, "output_artifact_ids": [output_id],
+        "evidence_ids": [evidence],
+    })
+    team.register_role_result(result)
+    return output_id
+
+
+def _scoped_seed_report(as_of):
+    from astock.schemas.research_seeds import ResearchSeedReport
+
+    identities = (("600001", "XSHG"), ("000001", "XSHE"), ("920599", "BJSE"))
+    return ResearchSeedReport.model_validate({
+        "report_id": "domain-scope-seeds", "as_of": as_of, "data_cutoff_at": as_of,
+        "status": "READY", "profiles": [], "seeds": [
+            {"seed_id": code, "company_id": code, "market": market, "name": code,
+             "origins": ["MARKET"], "research_priority_score": 0.5,
+             "reason_codes": ["RECORDED_FIXTURE"]}
+            for code, market in identities
+        ],
+        "source_snapshot_ids": [], "source_object_hashes": [], "warning_codes": [],
+        "market_seed_count": len(identities), "expert_seed_count": 0,
+        "existing_candidate_seed_count": 0,
+    })
+
+
+@pytest.fixture(scope="module")
+def market_role_graph(computed_pipeline):
+    from astock.research.team import ResearchTeamService
+    from astock.schemas.full_research import GovernanceAssessment
+    from tests.unit.test_research_team import _typed_role_member_ids
+
+    store, state, objects, _, evidence = computed_pipeline
+    team = ResearchTeamService(
+        project_root=Path(__file__).resolve().parents[2], state=state, objects=objects,
+    )
+    original = team.create_full_market_plan()
+    tasks = [task.model_copy(update={
+        "dependencies": [] if task.task_id == "universe-acquisition" else ["universe-acquisition"],
+    }) for task in original.tasks if task.task_id in {
+        "universe-acquisition", "company-governance", "company-catalyst", "independent-review",
+    }]
+    plan = original.model_copy(update={
+        "plan_id": f"{original.plan_id}:scope-fixture", "tasks": tasks,
+    })
+    team._persist_plan(plan)
+    seeds = _scoped_seed_report(original.as_of)
+    seed_id = _domain_member(state, objects, seeds)
+    _complete_scoped_role(team, plan, "universe-acquisition", [seed_id], evidence)
+    typed = _typed_role_member_ids(
+        team, state, objects, plan_id=plan.plan_id, task_id="company-governance", formal=True,
+    )
+    assert typed
+    verifier = RegisteredOutputVerifier(store, objects)
+    gov = verifier.load(typed[0], GovernanceAssessment)
+    return team, plan, gov, verifier, evidence
+
+
+def _scoped_request(verifier, pin):
+    from astock.investor_orchestration.models import InvestorRequestEnvelope, RequestIntent
+    from astock.investor_orchestration.utils import content_hash
+
+    base, _ = _request_context(verifier.store)
+    request = InvestorRequestEnvelope.model_validate({
+        **base.model_dump(),
+        "normalized_intent": RequestIntent.FULL_RESEARCH_RECOMMENDATION,
+        "entity_ids": ("XSHG:600001", "XSHE:000001"),
+        "metadata": {} if pin is None else {"reused_research_plan_id": pin},
+    })
+    _domain_member(verifier.state, verifier.objects, request,
+                   identifier=f"InvestorRequestEnvelope:{content_hash(request.request_id)}")
+    return request
+
+
+def _freeze_committee_plan_binding(verifier, request, plan):
+    from astock.committee import CommitteeRepository, load_committee_rules
+    from astock.investor_orchestration.utils import content_hash
+    from astock.schemas.committee import (
+        CommitteeArtifactReference,
+        CommitteeAssessmentSnapshot,
+        CommitteeInputBundle,
+    )
+    from tests.unit.test_committee_schemas import _assessment
+
+    state, objects = verifier.state, verifier.objects
+    repository = CommitteeRepository(state, objects)
+    config = Path(__file__).resolve().parents[2] / "configs/committee_rules.yaml"
+    rules = load_committee_rules(config)
+    rule_hash = objects.put_json(rules.model_dump(mode="json")).sha256
+    repository.register_rules(rules, object_hash=rule_hash, config_hash=rule_hash)
+    envelope_id = f"InvestorRequestEnvelope:{content_hash(request.request_id)}"
+    refs = []
+    for identifier in (envelope_id, f"ResearchTeamPlan:{plan.plan_id}"):
+        record = state.artifact_record(identifier)
+        assert record is not None
+        refs.append(CommitteeArtifactReference.model_validate({
+            "artifact_id": identifier, "artifact_type": record["type"], "role": "STATE",
+            "object_sha256": record["object_hash"],
+        }))
+    assessment = CommitteeAssessmentSnapshot.model_validate({
+        **_assessment().model_dump(), "company_id": "600001", "request_id": request.request_id,
+        "assessment_id": "assessment:" + request.request_id,
+        "request_sha256": content_hash(request),
+    })
+    assessment_hash = objects.put_json(assessment.model_dump(mode="json")).sha256
+    repository.register_assessment(assessment, object_hash=assessment_hash)
+    bundle = CommitteeInputBundle.model_validate({
+        "bundle_id": "bundle:" + request.request_id, "scope": "NEW_CANDIDATE",
+        "company_id": assessment.company_id, "as_of": assessment.as_of, "artifact_references": refs,
+        "rules_version": rules.rules_version, "engine_version": rules.engine_version,
+        "skill_versions": {}, "bundle_sha256": content_hash(refs),
+        "access_policy": {"frozen_artifact_hashes": sorted(ref.object_sha256 for ref in refs)},
+    })
+    repository.register_bundle(
+        bundle, assessment_id=assessment.assessment_id, counter_case_id=None,
+        object_hash=objects.put_json(bundle.model_dump(mode="json")).sha256,
+    )
+
+
+@pytest.mark.parametrize("pin", [True, False], ids=["pinned-reuse", "registered-unpinned-bundle"])
+def test_full_market_role_binds_typed_members_and_registered_request(market_role_graph, pin):
+    team, plan, gov, verifier, evidence = market_role_graph
+    request = _scoped_request(verifier, plan.plan_id if pin else None)
+    if not pin:
+        _freeze_committee_plan_binding(verifier, request, plan)
+    ids = [_domain_member(team.state, team.objects, gov.model_copy(update={"instrument_id": code}))
+           for code in ("600001", "000001")]
+    output_id = _complete_scoped_role(team, plan, "company-governance", ids, evidence)
+    verifier._verify_registered_artifact(
+        node=_BASE_NODES["GOVERNANCE"], artifact_id=output_id,
+        model=output_model("ResearchRoleOutput"), request=request,
+    )
+
+
+@pytest.mark.parametrize(("codes", "defect", "error"), [
+    (("600001",), "", "exact requested securities"),
+    (("600001", "000001", "920599"), "", "exact requested securities"),
+    (("XSHG:600001", "XSHG:000001"), "", "market differs"),
+    (("600001", "XSHG:600001"), "", "exact requested securities"),
+    (("600001", "000001"), "wrong-type", "required artifact type"),
+    (("600001", "000001"), "another-plan", "another research plan"),
+    (("600001", "000001"), "another-request", "no frozen committee input"),
+])
+def test_full_market_role_rejects_registered_scope_substitutions(
+    market_role_graph, codes, defect, error,
+):
+    team, plan, gov, verifier, evidence = market_role_graph
+    pin = {"another-plan": "foreign-plan", "another-request": None}.get(defect, plan.plan_id)
+    request = _scoped_request(verifier, pin)
+    members = [
+        _domain_member(team.state, team.objects, gov.model_copy(update={"instrument_id": code}))
+        for code in codes
+    ]
+    if defect == "wrong-type":
+        members[0] = _domain_member(team.state, team.objects, _scoped_seed_report(plan.as_of))
+    output_id = _complete_scoped_role(team, plan, "company-governance", members, evidence)
+    with pytest.raises(ValueError, match=error):
+        verifier._verify_registered_artifact(
+            node=_BASE_NODES["GOVERNANCE"], artifact_id=output_id,
+            model=output_model("ResearchRoleOutput"), request=request,
+        )
+
+
+@pytest.mark.parametrize(("capability", "task_id", "contract"), [
+    ("EVENT_RESEARCH", "company-catalyst", "NewsEventResearchPack"),
+    ("RED_TEAM", "independent-review", "ChallengerAssessment"),
+])
+def test_scoped_domain_members_preserve_the_independent_review_chain(
+    market_role_graph, capability, task_id, contract,
+):
+    from astock.schemas.full_research import ChallengerAssessment, NewsEventResearchPack
+    from astock.schemas.research_team import ResearchRoleOutput
+    from tests.unit.test_research_team import _typed_role_member_ids
+
+    team, plan, _, verifier, evidence = market_role_graph
+    request = _scoped_request(verifier, plan.plan_id)
+    typed = _typed_role_member_ids(
+        team, team.state, team.objects, plan_id=plan.plan_id, task_id=task_id, formal=True,
+    )
+    assert typed
+    member = next(verifier.load(identifier, output_model(contract)) for identifier in typed
+                  if identifier.startswith(contract + ":"))
+    assert isinstance(member, (ChallengerAssessment, NewsEventResearchPack))
+    members = [
+        _domain_member(team.state, team.objects, member.model_copy(update={"instrument_id": key}))
+        for key in request.entity_ids
+    ]
+    output_id = _complete_scoped_role(team, plan, task_id, members, evidence)
+
+    def verify():
+        verifier._verify_registered_artifact(
+            node=_BASE_NODES[capability], artifact_id=output_id,
+            model=ResearchRoleOutput, request=request,
+        )
+
+    if capability == "RED_TEAM":
+        with pytest.raises(ValueError, match="unknown task"):
+            verify()
+    else:
+        verify()
+
+
+def test_superseded_role_output_cannot_reuse_its_prior_success(market_role_graph):
+    from astock.investor_orchestration.preflight import InvestorSessionPreflightService
+
+    team, plan, gov, verifier, evidence = market_role_graph
+    request = _scoped_request(verifier, plan.plan_id)
+    preflight = verifier.store.get_preflight_for_request(request.request_id)
+    if preflight is None:
+        preflight = InvestorSessionPreflightService(verifier.store).build(request)
+
+    def complete(stability):
+        members = [
+            _domain_member(team.state, team.objects, gov.model_copy(update={
+                "instrument_id": identity, "management_stability": stability,
+            }))
+            for identity in request.entity_ids
+        ]
+        return _complete_scoped_role(team, plan, "company-governance", members, evidence)
+
+    node = _BASE_NODES["GOVERNANCE"]
+    first = complete("Initial registered assessment")
+    verifier.verify(node, (first,), request, preflight)
+    second = complete("Revised registered assessment")
+    assert second != first
+    verifier.verify(node, (second,), request, preflight)
+    with pytest.raises(ValueError, match="not the canonical completed task output"):
+        verifier.verify(node, (first,), request, preflight)

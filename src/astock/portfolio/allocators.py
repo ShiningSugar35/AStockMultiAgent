@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 
 import numpy as np
@@ -32,6 +33,9 @@ class PortfolioAllocatorPolicy:
     policy_version: str
     default_method: PortfolioAllocationMethod
     enabled_methods: tuple[PortfolioAllocationMethod, ...]
+    stress_periods: tuple[tuple[date, date], ...] = ()
+    market_return_shock: float | None = None
+    largest_position_return_shock: float | None = None
 
 
 class PortfolioAllocatorRegistry:
@@ -118,7 +122,18 @@ def load_portfolio_allocator_policy(path: Path) -> PortfolioAllocatorPolicy:
     default = PortfolioAllocationMethod(str(raw["default_method"]))
     if default not in methods:
         raise ValueError("default portfolio allocator must be enabled")
+    stress = raw.get("risk_stress") or {}
+    periods = tuple(
+        (date.fromisoformat(a), date.fromisoformat(b)) for a, b in stress.get("periods", [])
+    )
+    if any(a > b for a, b in periods):
+        raise ValueError("risk stress periods must be ordered")
+    shocks = [stress.get("market_return_shock"), stress.get("largest_position_return_shock")]
+    if any(x is not None and not -1 <= float(x) < 0 for x in shocks):
+        raise ValueError("risk shocks must be negative finite returns")
     return PortfolioAllocatorPolicy(
+        stress_periods=periods, market_return_shock=shocks[0],
+        largest_position_return_shock=shocks[1],
         policy_version=str(raw["schema_version"]),
         default_method=default,
         enabled_methods=methods,

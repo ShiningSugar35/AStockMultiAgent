@@ -37,6 +37,7 @@ def build_total_return_research_series(
 
     warnings: set[str] = set()
     eligible_by_date: dict[str, list[CorporateActionObservation]] = {}
+    seen_terms: dict[tuple, dict[str, str]] = {}
     for action in actions:
         if action.available_to_system_at > as_of or action.ex_date is None:
             continue
@@ -45,6 +46,14 @@ def build_total_return_research_series(
             if key in raw_closes_by_date:
                 warnings.add("UNVERIFIED_CORPORATE_ACTION_NOT_APPLIED")
             continue
+        event = (action.instrument_id, action.ex_date, action.action_type,
+                 action.report_period, action.official_announcement_id)
+        prior_terms = seen_terms.get(event)
+        if prior_terms is not None:
+            if prior_terms != action.structured_terms:
+                raise ValueError("conflicting verified corporate-action terms require review")
+            continue
+        seen_terms[event] = action.structured_terms
         eligible_by_date.setdefault(key, []).append(action)
 
     first_date = ordered_dates[0]

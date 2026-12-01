@@ -22,7 +22,7 @@ from astock.reports.paths import ReportPathResolver, safe_report_file_name
 from astock.reports.policy import ReportPolicy, load_report_policy
 from astock.reports.preferences import PresentationPreferencesRepository
 from astock.reports.validation import validate_docx, validate_pdf, visual_qa_summary
-from astock.research.presentation import audit_public_answer
+from astock.research.presentation import audit_public_answer, public_research_narrative
 from astock.research.process_worker import run_owned_command
 from astock.schemas.presentation import (
     InvestorPresentationModel,
@@ -93,6 +93,31 @@ class ReportService:
         )
 
     def publish(self, request: ReportRequest) -> ReportPublishResult:
+        receipt_ids = [identifier for identifier in request.input_artifact_ids
+                       if identifier.startswith("RecommendationResearchReceipt:")]
+        if receipt_ids:
+            from astock.investor_orchestration.answer_projection import narrative_from_receipt
+            from astock.investor_orchestration.full_research import (
+                FullResearchRecommendationService,
+            )
+            from astock.investor_orchestration.store import InvestorOrchestrationStore
+
+            if len(receipt_ids) != 1:
+                raise ValueError("a recommendation report must bind one sealed research receipt")
+            service = FullResearchRecommendationService(
+                InvestorOrchestrationStore(self.state.path), objects=self.objects,
+            )
+            receipt, _ = service.load_and_replay(receipt_ids[0])
+            if not receipt.publication.formal_recommendation_allowed:
+                raise ValueError("report input has no formal publication authority")
+            bundle = receipt.public_research_narrative or narrative_from_receipt(
+                receipt, state=self.state, objects=self.objects,
+            )
+            request = request.model_copy(update={
+                "title": f"{bundle.subject}报告", "output_name_hint": None,
+                "narrative": public_research_narrative(bundle), "presentation": None,
+                "citations": request.citations.model_copy(update={"citations": []}),
+            })
         preferences = self._effective_preferences(request.preferences)
         privacy = (
             request.privacy_level
@@ -180,7 +205,9 @@ class ReportService:
                 citation_level=citation_level,
                 assets=assets,
             )
-            self._audit_privacy(text_for_audit, privacy)
+            frozen = request.narrative if receipt_ids else None
+            self._audit_privacy(text_for_audit, privacy, frozen=frozen)
+            self._audit_receipt_captions(assets, frozen, privacy)
             (
                 stage_path,
                 output_format,
@@ -667,7 +694,8 @@ class ReportService:
                 if citation.url:
                     item += f" — {citation.url}"
                 lines.append(item)
-            if not request.citations.citations:
+            lines.extend(f"- {citation}" for citation in narrative.citations)
+            if not request.citations.citations and not narrative.citations:
                 lines.append("- 本报告未附加可公开展开的引用条目。")
             lines.append("")
         lines.extend(["## 资产与图片权利", f"隐私等级：{privacy.value}"])
@@ -676,6 +704,8 @@ class ReportService:
         for asset in assets.assets:
             suffix = f"；已排除：{asset.exclusion_reason}" if asset.excluded else "；允许嵌入"
             lines.append(f"- {asset.asset_id}：{asset.rights.value}{suffix}")
+            if not asset.excluded and asset.caption:
+                lines.append(asset.caption)
         return "\n".join(lines).rstrip() + "\n"
 
     def _render_docx_bytes(
@@ -716,7 +746,9 @@ class ReportService:
             document.add_paragraph(narrative.data_as_of.isoformat())
         if citation_level is not CitationLevel.NONE:
             document.add_heading("引用清单", level=1)
-            if not request.citations.citations:
+            for label in narrative.citations:
+                document.add_paragraph(label, style="List Bullet")
+            if not request.citations.citations and not narrative.citations:
                 document.add_paragraph("本报告未附加可公开展开的引用条目。")
             for citation in request.citations.citations:
                 text = f"[{citation.citation_id}] {citation.label}"
@@ -849,10 +881,50 @@ class ReportService:
                 )
 
     @staticmethod
-    def _audit_privacy(text: str, privacy: PrivacyLevel) -> None:
+    def _audit_receipt_captions(
+        assets: AssetManifest, frozen: ResearchNarrativeBundle | None, privacy: PrivacyLevel,
+    ) -> None:
+        if frozen is None or privacy is not PrivacyLevel.PUBLIC:
+            return
+        approved = {
+            "图示", frozen.subject, frozen.headline, *frozen.valuation_or_odds,
+            *frozen.reasons, *frozen.risks, *frozen.change_conditions, *frozen.citations,
+        }
+        for asset in assets.assets:
+            if not asset.excluded and asset.caption and asset.caption not in approved:
+                raise PolicyError(
+                    "public report caption is unsupported by the sealed research",
+                    failure_class=FailureClass.POLICY_REJECTED,
+                )
+
+    @staticmethod
+    def _audit_privacy(
+        text: str, privacy: PrivacyLevel, *, frozen: ResearchNarrativeBundle | None = None,
+    ) -> None:
         if privacy is not PrivacyLevel.PUBLIC:
             return
-        audit = audit_public_answer(text)
+        if frozen is None or not frozen.reviewed_claims_hash:
+            audit = audit_public_answer(text)
+        else:
+            body = text.partition("## 结论\n")[2].split("\n## 数据截至", 1)[0]
+            body = body.split("\n## 引用清单", 1)[0].split("\n## 资产与图片权利", 1)[0]
+            approved = [frozen.headline]
+            if frozen.conclusion_strength is not None:
+                approved.append(f"结论强度：{frozen.conclusion_strength}")
+            for heading, values in (
+                ("估值与赔率", frozen.valuation_or_odds), ("决定性理由", frozen.reasons),
+                ("主要风险", frozen.risks), ("改变判断的条件", frozen.change_conditions),
+            ):
+                _append_markdown_list(approved, heading, values)
+            expected_body = "\n".join(approved).replace("\n\n", "\n").strip()
+            if body.replace("\n\n", "\n").strip() != expected_body:
+                raise ValueError("report changed the sealed research statements")
+            # Publication already authenticated the receipt; keep full-document disclosure checks.
+            audit = audit_public_answer(text)
+            if not (audit.private_path_exposed or audit.secret_exposed
+                    or audit.internal_implementation_exposed
+                    or "PRIVATE_CAPITAL_AMOUNT_EXPOSED" in audit.finding_codes):
+                return
         if not audit.safe_to_send:
             raise PolicyError(
                 "public report privacy audit failed",

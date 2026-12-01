@@ -20,7 +20,7 @@ from astock.external_accounts import ExternalAccountRepository
 from astock.local_portfolio import LocalPortfolioService
 from astock.paper_trading.operation import PaperTradingRuleBook, load_paper_trading_rules
 from astock.paper_trading.replay import load_fee_schedule
-from astock.portfolio.analytics import portfolio_risk_statistics
+from astock.portfolio.analytics import benchmark_beta, portfolio_risk_statistics
 from astock.portfolio.service import PortfolioService, _History
 from astock.schemas.external_accounts import (
     ExternalAccountEventDraft,
@@ -544,11 +544,11 @@ class PortfolioDecisionService:
             allow_live_capture=False,
         )
         self._add_history_lineage(history, source_ids, source_hashes)
-        research_closes = history.research_closes_by_date or history.closes_by_date
-        ordered = np.asarray([research_closes[key] for key in sorted(research_closes)], dtype=float)
-        if len(ordered) < request.minimum_sessions + 1:
-            raise ValueError("ETF research metrics have too few PIT observations")
-        returns = ordered[1:] / ordered[:-1] - 1.0
+        aligned = self.portfolio._align(
+            [history], None, lookback_sessions=request.lookback_sessions,
+            minimum_sessions=request.minimum_sessions,
+        )
+        returns = aligned.asset_returns[:, 0]
         annualized_volatility = float(np.std(returns, ddof=1) * np.sqrt(252.0))
         tracking_error: float | None = None
         tracking_benchmark_id: str | None = None
@@ -574,13 +574,14 @@ class PortfolioDecisionService:
                 lookback_sessions=request.lookback_sessions,
                 minimum_sessions=request.minimum_sessions,
             )
-            tracking_error = float(
-                np.std(
-                    aligned.asset_returns[:, 0] - aligned.benchmark_returns,
+            matched = np.isfinite(aligned.benchmark_returns)
+            if matched.sum() >= 2:
+                tracking_error = float(np.std(
+                    aligned.asset_returns[matched, 0] - aligned.benchmark_returns[matched],
                     ddof=1,
-                )
-                * np.sqrt(252.0)
-            )
+                ) * np.sqrt(252.0))
+            else:
+                warnings.add("ETF_TRACKING_BENCHMARK_INSUFFICIENT_MATCHED_EDGES")
             annualized_volatility = float(
                 np.std(aligned.asset_returns[:, 0], ddof=1) * np.sqrt(252.0)
             )
@@ -904,15 +905,11 @@ class PortfolioDecisionService:
                 corr, corr_valid = self._correlation_with_status(
                     portfolio_returns, candidate_returns
                 )
-                benchmark_var = float(np.var(aligned.benchmark_returns, ddof=1))
-                beta = (
-                    float(np.cov(candidate_returns, aligned.benchmark_returns, ddof=1)[0, 1])
-                    / benchmark_var
-                    if benchmark_var > 1e-15
-                    else 0.0
-                )
+                beta = benchmark_beta(candidate_returns, aligned.benchmark_returns)
                 annualized_vol = float(np.std(candidate_returns, ddof=1) * np.sqrt(252.0))
                 if request.objective is PortfolioRiskObjective.REDUCE_MARKET_BETA:
+                    if beta is None:
+                        raise ValueError("candidate beta is unavailable for the selected objective")
                     benefit = 1.0 / (1.0 + abs(beta))
                 else:
                     benefit = max(0.0, min(1.0, (1.0 - corr) / 2.0)) if corr_valid else 0.0
@@ -1741,11 +1738,14 @@ class PortfolioDecisionService:
         )
         if target.max_abs_pair_correlation > max_corr + 1e-9:
             raise ValueError("target portfolio breaches the maximum correlation constraint")
-        if target.max_drawdown > max_drawdown + 1e-9:
+        if target.max_drawdown is None and intent.max_drawdown is not None:
+            raise ValueError("insufficient continuous history for the drawdown limit")
+        if target.max_drawdown is not None and target.max_drawdown > max_drawdown + 1e-9:
             raise ValueError("target portfolio breaches the maximum drawdown constraint")
         if (
             intent.max_market_beta is not None
-            and abs(target.beta_to_benchmark) > intent.max_market_beta + 1e-9
+            and (target.beta_to_benchmark is None
+                 or abs(target.beta_to_benchmark) > intent.max_market_beta + 1e-9)
         ):
             raise ValueError("target portfolio breaches the investor market-beta constraint")
         if (
@@ -1787,14 +1787,15 @@ class PortfolioDecisionService:
             ),
         }
         if intent.max_market_beta is not None:
+            beta = metrics.beta_to_benchmark
             values[0:0] = [
                 PortfolioRiskGap(
                     gap_code="MARKET_BETA",
-                    current_value=abs(metrics.beta_to_benchmark),
+                    current_value=abs(beta) if beta is not None else None,
                     target_or_limit=intent.max_market_beta,
                     severity=(
                         "HARD"
-                        if abs(metrics.beta_to_benchmark) > intent.max_market_beta
+                        if beta is None or abs(beta) > intent.max_market_beta
                         else "INFO"
                     ),
                     source_artifact_ids=[],
@@ -1822,7 +1823,9 @@ class PortfolioDecisionService:
                     gap_code=code,
                     current_value=observed,
                     target_or_limit=limit,
-                    severity="HARD" if observed > limit + 1e-9 else "INFO",
+                    severity=("HARD" if (observed is not None and observed > limit + 1e-9)
+                              or (observed is None and intent.max_drawdown is not None)
+                              else "INFO"),
                     created_at=intent.as_of,
                 )
             )
@@ -1957,6 +1960,8 @@ class PortfolioDecisionService:
         hedged: Any,
     ) -> tuple[float, float, bool]:
         if objective is PortfolioRiskObjective.REDUCE_MARKET_BETA:
+            if baseline.beta_to_benchmark is None or hedged.beta_to_benchmark is None:
+                raise ValueError("hedge effectiveness lacks matched benchmark returns")
             return abs(baseline.beta_to_benchmark), abs(hedged.beta_to_benchmark), True
         if objective in {
             PortfolioRiskObjective.REDUCE_VOLATILITY,

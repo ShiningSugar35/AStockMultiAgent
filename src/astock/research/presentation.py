@@ -222,6 +222,18 @@ _SELF_ACTION_DIAGNOSTIC_TERMS = (
 )
 
 
+def public_research_narrative(bundle: ResearchNarrativeBundle) -> ResearchNarrativeBundle:
+    """Translate frozen disposition labels without editing either side of the price argument."""
+    if not bundle.reviewed_claims_hash:
+        return bundle
+    risks = [
+        value.replace(" 投委会采纳：", " 对该反证的判断是采纳：")
+        .replace(" 投委会回应并驳回：", " 对该反证的判断是回应并驳回：")
+        for value in bundle.risks
+    ]
+    return bundle.model_copy(update={"risks": risks}) if risks != bundle.risks else bundle
+
+
 class ResponseGateway:
     """Single allowlisted user-facing exit over existing frozen research facts."""
 
@@ -282,6 +294,7 @@ class ResponseGateway:
         ):
             context = context.model_copy(update={"task_type": narrative.task_type})
 
+        narrative = public_research_narrative(narrative)
         frozen_narrative = narrative
         source_text = _narrative_source_text(frozen_narrative)
         original_payload = _investor_payload(
@@ -294,7 +307,12 @@ class ResponseGateway:
             *_payload_source_phrases(original_payload),
             f"判断把握：{_STRENGTH_LABELS[original_payload.conclusion_strength]}",
         )
-        narrative = _polish_narrative(narrative, context=context, policy=self.policy)
+        editorial_timeout = False
+        try:
+            narrative = _polish_narrative(narrative, context=context, policy=self.policy)
+        except TimeoutError:
+            editorial_timeout = True
+            narrative = frozen_narrative
         payload = _investor_payload(narrative, context=context, policy=self.policy)
         text = normalize_public_text(
             _render_investor_text(payload, self.policy), policy=self.policy
@@ -315,13 +333,13 @@ class ResponseGateway:
                 text=text,
                 payload=payload,
                 audit=audit,
-                safe_fallback_used=False,
+                safe_fallback_used=editorial_timeout,
                 raw_draft_exposed=False,
             )
 
         # A failed editorial transformation may fall back to the intact source,
         # but only after the same fact/privacy/public audit. No second model call.
-        if audit.fact_drift_detected:
+        if audit.fact_drift_detected or frozen_narrative.reviewed_claims_hash:
             original_text = _render_investor_text(original_payload, self.policy)
             original_audit = audit_public_answer(
                 original_text,
@@ -995,6 +1013,17 @@ def _investor_payload(
     context: ResponseContext,
     policy: PresentationPolicy,
 ) -> InvestorPresentationModel:
+    if narrative.reviewed_claims_hash:
+        # A signed recommendation has already selected its source statements at seal time.
+        return InvestorPresentationModel(
+            subject=narrative.subject, headline=narrative.headline,
+            conclusion_strength=narrative.conclusion_strength, reasons=narrative.reasons,
+            valuation_or_odds=narrative.valuation_or_odds,
+            risk="；".join(narrative.risks) or None,
+            change_condition="；".join(narrative.change_conditions) or None,
+            data_as_of=_format_as_of(narrative.data_as_of), citations=narrative.citations,
+            report_reference=_safe_report_reference(narrative.report_path),
+        )
     budget = policy.budget(context.task_type)
     reason_limit = budget.max_reasons
     if context.requested_detail is ResponseDetail.SHORT:
@@ -1066,7 +1095,7 @@ def _render_investor_text(
     if payload.report_reference:
         paragraphs.append(f"相关报告：{payload.report_reference.file_name}")
     if payload.citations:
-        paragraphs.append("资料来源：" + "；".join(payload.citations))
+        paragraphs.append("资料来源：\n" + "\n".join(payload.citations))
     return "\n\n".join(paragraphs)
 
 

@@ -456,11 +456,12 @@ def register_research_runtime_commands(
             Path,
             typer.Argument(exists=True, file_okay=True, dir_okay=False, resolve_path=True),
         ],
+        test_run_id: Annotated[str | None, typer.Option("--test-run-id")] = None,
     ) -> None:
         proposal = SchemaRepairProposal.model_validate_json(
             request_file.read_text(encoding="utf-8")
         )
-        emit(adaptive_edge().validate_schema_repair(proposal))
+        emit(adaptive_edge().validate_schema_repair(proposal, test_run_id=test_run_id))
 
     @app.command("adaptive-schema-repair-admit")
     def adaptive_schema_repair_admit(

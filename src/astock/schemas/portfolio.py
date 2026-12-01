@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from datetime import date
 from enum import StrEnum
 from math import isfinite
 from typing import Literal
 
-from pydantic import AwareDatetime, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 from astock.schemas.base import AStockModel
 from astock.schemas.market import Market
@@ -38,10 +39,18 @@ class PortfolioAnalysisRequest(AStockModel):
     as_of: AwareDatetime
     account_id: str | None = None
     holdings: list[PortfolioHoldingInput] = Field(default_factory=list)
-    benchmark_symbol: str = Field(default="000300", pattern=r"^\d{6}$")
+    benchmark_symbol: str = Field(default="000300", pattern=r"^(?:\d{6}|[HN]00300)$")
     benchmark_market: Market = Market.INDEX
     lookback_sessions: int = Field(default=120, ge=60, le=504)
     minimum_common_sessions: int = Field(default=60, ge=40, le=252)
+    return_basis: Literal["VERIFIED_GROSS_TOTAL_RETURN", "PRICE_ONLY"] = Field(
+        default="VERIFIED_GROSS_TOTAL_RETURN",
+        exclude_if=lambda v: v == "VERIFIED_GROSS_TOTAL_RETURN",
+    )
+    return_end_session: date | None = Field(default=None, exclude_if=lambda v: v is None)
+    comparison_windows: tuple[int, ...] = Field(default=(), exclude_if=lambda v: not v)
+    downside_threshold: float = Field(default=-0.015, lt=0, gt=-1, exclude_if=lambda v: v == -0.015)
+    benchmark_capture_id: str | None = Field(default=None, exclude_if=lambda v: v is None)
     live: bool = False
 
     @model_validator(mode="after")
@@ -56,9 +65,60 @@ class PortfolioAnalysisRequest(AStockModel):
                 raise ValueError("explicit portfolio holdings require weights")
             if sum(float(item.weight or 0) for item in self.holdings) > 1.0000001:
                 raise ValueError("explicit portfolio weights cannot exceed 100%")
+        if self.return_end_session and self.return_end_session > self.as_of.date():
+            raise ValueError("risk window cannot end after the as-of date")
+        if any(not 2 <= n <= 504 for n in self.comparison_windows):
+            raise ValueError("risk comparison windows must be between 2 and 504 sessions")
         if self.minimum_common_sessions > self.lookback_sessions:
             raise ValueError("minimum common sessions cannot exceed the lookback")
         return self
+
+
+class GapReturn(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    asset: str
+    start_session: str
+    end_session: str
+    span_sessions: int = Field(ge=2)
+    cumulative_return: float
+
+
+class PortfolioRiskWindow(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    target_sessions: int
+    start_session: str
+    end_session: str
+    valid_return_count: int
+    benchmark_pair_count: int
+    es_tail_count: int
+    tail_rule: Literal["LINEAR_Q05_INCLUDE_ALL_TIES"] = "LINEAR_Q05_INCLUDE_ALL_TIES"
+    path_complete: bool
+    missing_sessions_by_asset: dict[str, list[str]]
+    lost_adjacent_edges_count: int
+    excluded_gap_returns_count: int
+    gap_returns: list[GapReturn]
+    annualized_volatility: float
+    historical_cvar_95: float
+    beta_to_benchmark: float | None
+    annualized_tracking_error: float | None
+    annualized_return: float | None
+    max_drawdown: float | None
+    historical_cdar_95: float | None
+    downside_threshold: float
+    market_down_dates: list[str]
+    conditional_mean_return: float | None
+    conditional_common_decline_count: int
+    pair_correlations: dict[str, float | None] = Field(
+        default_factory=dict, exclude_if=lambda v: not v,
+    )
+    pair_sample_counts: dict[str, int] = Field(default_factory=dict, exclude_if=lambda v: not v)
+    conditional_pair_sample_counts: dict[str, int] = Field(
+        default_factory=dict, exclude_if=lambda v: not v,
+    )
+    conditional_correlations: dict[str, float | None]
+    conditional_sample_unstable: bool
+    signed_risk_contributions: dict[str, float]
+    window_input_hash: str
 
 
 class PortfolioAssetRisk(AStockModel):
@@ -67,8 +127,9 @@ class PortfolioAssetRisk(AStockModel):
     weight: float = Field(ge=0, le=1, allow_inf_nan=False)
     latest_close_fen: int = Field(gt=0)
     observation_count: int = Field(ge=2)
+    beta_observation_count: int | None = Field(default=None, ge=0, exclude_if=lambda v: v is None)
     annualized_volatility: float = Field(ge=0, allow_inf_nan=False)
-    beta_to_benchmark: float = Field(allow_inf_nan=False)
+    beta_to_benchmark: float | None = Field(allow_inf_nan=False)
     risk_contribution_fraction: float = Field(allow_inf_nan=False)
     max_abs_pair_correlation: float = Field(ge=0, le=1, allow_inf_nan=False)
     industry_tag: str | None = None
@@ -79,15 +140,15 @@ class PortfolioAssetRisk(AStockModel):
 class PortfolioRiskMetrics(AStockModel):
     invested_weight: float = Field(ge=0, le=1, allow_inf_nan=False)
     cash_weight: float = Field(ge=0, le=1, allow_inf_nan=False)
-    constant_weight_historical_annualized_return: float = Field(allow_inf_nan=False)
+    constant_weight_historical_annualized_return: float | None = Field(allow_inf_nan=False)
     annualized_volatility: float = Field(ge=0, allow_inf_nan=False)
     annualized_downside_deviation: float = Field(ge=0, allow_inf_nan=False)
-    beta_to_benchmark: float = Field(allow_inf_nan=False)
-    annualized_tracking_error: float = Field(ge=0, allow_inf_nan=False)
-    max_drawdown: float = Field(ge=0, le=1, allow_inf_nan=False)
+    beta_to_benchmark: float | None = Field(allow_inf_nan=False)
+    annualized_tracking_error: float | None = Field(ge=0, allow_inf_nan=False)
+    max_drawdown: float | None = Field(ge=0, le=1, allow_inf_nan=False)
     historical_var_95: float = Field(ge=0, allow_inf_nan=False)
     historical_cvar_95: float = Field(ge=0, allow_inf_nan=False)
-    historical_cdar_95: float = Field(ge=0, le=1, allow_inf_nan=False)
+    historical_cdar_95: float | None = Field(ge=0, le=1, allow_inf_nan=False)
     concentration_hhi: float = Field(ge=0, le=1, allow_inf_nan=False)
     effective_number_of_positions: float = Field(ge=0, allow_inf_nan=False)
     max_abs_pair_correlation: float = Field(ge=0, le=1, allow_inf_nan=False)
@@ -105,6 +166,21 @@ class PortfolioAnalysisReport(AStockModel):
     common_session_count: int = Field(ge=0)
     assets: list[PortfolioAssetRisk]
     metrics: PortfolioRiskMetrics | None = None
+    risk_windows: list[PortfolioRiskWindow] = Field(
+        default_factory=list, exclude_if=lambda v: not v,
+    )
+    stress_windows: dict[str, PortfolioRiskWindow] = Field(
+        default_factory=dict, exclude_if=lambda v: not v,
+    )
+    stress_portfolio_returns: dict[str, float | None] = Field(
+        default_factory=dict, exclude_if=lambda v: not v,
+    )
+    requested_benchmark_symbol: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    benchmark_symbol: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    return_basis: Literal["VERIFIED_GROSS_TOTAL_RETURN", "PRICE_ONLY"] | None = Field(
+        default=None, exclude_if=lambda v: v is None,
+    )
+    estimator_version: str | None = Field(default=None, exclude_if=lambda v: v is None)
     benchmark_release_id: str | None = None
     benchmark_release_object_hash: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     warning_codes: list[str]
@@ -171,7 +247,7 @@ class PortfolioConstructionRequest(AStockModel):
     portfolio_id: str = Field(min_length=1)
     as_of: AwareDatetime
     candidates: list[PortfolioCandidateInput] = Field(min_length=2, max_length=20)
-    benchmark_symbol: str = Field(default="000300", pattern=r"^\d{6}$")
+    benchmark_symbol: str = Field(default="000300", pattern=r"^(?:\d{6}|[HN]00300)$")
     benchmark_market: Market = Market.INDEX
     lookback_sessions: int = Field(default=120, ge=60, le=504)
     minimum_common_sessions: int = Field(default=60, ge=40, le=252)

@@ -273,7 +273,13 @@ def test_three_actionable_names_still_require_a_formal_full_market_universe(
         "metadata": {"portfolio_assumptions": {"max_single_weight": 0.25}},
     })
     capped = _build_receipt(FullResearchRecommendationService(), capped_request)
-    assert capped.portfolio.cash > Decimal("75000")
+    (position,) = capped.portfolio.positions
+    nominal = position.reference_price * position.target_shares
+    fees_and_slippage = position.estimated_cost + position.estimated_slippage
+    assert nominal == capped.portfolio.capital * Decimal("0.25")
+    assert fees_and_slippage > 0
+    assert position.target_amount == nominal + fees_and_slippage
+    assert capped.portfolio.cash == capped.portfolio.capital - nominal - fees_and_slippage
     monkeypatch.setattr(fulfillment, "_receipt", lambda *_: capped)
     capped_result = fulfillment.assess(capped_request, coverage, at=NOW)
     assert capped_result and not capped_result.satisfied
@@ -282,11 +288,8 @@ def test_three_actionable_names_still_require_a_formal_full_market_universe(
     monkeypatch.setattr(fulfillment, "_receipt", lambda *_: receipt)
     # The full-investment receipt already priced every additional unit of its basket.
     # A remainder must not force deep research of an otherwise screened market.
-    legacy_positions = tuple(p.model_copy(update={
-        "sizing": p.sizing.model_copy(update={"allocation_mode": None}),
-    }) for p in receipt.portfolio.positions if p.sizing is not None)
     legacy = receipt.model_copy(update={
-        "portfolio": receipt.portfolio.model_copy(update={"positions": legacy_positions}),
+        "portfolio": receipt.portfolio.model_copy(update={"allocation_audit": {}}),
     })
     monkeypatch.setattr(fulfillment, "_receipt", lambda *_: legacy)
     legacy_residual = fulfillment.assess(request, coverage, at=NOW)
@@ -361,6 +364,10 @@ def test_at_most_four_preserves_full_budget_without_requiring_four_names(
     receipt = _build_receipt(FullResearchRecommendationService(), request, candidate_count=2)
     assert receipt.portfolio.capital == Decimal("80000")
     assert len(receipt.portfolio.positions) == 2
+    assert receipt.portfolio.allocation_audit["selected_index"] is not None
+    assert all(p.sizing and p.sizing.budget_before_rounding == p.target_amount
+               for p in receipt.portfolio.positions)
+    assert receipt.portfolio.cash > 0
     if total_cap == "0.5":
         assert receipt.portfolio.cash >= Decimal("40000")
     service = RecommendationFulfillmentService(cast(Any, None), cast(Any, None))
@@ -581,3 +588,152 @@ def test_fulfillment_distinguishes_universe_recovery_from_more_candidates(monkey
     first_page.remaining_market_candidate_count = 2
     gap_page = fulfillment.assess(request, coverage, at=NOW)
     assert gap_page and gap_page.state is RecommendationFulfillmentState.GENERATE_NEXT_SEED_BATCH
+
+
+@pytest.mark.parametrize("damage", ["fabricated-index", "legal-increase", "different-principal"])
+def test_audit_cannot_publish_an_unverified_allocation_even_after_seed_exhaustion(
+    monkeypatch, damage: str,
+) -> None:
+    from copy import deepcopy
+
+    from astock.portfolio.selection import evaluate_frozen_selection
+
+    request = _request(
+        "请推荐至多4个标的，本金8万元", request_id="invalid-deployment",
+        intent="FULL_RESEARCH_RECOMMENDATION",
+    )
+    producer = FullResearchRecommendationService()
+    receipt = _build_receipt(producer, request, candidate_count=2)
+    portfolio = receipt.portfolio
+    audit = deepcopy(portfolio.allocation_audit)
+    if damage == "different-principal":
+        smaller_request = _request(
+            "请推荐至多4个标的，本金4万元", request_id="smaller-valid-portfolio",
+            intent="FULL_RESEARCH_RECOMMENDATION",
+        )
+        smaller = _build_receipt(producer, smaller_request, candidate_count=2)
+        assert receipt.request_contract.portfolio_assumptions.capital_rmb == Decimal("80000")
+        assert smaller.request_contract.portfolio_assumptions.capital_rmb == Decimal("40000")
+        assert producer._verify_full_investment_allocation(smaller, require_current=True)
+        portfolio = smaller.portfolio
+        audit = deepcopy(portfolio.allocation_audit)
+        assert Decimal(str(audit["capital"])) == portfolio.capital == Decimal("40000")
+    elif damage == "fabricated-index":
+        audit["selected_index"] = len(audit["alternatives"])
+    else:
+        assets = producer._verify_full_investment_allocation(receipt, require_current=True)
+        first, *rest = portfolio.positions
+        assert first.sizing is not None
+        quantities = {position.instrument_id: position.target_shares for position in (first, *rest)}
+        quantities[first.instrument_id] -= first.sizing.research_lot
+        less = evaluate_frozen_selection(
+            assets, quantities, capital=portfolio.capital, max_count=int(audit["max_count"]),
+            min_count=int(audit["min_count"]), max_total=Decimal(str(audit["max_total"])),
+            max_single=Decimal(str(audit["max_single"])),
+            max_industry=Decimal(str(audit["max_industry"])),
+            fee_rate=Decimal(str(audit["cost_rate"])),
+            slippage_rate=Decimal(str(audit["slippage_rate"])),
+        )
+        key = first.instrument_id
+        cost = less.notional[key] + less.fees[key] + less.slippage[key]
+        revised = first.model_copy(update={
+            "target_shares": quantities[key], "target_amount": cost,
+            "target_weight": cost / portfolio.capital, "estimated_cost": less.fees[key],
+            "estimated_slippage": less.slippage[key],
+            "sizing": first.sizing.model_copy(update={"budget_before_rounding": cost}),
+        })
+        audit["alternatives"][audit["selected_index"]] = less.summary()
+        portfolio = type(portfolio).model_validate({
+            **portfolio.model_dump(), "positions": (revised, *rest),
+            "cash": less.cash, "cash_weight": less.cash / portfolio.capital,
+        })
+        assert less.cash > receipt.portfolio.cash
+    forged = receipt.model_copy(update={
+        "portfolio": portfolio.model_copy(update={"allocation_audit": audit}),
+    })
+    assert forged.request_contract == receipt.request_contract
+    with pytest.raises(ValueError, match="legal increase|index|capital"):
+        producer._verify_full_investment_allocation(forged, require_current=True)
+    coverage = _coverage(request, _plan(request))
+    coverage = coverage.model_copy(update={"records": tuple(
+        part.model_copy(update={"status": CapabilityRunStatus.REUSED,
+                                "artifact_ids": (receipt.receipt_id,)})
+        if part.capability_id == "FULL_RESEARCH_GATE" else part for part in coverage.records
+    )})
+    service = RecommendationFulfillmentService(cast(Any, None), cast(Any, None))
+    monkeypatch.setattr(service, "_receipt", lambda *_: forged)
+    monkeypatch.setattr(service, "_seed_reports", lambda *_: (SimpleNamespace(
+        report_id="exhausted", formal_full_market_coverage_allowed=True,
+        screening_denominator_complete=True, excluded_company_ids=(),
+        remaining_market_candidate_count=0, seeds=(),
+    ),))
+    result = service.assess(request, coverage, at=NOW)
+    assert result is not None and not result.satisfied
+    assert result.state is RecommendationFulfillmentState.REFRESH_CURRENT_RESEARCH
+
+
+def test_known_affordable_seed_keeps_unfilled_slots_open_after_cash_rounding(monkeypatch) -> None:
+    from astock.schemas.market import Market
+    from astock.schemas.research_seeds import ResearchSeedOrigin
+    from tests.unit import test_full_research_recommendation as research_fixture
+    from tests.unit.test_candidate_promotion import _seed
+
+    producer = FullResearchRecommendationService()
+    request = _request(
+        "本金8万元，最后挑出不超过4个标的", request_id="priced-residual-seed",
+        intent="FULL_RESEARCH_RECOMMENDATION",
+    )
+    request = type(request).model_validate({
+        **request.model_dump(), "recommendation_count": 4, "recommendation_minimum_count": 0,
+    })
+    original_valuation = research_fixture._valuation
+
+    def high_priced_valuation(code):
+        original = original_valuation(code)
+        return type(original).model_validate({
+            **original.model_dump(), "current_price": original.current_price * 45,
+            "scenarios": tuple(scenario.model_copy(update={
+                "per_share_value": scenario.per_share_value * 45,
+            }) for scenario in original.scenarios),
+        })
+
+    monkeypatch.setattr(research_fixture, "_valuation", high_priced_valuation)
+    receipt = _build_receipt(producer, request, candidate_count=1)
+    (position,) = receipt.portfolio.positions
+    assert (position.reference_price, position.target_shares) == (Decimal("450"), 100)
+    assert position.target_amount == Decimal("45090") and receipt.portfolio.cash == Decimal("34910")
+    assert receipt.portfolio.allocation_audit["selected_index"] is not None
+    coverage = _coverage(request, _plan(request))
+    coverage = coverage.model_copy(update={"records": tuple(
+        part.model_copy(update={"status": CapabilityRunStatus.REUSED,
+                                "artifact_ids": (receipt.receipt_id,)})
+        if part.capability_id == "FULL_RESEARCH_GATE" else part for part in coverage.records
+    )})
+    service = RecommendationFulfillmentService(cast(Any, None), cast(Any, None))
+    monkeypatch.setattr(service, "_receipt", lambda *_: receipt)
+    seed = _seed("600099", origins=[ResearchSeedOrigin.MARKET])
+    page = SimpleNamespace(
+        report_id="formal-next-candidate", formal_full_market_coverage_allowed=True,
+        screening_denominator_complete=True, excluded_company_ids=(),
+        remaining_market_candidate_count=20, seeds=(),
+    )
+    monkeypatch.setattr(service, "_seed_reports", lambda *_: (page,))
+    for price, market, can_afford in (
+        (10.0, Market.XSHG, True), (450.0, Market.XSHG, False),
+        (None, Market.XSHG, None), (10.0, Market.INDEX, None),
+    ):
+        candidate = seed.model_copy(update={"market": market, "current_price": price})
+        page.seeds = (candidate,)
+        priced = producer.priced_seed_affordability(
+            receipt.request_contract, [candidate], available_cash=receipt.portfolio.cash,
+        )
+        assert priced.get(candidate.seed_id) is can_afford
+        result = service.assess(request, coverage, at=NOW)
+        assert result is not None
+        if can_afford:
+            assert not result.satisfied
+            assert result.state is RecommendationFulfillmentState.EXPAND_EXISTING_SEEDS
+            assert result.next_candidate_ids == (candidate.company_id,)
+        else:
+            assert result.satisfied
+            assert result.next_action == "PUBLISH_VERIFIED_RECOMMENDATION"

@@ -1,14 +1,27 @@
 from __future__ import annotations
 
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 
+import pymupdf
 import pytest
 
+from astock.core.hashing import content_hash
 from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore
+from astock.core.validation_fingerprint import validation_fingerprint
+from astock.providers.dialects import load_provider_dialects
 from astock.research.acquisition import CurrentResearchAcquisitionService
 from astock.research.adaptation import AdaptiveEdgeService
+from astock.research.repair_evidence import repair_input_bindings, verified_contract_run
 from astock.schemas import FetchStatus, FinancialPeriodType, SourceSnapshot
 from astock.schemas.adaptation import (
     AdaptiveProposalStatus,
@@ -18,6 +31,7 @@ from astock.schemas.adaptation import (
     ResearchPlannerProposal,
     SchemaRepairProposal,
 )
+from astock.schemas.documents import DownloadedDocument
 from astock.schemas.provider import ProviderHealthStatus
 from astock.schemas.reference_data import Market
 from astock.schemas.research_acquisition import (
@@ -26,6 +40,7 @@ from astock.schemas.research_acquisition import (
     AcquisitionCapability,
 )
 from astock.settings import ProjectPaths
+from scripts.run_local_quality import quality_input_scope
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 NOW = datetime(2026, 8, 13, 8, 0, tzinfo=UTC)
@@ -269,10 +284,47 @@ def test_provider_recovery_validates_only_allowlisted_capability_paths(tmp_path:
     assert "NO_ALLOWLISTED_RECOVERY_PATH" in rejected.rejection_codes
 
 
+def _repair_run(root, proposal):
+    run_id = "20261201T120000Z-01234567"
+    directory = root / ".ai-bridge" / "quality-runs" / run_id
+    directory.mkdir(parents=True)
+    node = proposal.contract_test_ids[0]
+    candidate = content_hash(proposal.model_dump(mode="json"))
+    junit_path = directory / "junit.xml"
+    proposal_path = root / "candidate.json"
+    proposal_path.write_text(proposal.model_dump_json(), encoding="utf-8")
+    child = subprocess.run([
+        sys.executable, "-B", "-m", "pytest", "-p", "no:cacheprovider",
+        "--rootdir", str(root), "--basetemp", str(root / "owned-temp"),
+        "-p", "scripts.repair_contract_pytest", "--repair-proposal", str(proposal_path),
+        "--junitxml", str(junit_path), str(root / node.partition("::")[0]) + "::test_rename",
+    ], cwd=PROJECT_ROOT, env={**os.environ, "ASTOCK_RUNTIME_ROOT": str(root / "runtime")},
+        capture_output=True, check=False, timeout=60)
+    assert child.returncode == 0, child.stdout.decode("utf-8", errors="replace")
+    raw = junit_path.read_bytes()
+    closure = quality_input_scope(root, [node], repair=True)
+    assert closure == {"scope": "FULL_WORKSPACE", "files": None}
+    version = validation_fingerprint(root)
+    receipt = {
+        "run_id": run_id, "status": "COMPLETED", "child_exit_code": 0, "returncode": 0,
+        "failure_reason": None, "owned_worker_reaped": True, "source_tree_stable": True,
+        "repair_candidate_hash": candidate, "junit_sha256": hashlib.sha256(raw).hexdigest(),
+        "source_hash_before": version, "source_hash_after": version,
+        "input_closure_before": closure, "input_closure_after": closure,
+    }
+    result_path = directory / "result.json"
+    result_path.write_text(json.dumps(receipt), "utf-8")
+    return run_id, result_path, junit_path
+
+
 def test_schema_repair_requires_raw_official_and_contract_evidence_before_candidate_admission(
     tmp_path: Path,
 ) -> None:
-    state, objects, service = _runtime(tmp_path)
+    (tmp_path / "runtime").mkdir()
+    state = StateStore(tmp_path / "runtime" / "state.sqlite", PROJECT_ROOT / "migrations")
+    state.migrate()
+    objects = ObjectStore(tmp_path / "runtime" / "objects" / "sha256")
+    service = AdaptiveEdgeService(state, objects, PROJECT_ROOT)
     first = _snapshot(state, objects, "one")
     second = _snapshot(state, objects, "two")
     official = _official_artifact(state, objects)
@@ -289,11 +341,31 @@ def test_schema_repair_requires_raw_official_and_contract_evidence_before_candid
         sample_snapshot_ids=[first.snapshot_id, second.snapshot_id],
         official_evidence_artifact_ids=[official],
         contract_test_ids=[
-            "tests/unit/test_provider_dialects.py::test_unknown_financial_dialect_fails_after_raw_snapshot_is_persisted"
+            "tests/unit/test_provider_contract.py::test_rename"
         ],
     )
 
-    validation = service.validate_schema_repair(proposal)
+    node = proposal.contract_test_ids[0]
+    service.root = tmp_path
+    target = tmp_path / node.split("::")[0]
+    target.parent.mkdir(parents=True)
+    contract = (
+        "import json\n"
+        "def test_rename(repair_contract):\n"
+        "    c = repair_contract\n"
+        "    actual = [c.input_bytes(key) for key in c.proposal.sample_snapshot_ids]\n"
+        "    official = json.loads(c.input_bytes(c.proposal.official_evidence_artifact_ids[0]))\n"
+        "    c.assert_equal(actual, [b'raw-schema-sample:one', b'raw-schema-sample:two'])\n"
+        "    c.assert_equal(official['official'], True)\n"
+        "    mapping = c.proposal.candidate_field_mapping\n"
+        "    c.assert_equal(mapping['TOTAL_ASSET_NEW'], 'total_assets')\n"
+    )
+    target.write_text(contract, encoding="utf-8")
+    run_id, result_path, junit_path = _repair_run(tmp_path, proposal)
+    early = service.validate_schema_repair(proposal)
+    assert early.status is AdaptiveProposalStatus.REJECTED
+    assert not early.verified_contract_test_ids
+    validation = service.validate_schema_repair(proposal, test_run_id=run_id)
 
     assert validation.status is AdaptiveProposalStatus.VALIDATED
     assert validation.formal_fact_write_allowed is False
@@ -311,6 +383,35 @@ def test_schema_repair_requires_raw_official_and_contract_evidence_before_candid
     assert rollback.status is AdaptiveProposalStatus.REJECTED
     assert rollback.restored_active_dialect_version == "sina-finance-report-2026-v1"
     assert rollback.active_runtime_mutation_allowed is False
+    dynamic = tmp_path / "src" / "loaded_parser.py"
+    dynamic.parent.mkdir()
+    dynamic.write_text("changed dynamically loaded source", encoding="utf-8")
+    with pytest.raises(ValueError, match="source version changed"):
+        service.admit_schema_repair(validation.validation_id, explicit_approval=True)
+    dynamic.unlink()
+    inputs = repair_input_bindings(state, objects, proposal)
+    receipt = json.loads(result_path.read_text("utf-8"))
+    narrow = {"scope": "DEPENDENCY_CLOSURE", "files": [node.partition("::")[0]]}
+    for delta in ({"input_closure_before": narrow, "input_closure_after": narrow},
+                  {"status": "TIMED_OUT"}, {"repair_candidate_hash": "0" * 64},
+                  {"child_exit_code": 1}, {"owned_worker_reaped": False}):
+        result_path.write_text(json.dumps(receipt | delta), "utf-8")
+        with pytest.raises(ValueError):
+            verified_contract_run(tmp_path, run_id, proposal, inputs)
+    xml = junit_path.read_bytes()
+    for modified in (
+        xml.replace(b"repair_nodeid", b"missing_nodeid"),
+        xml.replace(b"repair_assertion", b"missing_assertion"),
+        xml.replace(b"</testcase>", b"<skipped/></testcase>"),
+        xml.replace(b"repair_assertion", b"repair_expected_failure"),
+        b"<testsuites/>",
+    ):
+        junit_path.write_bytes(modified)
+        result_path.write_text(json.dumps(receipt | {
+            "junit_sha256": hashlib.sha256(modified).hexdigest(),
+        }), "utf-8")
+        with pytest.raises(ValueError):
+            verified_contract_run(tmp_path, run_id, proposal, inputs)
 
 
 def test_schema_repair_rejects_unknown_mapping_bad_official_type_and_missing_contract(
@@ -345,3 +446,39 @@ def test_schema_repair_rejects_unknown_mapping_bad_official_type_and_missing_con
     assert f"NON_OFFICIAL_ARTIFACT_TYPE:{fake_official}" in validation.rejection_codes
     assert "OFFICIAL_CROSS_CHECK_REQUIRED" in validation.rejection_codes
     assert any(code.startswith("CONTRACT_TEST_NOT_FOUND:") for code in validation.rejection_codes)
+
+
+def test_recorded_sina_balance_and_cash_flow_repair_contract(request: pytest.FixtureRequest):
+    """Compare candidate-decoded statement values with the independent recorded CNINFO PDF."""
+    if not request.config.getoption("--repair-proposal", default=None):
+        pytest.skip("requires an owned run with an explicit schema repair proposal")
+    contract = request.getfixturevalue("repair_contract")
+    proposal = contract.proposal
+    dialects = load_provider_dialects(PROJECT_ROOT / "configs/provider_dialects.yaml")
+    base = dialects[proposal.provider_id]
+    dialect = replace(base, response_paths=proposal.candidate_response_paths)
+    official_id, = proposal.official_evidence_artifact_ids
+    official = DownloadedDocument.model_validate_json(contract.input_bytes(official_id))
+    contract.assert_equal(official.document.company_ids, ["000001"])
+    contract.assert_equal(official.document.disclosure_id, "TEST-2025-ANNUAL-CORRECTION")
+    with pymupdf.open(stream=contract.objects.get_bytes(official.snapshot.object_sha256)) as pdf:
+        text = "\n".join(str(page.get_text()) for page in pdf)
+    contract.assert_equal("单位：万元" in text, True)
+    contract.assert_equal(proposal.candidate_native_monetary_unit, "TEN_THOUSAND_CNY")
+    labels = {"total_assets": "资产总计", "net_cash_operating": "经营活动产生的现金流量净额"}
+    actual = {}
+    for sample_id in proposal.sample_snapshot_ids:
+        rows = dialect.value_at(json.loads(contract.input_bytes(sample_id)), "rows")
+        assert isinstance(rows, list)
+        row, = rows
+        contract.assert_equal((row["symbol"], row["report_date"]), ("000001", "2025-12-31"))
+        contract.assert_equal((row["currency"], row["statement_scope"]), ("CNY", "CONSOLIDATED"))
+        for field, canonical in proposal.candidate_field_mapping.items():
+            if field in row:
+                actual[canonical] = Decimal(row[field])
+    expected = {}
+    for canonical, label in labels.items():
+        matched = re.search(r"(?m)^" + re.escape(label) + r"\s+([\d,.]+)", text)
+        assert matched is not None
+        expected[canonical] = Decimal(matched[1].replace(",", ""))
+    contract.assert_equal(actual, expected)

@@ -832,7 +832,7 @@ class PortfolioComplementCandidate(AStockModel):
     name: str = Field(min_length=1)
     prefilter_score: float = Field(ge=0, le=1)
     portfolio_correlation: float = Field(ge=-1, le=1)
-    beta_to_benchmark: float
+    beta_to_benchmark: float | None
     annualized_volatility: float = Field(ge=0)
     market_liquidity_score: float | None = Field(default=None, ge=0, le=1)
     research_priority_score: float = Field(ge=0, le=1)
@@ -920,8 +920,8 @@ class PortfolioVariantMetrics(AStockModel):
     weights: dict[str, float]
     cash_weight: float = Field(ge=0, le=1)
     annualized_volatility: float = Field(ge=0)
-    beta_to_benchmark: float
-    max_drawdown: float = Field(ge=0, le=1)
+    beta_to_benchmark: float | None
+    max_drawdown: float | None = Field(ge=0, le=1)
     historical_cvar_95: float = Field(ge=0)
     concentration_hhi: float = Field(ge=0, le=1)
     max_abs_pair_correlation: float = Field(ge=0, le=1)

@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from decimal import Decimal
 from enum import StrEnum
+from typing import TYPE_CHECKING
 
 from astock.core.artifact_reading import ArtifactReadError, decode_registered_artifact
 from astock.core.object_store import ObjectStore
@@ -18,6 +19,9 @@ from astock.investor_orchestration.models import (
 )
 from astock.schemas.full_research import RecommendationResearchReceipt
 from astock.schemas.research_seeds import ResearchSeedReport
+
+if TYPE_CHECKING:
+    from astock.portfolio.selection import SelectionAsset
 
 
 class RecommendationFulfillmentState(StrEnum):
@@ -157,8 +161,13 @@ class RecommendationFulfillmentService:
         )
         try:
             contract_matches = mandate.matches_request_contract(request, receipt.request_contract)
-        except ValueError:
+            assets = (
+                mandate._verify_full_investment_allocation(receipt, require_current=True)
+                if contract_matches and receipt.portfolio.allocation_audit else None
+            )
+        except (ValueError, TypeError, KeyError, ArithmeticError):
             contract_matches = False
+            assets = None
         if not contract_matches:
             return RecommendationFulfillmentAssessment(
                 **base, state=RecommendationFulfillmentState.REFRESH_CURRENT_RESEARCH,
@@ -210,13 +219,12 @@ class RecommendationFulfillmentService:
             seed for report in seed_reports for seed in report.seeds
             if seed.company_id not in researched_company_ids
         ]
-        excluded: set[str] = set()
-        if remaining:
-            excluded = FullResearchRecommendationService().unaffordable_seeds(
-                receipt.request_contract, remaining,
-                available_cash=investable_cash if actionable and unused_slots else None,
-            )
-            remaining = [seed for seed in remaining if seed.seed_id not in excluded]
+        affordability = mandate.priced_seed_affordability(
+            receipt.request_contract, remaining,
+            available_cash=investable_cash if actionable and unused_slots else None,
+        )
+        excluded = {key for key, affordable in affordability.items() if not affordable}
+        remaining = [seed for seed in remaining if seed.seed_id not in excluded]
         ranked_seeds = sorted(
             remaining, key=lambda item: (-item.research_priority_score, item.company_id)
         )
@@ -264,17 +272,8 @@ class RecommendationFulfillmentService:
                 satisfied=False, next_action="REBUILD_CURRENT_RECOMMENDATION_RECEIPT",
             )
         supplied = bool(actionable) and len(actionable) >= minimum
-        # Sealing verifies each frozen budget against the allocator. At least one
-        # funded name must have tried all remaining cash: an explicit name/industry
-        # cap alone cannot turn still-investable cash into a technical remainder.
-        deployed = bool(actionable) and set(actionable) == {
-            position.instrument_id for position in receipt.portfolio.positions
-        } and all(position.sizing is not None
-                  and position.sizing.allocation_mode == "FULL_INVESTMENT"
-                  for position in receipt.portfolio.positions) and any(
-            position.sizing is not None and position.sizing.budget_before_rounding >= (
-                position.target_amount + investable_cash
-            ) for position in receipt.portfolio.positions
+        deployed = self._fully_deployed(receipt, actionable, investable_cash, assets) and not (
+            assets is not None and any(affordability.values())
         )
         if supplied and unused_slots and investable_cash > 0 and not deployed:
             supplied = not next_candidates and not more_pages and screening_complete
@@ -328,6 +327,37 @@ class RecommendationFulfillmentService:
             satisfied=False,
             next_action=action,
         )
+
+    @staticmethod
+    def _fully_deployed(
+        receipt: RecommendationResearchReceipt, actionable: tuple[str, ...],
+        investable_cash: Decimal, assets: tuple[SelectionAsset, ...] | None,
+    ) -> bool:
+        funded = {position.instrument_id: position for position in receipt.portfolio.positions}
+        if not funded or set(actionable) != set(funded):
+            return False
+        if assets is None:
+            return all(
+                p.sizing is not None and p.sizing.allocation_mode == "FULL_INVESTMENT"
+                for p in funded.values()
+            ) and any(
+                p.sizing is not None
+                and p.sizing.budget_before_rounding >= p.target_amount + investable_cash
+                for p in funded.values()
+            )
+        # A constrained maximal basket can still leave room for a newly researched name.
+        # Isolate cash affordability from exposure caps using the verified declaration/fee inputs.
+        audit = receipt.portfolio.allocation_audit
+        fee = Decimal(str(audit["cost_rate"]))
+        slip = Decimal(str(audit["slippage_rate"]))
+        for asset in assets:
+            position = funded.get(asset.instrument_id)
+            shares = position.target_shares if position else 0
+            spent = position.target_amount if position else Decimal(0)
+            increased = asset.next_quantity(shares)
+            if sum(asset.cost(increased, fee, slip)) - spent <= investable_cash:
+                return False
+        return True
 
     @staticmethod
     def _targets(request: InvestorRequestEnvelope) -> tuple[int, int] | None:

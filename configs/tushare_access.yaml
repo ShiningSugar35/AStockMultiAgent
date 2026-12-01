@@ -123,3 +123,24 @@ endpoints:
     permission_status: UNVERIFIED
     quota_basis: OFFICIAL_DOCUMENT
     documentation_url: 'https://tushare.pro/document/2?doc_id=228'
+
+  index_basic:
+    enabled: true
+    capability: index.identity
+    minimum_points: 2000
+    requests_per_minute: 50
+    requests_per_day: 100000
+    cache_ttl_seconds: 86400
+    permission_status: UNVERIFIED
+    quota_basis: LOCAL_CONSERVATIVE_LIMIT
+    documentation_url: 'https://tushare.pro/document/2?doc_id=94'
+  index_daily:
+    enabled: true
+    capability: index.daily
+    minimum_points: 2000
+    requests_per_minute: 50
+    requests_per_day: 100000
+    cache_ttl_seconds: 900
+    permission_status: UNVERIFIED
+    quota_basis: LOCAL_CONSERVATIVE_LIMIT
+    documentation_url: 'https://tushare.pro/document/2?doc_id=95'

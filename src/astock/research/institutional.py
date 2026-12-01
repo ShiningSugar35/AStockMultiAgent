@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections import defaultdict, deque
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
@@ -75,6 +76,9 @@ from astock.schemas.institutional_research import (
     InstitutionalDecisionContextBuildRequest,
     InstitutionalResearchFinalizeRequest,
     MarketImpliedExpectation,
+    MarketPriceAnchor,
+    PricePressureAnchor,
+    PricePressureInputs,
     SampledExpectationComparison,
     SourceEpistemicMetadata,
     TaxonomyStatus,
@@ -85,6 +89,7 @@ from astock.schemas.institutional_research import (
     ValuationSensitivityPoint,
 )
 from astock.schemas.research import FrozenEvidencePack
+from astock.schemas.research_production import CatalystRecordRequest
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -674,6 +679,14 @@ class InstitutionalResearchService:
             )
         return event
 
+    def build_price_pressure(
+        self, inputs: PricePressureInputs, quote: MarketPriceAnchor, as_of: datetime,
+    ) -> PricePressureAnchor:
+        """Recalculate the analyst's conditional stress using registered, versioned observations."""
+        from astock.research.price_pressure import calculate_price_pressure
+
+        return calculate_price_pressure(self.state, self.objects, inputs, quote, as_of)
+
     def build_valuation(self, request: ValuationBuildRequest) -> ValuationPack:
         forecast, forecast_hash = self._load(
             request.forecast_pack_artifact_id,
@@ -1120,6 +1133,51 @@ class InstitutionalResearchService:
         )
         return context
 
+
+    def revise_thesis_catalysts(
+        self, context_artifact_id: str, catalysts: tuple[CatalystRecordRequest, ...],
+        *, as_of: datetime,
+    ) -> InstitutionalDecisionContext:
+        """Freeze monitoring instructions on an existing quantitative or qualitative thesis."""
+        original, digest = self._load(
+            context_artifact_id, "InstitutionalDecisionContext", InstitutionalDecisionContext,
+        )
+        if as_of < original.as_of or not catalysts:
+            raise ValueError("thesis revision needs observed conditions and a current cutoff")
+        hashes = {digest, *original.source_object_hashes}
+        sources = {context_artifact_id, *original.source_artifact_ids}
+        for condition in catalysts:
+            if condition.company_id != original.company_id or not condition.source_artifact_ids:
+                raise ValueError("thesis condition requires same-company registered evidence")
+            bindings = set()
+            for identifier in condition.source_artifact_ids:
+                record = self.state.artifact_record(identifier)
+                if record is None:
+                    raise ValueError("thesis condition source is unavailable")
+                object_hash = str(record["object_hash"])
+                data = json.loads(self.objects.get_bytes(object_hash))
+                company = data.get("company_id") or data.get("instrument_id")
+                if str(company).split(":")[-1] != original.company_id.split(":")[-1]:
+                    raise ValueError("thesis condition source belongs to another company")
+                bindings.add(object_hash)
+            if bindings != set(condition.source_object_hashes):
+                raise ValueError("thesis condition source version mismatch")
+            sources.update(condition.source_artifact_ids)
+            hashes.update(bindings)
+        draft = original.draft.model_copy(update={"thesis_catalysts": catalysts})
+        identity = content_hash({"parent": digest, "draft": draft, "as_of": as_of})
+        context = InstitutionalDecisionContext.model_validate({
+            **original.model_dump(), "context_id": f"institutional-context:{identity}",
+            "draft": draft, "source_artifact_ids": sorted(sources),
+            "source_object_hashes": sorted(hashes), "as_of": as_of, "created_at": as_of,
+        })
+        self._persist(
+            context, artifact_type="InstitutionalDecisionContext",
+            artifact_id=f"InstitutionalDecisionContext:{context.context_id}",
+            input_hashes=sorted(hashes), checkpoint_scope="institutional-decision-context",
+            checkpoint_key=context.company_id, checkpoint_status="READY",
+        )
+        return context
 
     def _sampled_expectations(
         self, request: InstitutionalDecisionContextBuildRequest,
@@ -2004,7 +2062,8 @@ class InstitutionalResearchService:
             for growth_shift in (Decimal("-0.005"), Decimal("0"), Decimal("0.005")):
                 rate = base_assumption.discount_rate + rate_shift
                 growth = base_assumption.terminal_growth + growth_shift
-                if rate <= 0 or rate <= growth:
+                if (rate <= 0 or rate <= growth or (base_assumption.terminal_roic is not None
+                        and growth > base_assumption.terminal_roic)):
                     continue
                 changed = base_assumption.model_copy(
                     update={"discount_rate": rate, "terminal_growth": growth}

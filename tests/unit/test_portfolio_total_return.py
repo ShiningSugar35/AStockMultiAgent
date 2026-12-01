@@ -96,3 +96,15 @@ def test_unverified_action_is_never_applied() -> None:
     series = build_total_return_research_series(raw, [action], as_of=as_of)
     assert series.closes_by_date == raw
     assert series.warning_codes == ("UNVERIFIED_CORPORATE_ACTION_NOT_APPLIED",)
+
+
+def test_repeated_verified_dividend_does_not_credit_cash_twice() -> None:
+    as_of = datetime(2026, 6, 30, 8, tzinfo=UTC)
+    action = _action(ex_date=date(2026, 6, 2), available_at=as_of,
+                     terms={"dividCashPsBeforeTax": "10"})
+    recapture = action.model_copy(update={"observation_id": "f" * 64})
+    series = build_total_return_research_series(
+        {"2026-06-01": 100., "2026-06-02": 90.}, [action, recapture], as_of=as_of,
+    )
+    assert series.closes_by_date["2026-06-02"] == 100
+    assert len(series.applied_action_ids) == 1

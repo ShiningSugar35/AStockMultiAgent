@@ -38,8 +38,25 @@ class TradeLeg:
         return max(statutory, _round_fee(Decimal(gross) * Decimal(str(self.estimated_rate))))
 
 
+@dataclass(frozen=True)
+class BuyLimits:
+    """Cash-funded purchase bounds without requiring a return-history matrix."""
+
+    current_weights: tuple[float, ...]
+    groups: tuple[tuple[str, ...], ...]
+    group_caps: dict[str, float]
+    target_exposure: float
+    max_single: float
+    min_cash: float = 0.0
+    max_turnover: float | None = None
+
+    def bounds(self) -> tuple[np.ndarray, np.ndarray]:
+        size = len(self.current_weights)
+        return np.zeros(size), np.full(size, self.max_single)
+
+
 def solve_discrete(
-    legs: list[TradeLeg], context: AllocationContext, fees: ReplayFeeSchedule,
+    legs: list[TradeLeg], context: AllocationContext | BuyLimits, fees: ReplayFeeSchedule | None,
     nav: int, cash: int, *, time_limit: float, node_limit: int, relative_gap: float,
 ) -> tuple[DiscreteSolverComparison, dict[str, int] | None]:
     start = perf_counter()
@@ -120,14 +137,13 @@ def solve_discrete(
             group_rows[group][i] = signed_weight
             held_by_group[group] += held
         if leg.sign:
-            tax = fees.stamp_tax_sell_rate if leg.sign < 0 else Decimal(0)
-            charges = float(tax + fees.transfer_fee_rate)
-            minimum = fees.minimum_commission_fen if fees.commission_rate else 0
-            for rate, fixed in (
-                (leg.estimated_rate, 0),
-                (charges+float(fees.commission_rate), 0),
-                (charges, minimum),
-            ):
+            fee_lines = [(leg.estimated_rate, 0)]
+            if fees is not None:
+                tax = fees.stamp_tax_sell_rate if leg.sign < 0 else Decimal(0)
+                charges = float(tax + fees.transfer_fee_rate)
+                minimum = fees.minimum_commission_fen if fees.commission_rate else 0
+                fee_lines.extend(((charges + float(fees.commission_rate), 0), (charges, minimum)))
+            for rate, fixed in fee_lines:
                 fee = row()
                 fee[i], fee[2*n+i] = leg.price*rate, -1
                 constraint(fee, high=-fixed)

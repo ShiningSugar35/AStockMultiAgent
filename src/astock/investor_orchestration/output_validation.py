@@ -31,8 +31,14 @@ from astock.investor_orchestration.models import (
 from astock.investor_orchestration.store import InvestorOrchestrationStore
 from astock.investor_orchestration.utils import content_hash, utc_now
 from astock.research.institutional import require_active_institutional_inputs
+from astock.research.price_pressure import calculate_price_pressure
 from astock.research.validation_cache import ResearchValidationCache
-from astock.schemas.full_research import RecommendationResearchReceipt
+from astock.schemas.full_research import (
+    RecommendationResearchReceipt,
+    RecommendationValuationSnapshot,
+)
+from astock.schemas.institutional_research import PricePressureInputs, ValuationPack
+from astock.schemas.research_team import FullResearchInputReadinessReport, ResearchRoleOutput
 
 _SCHEMA_MODULES = {
     "MarketPriceAnchor": "astock.schemas.institutional_research",
@@ -111,6 +117,7 @@ class RegisteredOutputVerifier:
                     "domain_contract_audit": inspect.getsource(DomainContractAudit),
                     "research_evidence_clock": inspect.getsource(uses_current_research_evidence),
                     "artifact_reading": inspect.getsource(artifact_reading),
+                    "price_pressure": inspect.getsource(calculate_price_pressure),
                 }
             )
         except (OSError, TypeError):
@@ -144,6 +151,13 @@ class RegisteredOutputVerifier:
         if self._verify_local(node.capability_id, artifact_ids, request, preflight):
             return
         model = output_model(node.output_schema)
+        # These immutable outputs certify the currently active role checkpoints.
+        if model in (ResearchRoleOutput, FullResearchInputReadinessReport):
+            for artifact_id in artifact_ids:
+                self._verify_registered_artifact(
+                    node=node, artifact_id=artifact_id, model=model, request=request,
+                )
+            return
         policy_hash = content_hash(node.model_dump(mode="json"))
         current = uses_current_research_evidence(request, node.capability_id)
         identity_scope = content_hash(
@@ -211,7 +225,7 @@ class RegisteredOutputVerifier:
             else request.analysis_as_of
         )
         self._check_output_time(output, payload, cutoff, node.freshness_seconds)
-        self._verify_linked_hashes(payload)
+        self._verify_model_lineage(output)
         if payload.get("request_id") not in (None, request.request_id):
             raise ValueError("output belongs to another request")
         if request.account_id is not None and payload.get("account_id") not in (
@@ -283,6 +297,81 @@ class RegisteredOutputVerifier:
         if record is None or record["object_hash"] != digest:
             raise ValueError("artifact lineage does not match the canonical registry")
         self.objects.get_bytes(digest)
+
+    def _verify_model_lineage(self, output: BaseModel) -> None:
+        if isinstance(output, RecommendationResearchReceipt):
+            self._verify_receipt_price_anchors(output)
+            for valuation in output.valuations:
+                self._verify_model_lineage(valuation)
+            self._verify_linked_hashes(output.model_dump(mode="json", exclude={"valuations"}))
+        elif isinstance(output, (ValuationPack, RecommendationValuationSnapshot)) and (
+            output.pressure_anchors
+        ):
+            self._verify_valuation_lineage(output)
+        else:
+            self._verify_linked_hashes(output.model_dump(mode="json"))
+
+    def _verify_receipt_price_anchors(self, receipt: RecommendationResearchReceipt) -> None:
+        required = {
+            tuple(anchor.anchor_id for anchor in valuation.pressure_anchors)
+            for valuation in receipt.valuations if valuation.pressure_anchors
+        }
+        if not required:
+            return
+        for artifact_id, digest in receipt.input_artifact_hashes.items():
+            record = self.state.artifact_record(artifact_id)
+            if record is None or record["type"] != "ValuationPack":
+                continue
+            if record["object_hash"] != digest:
+                raise ValueError("sealed valuation input differs from the registered object")
+            pack = self.load(artifact_id, ValuationPack)
+            if pack.pressure_anchors:
+                self._replay_valuation_pressure(pack)
+                required.discard(tuple(anchor.anchor_id for anchor in pack.pressure_anchors))
+        if required:
+            raise ValueError("projected price anchors differ from the sealed valuation inputs")
+
+    def _replay_valuation_pressure(self, valuation: ValuationPack) -> None:
+        quote = valuation.market_price_anchor
+        if quote is None:
+            raise ValueError("price pressure is missing its frozen market quote")
+        fields = set(PricePressureInputs.model_fields)
+        inputs = tuple(
+            PricePressureInputs.model_validate(anchor.model_dump(include=fields))
+            for anchor in valuation.pressure_anchors
+        )
+        if valuation.pressure_inputs and valuation.pressure_inputs != inputs:
+            raise ValueError("price pressure inputs differ from their frozen anchors")
+        for item, anchor in zip(inputs, valuation.pressure_anchors, strict=True):
+            calculated = calculate_price_pressure(
+                self.state, self.objects, item, quote, valuation.as_of,
+            )
+            if calculated != anchor:
+                raise ValueError("price pressure differs from registered calculation inputs")
+
+    def _verify_valuation_lineage(
+        self, valuation: ValuationPack | RecommendationValuationSnapshot,
+    ) -> None:
+        # These two contracts bind IDs to hashes in the same order, including the quote.
+        sources = dict(zip(
+            valuation.source_artifact_ids, valuation.source_object_hashes, strict=True,
+        ))
+        if len(sources) != len(valuation.source_artifact_ids):
+            raise ValueError("duplicate source identifier in valuation lineage")
+        if isinstance(valuation, ValuationPack):
+            self._replay_valuation_pressure(valuation)
+        for anchor in valuation.pressure_anchors:
+            if anchor.quote_source_object_hash not in sources.values() or (
+                not anchor.source_bindings.items() <= sources.items()
+            ):
+                raise ValueError("price pressure inputs or quote differ from valuation lineage")
+        for artifact_id, digest in sources.items():
+            self._verify_reference(artifact_id, digest)
+        self._verify_linked_hashes(valuation.model_dump(
+            mode="json",
+            exclude={"pressure_inputs", "pressure_anchors", "source_artifact_ids",
+                     "source_object_hashes"},
+        ))
 
     def _verify_linked_hashes(self, payload: dict[str, Any]) -> None:
         for part in self._payload_mappings(payload):

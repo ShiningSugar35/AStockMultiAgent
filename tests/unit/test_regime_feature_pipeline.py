@@ -232,7 +232,9 @@ def test_old_period_revision_does_not_replace_the_latest_period(environment: Any
 
 def test_nested_policy_mutation_is_rejected(environment: Any) -> None:
     service = builder(environment)
-    service.policy.series[0].identity["series_key"] = "mutated-after-freeze"
+    series = service.policy.series[0]
+    assert isinstance(series, RegimeSeriesSpec)
+    series.identity["series_key"] = "mutated-after-freeze"
     with pytest.raises(ValueError, match="policy changed"):
         service.build(as_of=BASE, artifact_ids_by_series={})
 

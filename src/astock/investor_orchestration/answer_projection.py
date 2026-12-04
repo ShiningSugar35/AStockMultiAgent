@@ -7,6 +7,7 @@ its request, preflight and coverage, and reject any changed public field.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -31,6 +32,10 @@ from astock.investor_orchestration.models import (
     RequestIntent,
 )
 from astock.investor_orchestration.output_validation import RegisteredOutputVerifier, output_model
+from astock.investor_orchestration.portfolio_presentation import (
+    economic_event_labels,
+    portfolio_report_tables,
+)
 from astock.investor_orchestration.utils import content_hash, utc_now
 from astock.research.capital_privacy import (
     CapitalDisclosureError,
@@ -138,8 +143,6 @@ class _FullResearchPublicIndex:
     rankings: dict[str, Any]
     narratives: dict[str, Any]
     industries: dict[str, Any]
-    financials: dict[str, Any]
-    governance: dict[str, Any]
     challengers: dict[str, Any]
 
 
@@ -160,8 +163,6 @@ def _full_research_index(receipt: RecommendationResearchReceipt) -> _FullResearc
         rankings={item.instrument_id: item for item in receipt.candidate_rankings},
         narratives={item.instrument_id: item for item in receipt.candidate_narratives},
         industries={item.industry_id: item for item in receipt.industries},
-        financials={item.instrument_id: item for item in receipt.financial_quality},
-        governance={item.instrument_id: item for item in receipt.governance},
         challengers={item.instrument_id: item for item in receipt.challengers},
     )
 
@@ -345,7 +346,10 @@ def _position_reasons(index: _FullResearchPublicIndex, position: Any) -> list[st
     industry = index.industries[ranking.industry_id]
     values = [
         f"{_code(instrument)}投资逻辑：{_text(narrative.investment_thesis)}",
-        f"{_code(instrument)}为什么是现在：{_text(narrative.why_now)}；行业处于{_text(industry.cycle_phase)}阶段。",
+        f"{_code(instrument)}为什么是现在：{_text(narrative.why_now)}",
+        f"{_code(instrument)}行业观察："
+        + ("处于行业周期中段" if industry.cycle_phase == "MID_CYCLE"
+           else _text(industry.cycle_phase)),
     ]
     if valuation.qualitative_basis is not None:
         basis = valuation.qualitative_basis
@@ -381,7 +385,6 @@ def _position_reasons(index: _FullResearchPublicIndex, position: Any) -> list[st
         values.append(
             f"{_code(instrument)}入场位置：{entry_text}{score}；该判断只用于建仓节奏。"
         )
-    values.extend(f"{_code(instrument)}催化剂：{_text(value)}" for value in narrative.catalysts)
     return values
 
 
@@ -391,7 +394,10 @@ def _position_risks(index: _FullResearchPublicIndex, position: Any) -> list[str]
     challenger = index.challengers.get(instrument)
     if challenger is None:
         raise ValueError("BUY candidate lacks its independent challenger")
-    values = [f"{_code(instrument)}主要风险：{_text(value)}" for value in narrative.primary_risks]
+    risks = dict.fromkeys(_text(value) for value in narrative.primary_risks)
+    rebuttal = _text(challenger.market_may_be_right_because)
+    risks.pop(rebuttal, None)
+    values = [f"{_code(instrument)}主要风险：{value}" for value in risks]
     downside = (
         f"最大合理下行{_decimal(challenger.maximum_reasonable_downside * 100)}%。"
         if challenger.maximum_reasonable_downside is not None
@@ -401,14 +407,9 @@ def _position_risks(index: _FullResearchPublicIndex, position: Any) -> list[str]
         f"{_code(instrument)}反方：{_text(challenger.market_may_be_right_because)}；{downside}"
     )
     if challenger.qualitative_basis is not None:
-        values.extend(
-            f"{_code(instrument)}定性风险：{_text(risk)}"
-            for risk in challenger.qualitative_basis.risks
-        )
-    if index.financials[instrument].red_flags:
-        values.append(f"{_code(instrument)}存在非否决性的财务质量风险点，需要持续复核。")
-    if index.governance[instrument].red_flags:
-        values.append(f"{_code(instrument)}存在非否决性的治理风险点，需要持续复核。")
+        other_risks = dict.fromkeys(_text(risk) for risk in challenger.qualitative_basis.risks)
+        values.extend(f"{_code(instrument)}主要风险：{risk}" for risk in other_risks
+                      if risk != rebuttal and risk not in risks)
     return values
 
 
@@ -444,9 +445,8 @@ def _claim_citations(
         _verify_citation_excerpt(item, state, objects)
         where = (f"PDF物理页{item.locator.page_number}" if item.locator.page_number
                  else f"段落{item.locator.block_index}")
-        sections = "、".join(item.locator.section_path)
-        if sections:
-            where += f"，{sections}"
+        # Physical page/block already identifies the verified excerpt. OCR-derived section
+        # paths can be incomplete headings or unattached figures from an unrelated table.
         citations.append(
             f"{code} {doc.publisher}《{doc.title}》，{doc.published_at.date()}，"
             f"{where} {doc.source_url}"
@@ -479,6 +479,37 @@ def _registered_price_judgments(
     return {code: (judgment, anchors.get(code, set())) for code, judgment in decisions.items()}
 
 
+_DATED_CLOSE = re.compile(r"(?:\d{4}年)?\d{1,2}月\d{1,2}日收盘(?:价)?\s*\d+(?:\.\d+)?元")
+
+
+def _priced_case_reasons(
+    index: _FullResearchPublicIndex,
+    code: str, funded: bool,
+) -> list[str]:
+    narrative = index.narratives[code]
+    ranking = index.rankings[code]
+    label = "未获准入"
+    if funded:
+        label = "配置"
+    elif ranking.eligible:
+        label = "准入后未配置"
+    elif set(ranking.rejection_reasons) == {"COMMITTEE_WATCH"}:
+        label = "观察"
+    reasons = [f"{_code(code)}（{label}）：{_text(narrative.investment_thesis)}"]
+    # Earlier qualitative research sometimes quotes a previous close. Bind that amount
+    # to its explicit historical date; use the pressure anchor for the current quote.
+    basis = index.valuations[code].qualitative_basis
+    prior = _DATED_CLOSE.search(basis.rationale) if basis else None
+    if prior:
+        pressure = next(a for a in index.valuations[code].pressure_anchors
+                        if a.anchor_id == narrative.price_reasoning.anchor_id)
+        reasons.append(
+            f"{_code(code)}旧研究底稿：{prior.group()}；本轮采用"
+            f"{pressure.quote_observed_at:%Y-%m-%d}观察价{_decimal(pressure.quote_price)}元。"
+        )
+    return list(dict.fromkeys(reasons))
+
+
 def narrative_from_receipt(
     receipt: RecommendationResearchReceipt, *, state: StateStore | None = None,
     objects: ObjectStore | None = None,
@@ -506,7 +537,9 @@ def narrative_from_receipt(
         reasoning = narrative.price_reasoning
         if code not in positions and reasoning is None:
             continue
-        if code in positions:
+        if reasoning:
+            reasons.extend(_priced_case_reasons(index, code, code in positions))
+        elif code in positions:
             position = positions[code]
             reasons.append(" ".join(_position_reasons(index, position)))
             risks.append(" ".join(_position_risks(index, position)))
@@ -517,6 +550,16 @@ def narrative_from_receipt(
                 f"{_code(code)}{label}。{_text(narrative.investment_thesis)} "
                 f"{_text(narrative.why_now)}"
             )
+        position = positions.get(code)
+        rule = position.declaration_rule if position else None
+        labels = economic_event_labels(
+            receipt.news_events, valuation=index.valuations[code],
+            issuer_id=rule.instrument_id if rule else None,
+            investment_thesis=narrative.investment_thesis,
+            why_now=narrative.why_now, challenger=index.challengers.get(code),
+            price_reasoning=reasoning,
+        )
+        reasons.extend(f"{_code(code)}论证涉及公告：{label}" for label in labels)
         if reasoning:
             if registered is not None:
                 judgment, anchors = registered.get(code, (None, set()))
@@ -538,10 +581,20 @@ def narrative_from_receipt(
             risks.append(f"{_code(code)}反方：{reasoning.attack.argument} "
                          f"投委会{disposition}：{reasoning.decision_reason}")
             conditions.append(f"{_code(code)}重新评估条件：{reasoning.reconsider_if}")
+            displayed = {_text(reasoning.attack.argument), _text(reasoning.decision_reason)}
+            risks.extend(
+                f"{_code(code)}主要风险：{risk}"
+                for risk in dict.fromkeys(map(_text, narrative.primary_risks))
+                if risk not in displayed
+            )
             if state is not None and objects is not None:
                 cites.extend(_claim_citations(code, reasoning.attack.evidence_ids, state, objects))
-        invalidations = "；".join(map(_text, narrative.thesis_invalidation_conditions))
-        conditions.append(f"{_code(code)}逻辑失效：{invalidations}")
+        invalidations = [
+            value for value in dict.fromkeys(map(_text, narrative.thesis_invalidation_conditions))
+            if reasoning is None or value != _text(reasoning.reconsider_if)
+        ]
+        if invalidations:
+            conditions.append(f"{_code(code)}逻辑失效：{'；'.join(invalidations)}")
         for catalyst in narrative.thesis_catalysts:
             conditions.append(f"{_code(code)}观察{catalyst.catalyst_type}，"
                               f"窗口{catalyst.expected_from.date()}至{catalyst.expected_to.date()}。"
@@ -552,9 +605,6 @@ def narrative_from_receipt(
     if unselected:
         reasons.append("本轮已通过资本准入、组合未选：" + "、".join(map(_code, unselected)) + "。")
     audit = receipt.portfolio.allocation_audit
-    if audit:
-        reasons.append(f"组合在已审查的{audit['subsets_examined']}个标的组合中比较了资金占用、"
-                       f"离散交易数量和权重偏离；合格候选{audit['eligible_count']}家，当前配置{len(selected)}家。")
     # Record the review of the actual role/decision inputs, including the bear's polarity,
     # conditions and the real portfolio selection. Editorial variants never enter this identity.
     reviewed_claims = {
@@ -565,7 +615,10 @@ def narrative_from_receipt(
                    if item.instrument_id in positions or item.pressure_anchors],
         "sources": cites, "selection": audit,
     }
+    tables = portfolio_report_tables(receipt)
+    reviewed_claims["portfolio_tables"] = [table.model_dump(mode="json") for table in tables]
     return ResearchNarrativeBundle(
+        schema_version="research-narrative-bundle-v2", portfolio_tables=tables,
         reviewed_claims_hash=(content_hash(reviewed_claims) if state and objects else None),
         subject="A股组合研究", task_type=ResponseTaskType.FULL_RESEARCH_RECOMMENDATION,
         headline=headline, conclusion_strength=ConclusionStrength.MODERATE,
@@ -604,12 +657,18 @@ def recommendation_brief(receipt: RecommendationResearchReceipt) -> ResearchNarr
     reasons = [
         f"{_code(item.instrument_id)}投资逻辑：{item.investment_thesis}" for item in narratives
     ]
-    weights = [
-        f"{_code(position.instrument_id)}占{_decimal(position.target_weight * 100)}%"
-        for position in receipt.portfolio.positions
-    ]
-    reasons.append("模型配置占本金的比例为" + "、".join(weights)
-                   + f"，余款占{_decimal(receipt.portfolio.cash_weight * 100)}%。")
+    if bundle.portfolio_tables:
+        holdings = [
+            f"{_code(p.instrument_id)} {p.target_shares}股 × {_decimal(p.reference_price)}元"
+            for p in receipt.portfolio.positions
+        ]
+        reasons.append("规划组合为" + "、".join(holdings)
+                       + f"，未配置资金{_decimal(receipt.portfolio.cash)}元。")
+    else:
+        weights = [f"{_code(p.instrument_id)}占{_decimal(p.target_weight * 100)}%"
+                   for p in receipt.portfolio.positions]
+        reasons.append("模型配置占本金的比例为" + "、".join(weights)
+                       + f"，余款占{_decimal(receipt.portfolio.cash_weight * 100)}%。")
     reasons.extend(_unfunded_outcomes(receipt, funded))
     if receipt.publication.status == "CONDITIONAL_ONLY":
         reasons.append("模型组合仅供条件性配置，需先核实有效报价再确定交易参数。")
@@ -617,12 +676,13 @@ def recommendation_brief(receipt: RecommendationResearchReceipt) -> ResearchNarr
     risk_starts = tuple(
         f"{_code(item.instrument_id)}反方：{item.price_reasoning.attack.argument}"
         for item in narratives if item.price_reasoning is not None
-    )
+    ) + tuple(code + "主要风险：" for code in codes)
     condition_starts = tuple(
-        code + label for code in codes for label in ("重新评估条件：", "观察")
+        code + label for code in codes for label in ("重新评估条件：", "逻辑失效：", "观察")
     )
     return bundle.model_copy(update={
         "reasons": reasons,
+        "portfolio_tables": (),
         "valuation_or_odds": [text for text in bundle.valuation_or_odds
                               if text.startswith(price_starts)],
         "risks": [text for text in bundle.risks if text.startswith(risk_starts)],

@@ -4,6 +4,14 @@
 
 R-03 为现有运行时补充有界存储治理和业务 SLO 视图，不建立第二套对象存储、监控数据库或调度器。事实对象、SourceSnapshot、Evidence、报告 manifest、用户状态和账本继续由既有 StateStore/ObjectStore/Artifact Registry 管理。2026-09-24 起，生命周期同时治理测试/Agent 执行现场，解决 `.ai-bridge/quality-runs`、`runtime/longrun`、`runtime/worktrees` 等目录无界增长的问题。
 
+## 开发工作区目录契约
+
+`configs/workspace_layout_v1.yaml` 是唯一精确名称/类型策略；`scripts/workspace_layout.py` 只读枚举根及 `runtime` 一级元数据（每类4096条、含目录和点号、不以 Git tracked/ignored 状态筛选），不读取业务文件内容或跟随已发现的 symlink/junction/reparse。`run_local_quality.py` 在现有命令前后各盘点一次；首个完整盘点在 `.ai-bridge/workspace-layout-baseline-v1.json` 原子冻结名称与类型，后续不自动扩展。现行 `runtime/state.sqlite` 及其正常 sidecar、现役 data/reports/manifest/控制目录和具名工具目录保留，未来迁移必须另验，不双写。
+
+现有违例 `WARN_LEGACY` 不阻断正常命令；已确认新增或类型变更 `FAIL`，扫描或基线读取不完整 `UNVERIFIED`，两者只影响当前质量验收、不提前中断已启动的子命令或覆盖真实失败/取消/超时。回执区分本次命令前已存在的跨调用新增与本次前后新增，不将时间差分当成writer归属；冻结基线不是自动白名单，不能据此删除任何文件。保留全部有界元数据于既有 result.json，传输仅摘要。实际目录扫描为两次观测，不是文件系统原子快照；无法检测同名同类型的所有内容替换或任意外部写入，不是沙箱或生产投研门。
+
+现有 `check_repository.py` 的 staged/merge-base 入口复用同一策略，从目标 Git 版本读取政策，以树/index 路径及mode差分捕获 checkout 前已存在的新增违规（含类型改变）；旧违规未扩大不阻断。原私有路径/凭据/blob及复杂度检查仍独立守各自不变量，不重复物理扫描。现有 CI 与 pre-commit 原位消费，不新增工作流/调度器。质量输入闭包含守卫代码和配置。`.scratchpad` 与 `.ai-bridge` 现有自管/宿主输出继续沿既有回收；项目生产者向 cache/runs 的后续收束和历史违例有据处置仍为在途任务。
+
 ## 两条生命周期通道
 
 ### 正式事实通道
@@ -12,7 +20,9 @@ R-03 为现有运行时补充有界存储治理和业务 SLO 视图，不建立�
 
 `storage-lifecycle-audit` 从 SQLite 读取同一个 plan 并重新校验内容哈希。路径越界或“已引用但标记删除”属于阻断缺陷；达到 scan limit 只记录 `SCAN_TRUNCATED`，允许后续以有界批次继续推进。
 
-`storage-lifecycle-run --confirm` 才删除 ObjectStore orphan、runtime/tmp、report staging/output、日志备份等文件级候选。执行前再次读取实时引用，并检查路径、文件大小和 mtime；对象后来被引用、报告后来被发布、staging 恢复为活动状态、文件被改写、文件已消失或 Windows 锁定都会跳过。
+正式文件扫描按根内相对路径的目录分量顺序遍历，`scan_limit` 限制每类每批新访问的条目数（文件和目录，外加必要的祖先检查和一项探路），不把大量空目录视为免费工作。`file_scan_progress.next_after` 非空时可用 `storage-lifecycle-plan --continue-from <plan_id>` 读取已保存的精确计划并生成后续批次，仅恢复尚未扫完的文件类别，不把前一页的树候选重复纳入删除集合。游标与不完整类别参与计划内容身份；无进度字段的旧计划身份保持兼容。游标文件被删除不影响续扫，已越过的子树不会重新下降；同一宽目录仍可能需要枚举名称以取得有序子集，非硬墙钟保证。权限/重定向/读取异常保留 `incomplete_categories`，即使没有剩余游标也不称完整覆盖。续扫不是冻结文件系统快照，新写入游标之前的条目在下一次新扫描处理；所有候选仍逐批按原安全规则确认与复核。水位保留原有独立有界测量口径，不从分页候选反推总量。自动整树回收不改变。
+
+`storage-lifecycle-run --confirm` 才删除 ObjectStore orphan、runtime/tmp、report staging/output、日志备份等文件级候选。执行前再次读取实时引用，并检查路径、文件大小和 mtime；对象后来被引用、报告后来被发布、staging 恢复为活动状态、文件被改写、文件已消失或 Windows 锁定都会跳过。对象引用集合的跨表扫描在同一个有界 SQLite 读事务内完成，扫描结束释放读事务和连接，不持写锁，避免扫描期间跨表迁移的有效引用被遗漏；正式对象候选要求精确符合 ObjectStore 的 SHA-256 分片路径；确认删除时流式复算内容哈希并复核普通文件身份及重定向，错分片、内容不符或无法读取的对象保护，独立合规候选照常处理。伪造可删除错路径计划仍按原 audit 拒绝。校验仅在显式对象回收触发，不进入正常投研路径，不新增状态表或全局门。扫描后新增引用、put 至 register 的原子认领以及最后身份检查与 unlink 之间的竞争仍需另行解决。
 
 ### Ephemeral 自动通道
 
@@ -27,7 +37,7 @@ R-03 为现有运行时补充有界存储治理和业务 SLO 视图，不建立�
 - `.ai-bridge/tmp*`：24 小时 TTL。
 - `.scratchpad/<任务ID>`：统一临时区。一般目录只有任务主动创建 `.cleanup-ready` 标记、整树超过配置 TTL 且计划后内容未变化才可回收；特殊 `quality-<run-id>` 目录需匹配已终态质量回执，并在执行时重新验证。未能验证归属的活动/未知文件保持保护。正常结束的测试 tmp 在确认所属进程树已回收后由 quality runner 立即清理；审核后的 scratch/cache 走现有 reviewed-scratch 通道。对项目根工具缓存和策略列明的 bridge 历史直接子目录，仅接受绑定项目、路径与审核任务的结构化 `.cleanup-ready`。计划与执行均核查当前文档、未结束任务引用和子树 owner 的 PID／创建时间；嵌套控制状态、路径重定向、快照不完整或指纹变化均保留。未加标记的现场按原样保留，单独出现缓存标签不能代替归属审核。所有整树候选在计划和执行时检查子树中的运行所有者及工作区控制目录。已验终态的质量测试沙箱可含临时数据库样本；历史 longrun/runtime 测试树中的数据库还须有绑定项目、路径与审核任务的结构化处置标记，不能仅凭 pytest 目录名及年龄删除。普通目录内的研究数据库与正式存储布局继续受保护。
 
-大规模临时数据不再逐文件制造数十万候选；计划记录整树的字节数、文件数、目录数和最新 mtime，执行前重新测量。任一指标变化即 `CHANGED_SINCE_PLAN`，整树跳过。Windows 打开句柄导致删除失败时同样跳过，不强制破坏活动任务。
+大规模临时数据不再逐文件制造数十万候选；计划记录整树的字节数、文件数、目录数和最新 mtime，执行前重新测量。任一指标变化即 `CHANGED_SINCE_PLAN`，整树跳过。删除只消费已核验的完整条目清单，逐条核验目标及祖先身份，后序 unlink/rmdir，不递归吸收新增子项。Windows 打开句柄、目录变化或身份不符时，记录失败分支并继续其他独立安全分支。当前处置凭据可能在最终根目录 rmdir 前删除；末步删除失败或并发新增时的凭据保留、重新识别及重试恢复尚未形成完整保证，仍属 WP-107 未完成范围。仅记录可核验的减少量，未核并发变化记 `PARTIAL_TREE_REMOVAL_UNVERIFIED`。这不是文件系统原子快照或锁，不能保证排除最后一次 stat 与 unlink 之间的竞争，不取代 owner 活动性核验。
 
 ## 已吸收知识的显式退役
 
@@ -40,6 +50,10 @@ R-03 为现有运行时补充有界存储治理和业务 SLO 视图，不建立�
 ## 自动调度与预算
 
 自动清理由已有单实例 `continuous-monitor-daemon` 低频触发，不新增第二个 daemon。默认每 6 小时检查一次；单次自动删除预算为 20 GiB。cleanup 异常属于 housekeeping 故障，不允许拖垮 Continuous Monitor；下一周期从新 plan 重新审计后再尝试。
+
+当完整且已通过归属/引用核验的普通临时树大于整轮预算时，在原树候选上记录有界 `tree_file_batch`（本批上限、逻辑字节、文件数及选中条目指纹），从完整快照按相对路径确定性选择可独立删除的普通文件。计划身份包含分批合同，原无分批字段的计划身份兼容。执行复核整树及批次身份，沿同一已核验条目删除路径处理本批，保留目录和处置凭据，下一周期遵守现有TTL和审核重新计划。不同树共用原单轮预算；不把仅剩本轮预算不足、单文件过大或不能独立删除的对象强行拆开。仅限任务scratch、质量tmp、longrun/runtime测试临时树、bridge tmp及重复类别识别的直接任务scratch；工作树、质量证据、知识档案、正式对象、含数据库文件族/控制状态或未完整扫描的树保持原保护。执行只计实际可核验的本批减少量，未知并发变化保留原失败语义，不保证物理磁盘字节释放或文件系统原子性。
+
+质量runner的 Import Linter 默认缓存通过其原生 `--cache-dir` 归入现有 `.ai-bridge/quality-cache/import-linter`，保留显式 `--no-cache` 和自定义目录，不创建新缓存服务。旧根工具缓存仍须依据可核实生成器、精确条目身份、当前引用、处置标记及原生命周期审计逐项退休。
 
 `storage-lifecycle-auto --apply` 仍可人工立即执行，适合磁盘水位告警后的受控收口。
 

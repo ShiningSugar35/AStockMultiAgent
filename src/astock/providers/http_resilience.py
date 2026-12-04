@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import random
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Protocol
 from urllib.parse import urlsplit
 
@@ -20,6 +22,43 @@ from astock.core.source_resilience import (
     parse_retry_after_seconds,
 )
 from astock.schemas.operational import OperationalSeverity
+
+_observer: ContextVar[Callable[[bool], None] | None] = ContextVar(
+    "http_attempt_observer", default=None,
+)
+_retry_pending: ContextVar[bool] = ContextVar("http_retry_pending", default=False)
+
+
+@contextmanager
+def observe_transport_attempts(callback: Callable[[bool], None]) -> Iterator[None]:
+    token = _observer.set(callback)
+    try:
+        yield
+    finally:
+        _observer.reset(token)
+
+
+@contextmanager
+def retrying_transport(after_failure: bool) -> Iterator[None]:
+    """Mark only the first physical send of a logical retry; redirects are additional sends."""
+    if not after_failure or _retry_pending.get():
+        yield
+        return
+    token = _retry_pending.set(True)
+    try:
+        yield
+    finally:
+        _retry_pending.reset(token)
+
+
+def observe_transport_dispatch() -> None:
+    """Observe an owned transport attempt at dispatch, never at budget reservation."""
+    retry = _retry_pending.get()
+    if retry:
+        _retry_pending.set(False)
+    observer = _observer.get()
+    if observer is not None:
+        observer(retry)
 
 
 class HttpClientLike(Protocol):
@@ -151,11 +190,12 @@ class ResilientHttpClient:
                 )
             lane_name, client = self._lanes[attempt % len(self._lanes)]
             try:
-                response = _lane_request(
-                    client, normalized_method, url, params=params, data=data, json=json,
-                    headers=headers, timeout=min(self.timeout_seconds, remaining),
-                    deadline=started + self.elapsed_budget_seconds,
-                )
+                with retrying_transport(attempt > 0):
+                    response = _lane_request(
+                        client, normalized_method, url, params=params, data=data, json=json,
+                        headers=headers, timeout=min(self.timeout_seconds, remaining),
+                        deadline=started + self.elapsed_budget_seconds,
+                    )
             except httpx.HTTPError as exc:
                 last_error = exc
                 retry_planned = attempt + 1 < attempt_limit
@@ -283,6 +323,8 @@ def _before_owned_http_send(request: httpx.Request) -> None:
             for phase, value in original.items()
         }
 
+    observe_transport_dispatch()
+
 
 def _lane_request(
     client: HttpxClient, method: str, url: str, *,
@@ -299,6 +341,7 @@ def _lane_request(
     if budget is not None:
         budget.reserve_attempt()
         timeout = min(timeout, budget.remaining_seconds())
+    observe_transport_dispatch()
     if json is None and headers is None:
         return client.request(method, url, params=params, data=data, timeout=timeout)
     return client.request(

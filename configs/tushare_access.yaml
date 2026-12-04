@@ -33,6 +33,36 @@ endpoints:
     permission_status: UNVERIFIED
     quota_basis: OFFICIAL_DOCUMENT
     documentation_url: 'https://tushare.pro/document/2?doc_id=25'
+  disclosure_date:
+    enabled: true
+    capability: financial.report_period_index
+    minimum_points: 2000
+    requests_per_minute: 200
+    requests_per_day: 100000
+    cache_ttl_seconds: 3600
+    permission_status: UNVERIFIED
+    quota_basis: OFFICIAL_DOCUMENT
+    documentation_url: 'https://tushare.pro/document/2?doc_id=162'
+  trade_cal:
+    enabled: true
+    capability: market.calendar
+    minimum_points: 2000
+    requests_per_minute: 200
+    requests_per_day: 100000
+    cache_ttl_seconds: 86400
+    permission_status: UNVERIFIED
+    quota_basis: OFFICIAL_DOCUMENT
+    documentation_url: 'https://tushare.pro/document/2?doc_id=26'
+  dividend:
+    enabled: true
+    capability: corporate_actions.structured_hint
+    minimum_points: 2000
+    requests_per_minute: 200
+    requests_per_day: 100000
+    cache_ttl_seconds: 3600
+    permission_status: UNVERIFIED
+    quota_basis: OFFICIAL_DOCUMENT
+    documentation_url: 'https://tushare.pro/document/2?doc_id=103'
   daily:
     enabled: true
     capability: market.raw_1d

@@ -185,6 +185,7 @@ class WebToolPolicy(BaseModel):
     max_document_bytes: int = Field(default=33554432, ge=1024, le=67108864)
     max_document_pages: int = Field(default=600, ge=1, le=2000)
     max_document_redirects: int = Field(default=3, ge=0, le=5)
+    official_pdf_use_configured_local_proxy: bool = False
     timeout_seconds: int = Field(ge=1, le=120)
     deepseek_enabled: bool
     max_paid_per_request: int = Field(ge=0, le=100)

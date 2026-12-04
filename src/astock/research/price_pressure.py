@@ -40,7 +40,8 @@ def _registered_hash(state: StateStore, artifact_id: str, kind: str) -> str:
 def _current_quote(
     state: StateStore, objects: ObjectStore, instrument: str, quote: MarketPriceAnchor,
     as_of: datetime,
-) -> date:
+) -> tuple[date, TushareMetricCapture | None]:
+    capture = None
     if as_of.tzinfo is None or quote.available_to_system_at > as_of:
         raise ValueError("quote unavailable at valuation boundary")
     source = state.artifact_record(quote.source_artifact_id)
@@ -71,7 +72,7 @@ def _current_quote(
     else:
         raise ValueError("conditional valuation requires a supported observed price source")
     validate_quote_session(instrument, quote.observed_at, as_of)
-    return session
+    return session, capture
 
 
 def validate_quote_session(instrument: str, observed_at: datetime, as_of: datetime) -> None:
@@ -95,7 +96,7 @@ def calculate_price_pressure(
     state: StateStore, objects: ObjectStore, inputs: PricePressureInputs,
     quote: MarketPriceAnchor, as_of: datetime,
 ) -> PricePressureAnchor:
-    session = _current_quote(state, objects, inputs.instrument_id, quote, as_of)
+    session, quote_capture = _current_quote(state, objects, inputs.instrument_id, quote, as_of)
     base = inputs.model_dump()
     bindings: dict[str, str] = {}
     if inputs.multiple_field is None:
@@ -120,8 +121,10 @@ def calculate_price_pressure(
                     shares_outstanding=bear.equity_value / conditional)
     else:
         field = inputs.multiple_field
-        capture = load_metric_capture(state, objects, inputs.source_artifact_id,
-                                      subject_id=inputs.instrument_id, as_of=as_of)
+        capture = quote_capture if inputs.source_artifact_id == quote.source_artifact_id else None
+        if capture is None:
+            capture = load_metric_capture(state, objects, inputs.source_artifact_id,
+                                          subject_id=inputs.instrument_id, as_of=as_of)
         current = _value(capture, field)
         shares = _value(capture, "total_share")
         if (capture.endpoint != "daily_basic" or capture.period != session.strftime("%Y%m%d")

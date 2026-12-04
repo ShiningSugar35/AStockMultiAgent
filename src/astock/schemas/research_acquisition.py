@@ -134,6 +134,9 @@ class CurrentResearchAcquisitionReport(AStockModel):
     planner_plan_artifact_id: str | None = None
     reused_report_artifact_id: str | None = None
     attempts: list[AcquisitionAttempt]
+    period_discovery_snapshot_ids: list[str] = Field(
+        default_factory=list, exclude_if=lambda value: not value,
+    )
     external_research_needs: list[ExternalResearchNeed] = Field(default_factory=list)
     manual_actions: list[ManualResearchAction] = Field(default_factory=list)
     question_time_anchor_used: Literal[False] = False

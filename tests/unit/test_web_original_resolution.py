@@ -6,6 +6,7 @@ from threading import Barrier, Event, Lock
 
 import pymupdf
 import pytest
+from pydantic import HttpUrl
 
 from astock.core.hashing import content_hash
 from astock.core.request_budget import RequestBudgetExhausted, current_request_budget
@@ -735,6 +736,277 @@ def test_canonical_pdf_fetch_is_shared_but_each_request_revalidates_and_binds_it
         assert bound.external_tasks[0].status is ExternalResearchTaskStatus.EVIDENCE_BOUND
         capture = state.artifact_record(resolution.capture_artifact_ids[0])
         assert capture is not None and objects.verify(capture["object_hash"])
+
+
+@pytest.mark.parametrize("failure", [ConnectionResetError, TimeoutError])
+def test_known_pdf_transport_failure_allows_bounded_retry(tmp_path, monkeypatch, failure):
+    continuation, _, web, selection, state, objects = setup(tmp_path)
+    with pymupdf.open() as document:
+        document.new_page().insert_text((72, 72), "Annual report original")
+        raw = document.tobytes()
+    downloads = []
+
+    def fetch(proposal, **kwargs):
+        budget = current_request_budget()
+        assert budget is not None
+        budget.reserve_attempt()
+        downloads.append(str(proposal.candidate_url))
+        if len(downloads) == 1:
+            raise failure("controlled transport failure")
+        return PublicPdfDownload(raw, selection.url, (selection.url,))
+
+    monkeypatch.setattr("astock.documents.public_pdf.fetch_official_pdf", fetch)
+    with pytest.raises(failure, match="controlled transport failure"):
+        web.resolve_official_result(selection)
+    assert not web.has_frozen_original(selection)
+    resolution = web.resolve_official_result(selection)
+    assert len(downloads) == 2
+    bound = continuation.apply_automatic_resolution(resolution)
+    assert bound.external_tasks[0].status is ExternalResearchTaskStatus.EVIDENCE_BOUND
+    capture = state.artifact_record(resolution.capture_artifact_ids[0])
+    assert capture is not None and objects.verify(capture["object_hash"])
+
+
+@pytest.mark.parametrize("mode", ["recover", "unknown", "offline", "exhausted"])
+def test_expired_shared_original_claim_recovers_only_proven_non_dispatch(
+    tmp_path, monkeypatch, mode,
+):
+    from astock.schemas import AgentSourceProposal, SourceClass
+
+    continuation, _, web, selection, state, objects = setup(tmp_path)
+    operation = web.repository.get(selection.operation_id)
+    assert operation is not None
+    request = WebToolRequest.model_validate(operation["request"])
+    proposal = AgentSourceProposal(
+        requested_capability="financial.official_document",
+        query=request.query or request.evidence_scope,
+        candidate_url=HttpUrl(selection.url),
+        expected_fact=request.expected_fact,
+        preferred_source_class=SourceClass.PRIMARY_OFFICIAL_WEB,
+        formal_use=True, require_complete=False, reason="expired owner regression",
+    )
+    identity, fresh_after = web._pdf_shared_scope(request, selection, proposal)
+    owner_started = web.clock() - timedelta(seconds=2)
+    old, acquired = web.repository.claim_acquisition(
+        identity, provider="official-pdf", domain="www.sse.com.cn",
+        policy=web.policy, now=owner_started,
+        deadline_at=owner_started + timedelta(seconds=1), fresh_after=fresh_after,
+    )
+    assert acquired
+    if mode == "unknown":
+        web.repository.start_acquisition(
+            old["acquisition_id"], old["generation"], owner_started,
+        )
+    with pymupdf.open() as document:
+        document.new_page().insert_text((72, 72), "Recovered official report")
+        raw = document.tobytes()
+    downloads = []
+
+    def fetch(proposal, **kwargs):
+        budget = current_request_budget()
+        assert budget is not None
+        budget.reserve_attempt()
+        downloads.append(str(proposal.candidate_url))
+        return PublicPdfDownload(raw, selection.url, (selection.url,))
+
+    monkeypatch.setattr("astock.documents.public_pdf.fetch_official_pdf", fetch)
+    if mode == "unknown":
+        with pytest.raises(RuntimeError, match="completion is unknown"):
+            web.resolve_official_result(selection)
+        assert downloads == []
+    elif mode in {"offline", "exhausted"}:
+        if mode == "exhausted":
+            assert request.continuation_id is not None
+            record = continuation.get(request.continuation_id)
+            assert record is not None
+            web.clock = lambda: record.deadline_at + timedelta(seconds=1)
+            with pytest.raises(RequestBudgetExhausted):
+                web.resolve_official_result(selection)
+        else:
+            with pytest.raises(ValueError, match="Local-only"):
+                web.resolve_official_result(selection, allow_network=False)
+        assert downloads == []
+        head = web.repository.acquisition(old["acquisition_id"], web.clock())
+        assert head is not None and head["generation"] == old["generation"]
+        assert head["status"] == "FAILED"
+        receipt = state.artifact_record(web._shared_result_id(old))
+        assert receipt is not None and objects.verify(receipt["object_hash"])
+    else:
+        resolution = web.resolve_official_result(selection)
+        assert len(downloads) == 1
+        assert continuation.apply_automatic_resolution(
+            resolution,
+        ).external_tasks[0].status is ExternalResearchTaskStatus.EVIDENCE_BOUND
+        original = state.artifact_record(web._shared_result_id(old))
+        assert original is not None and objects.verify(original["object_hash"])
+        head = web.repository.acquisition(old["acquisition_id"], web.clock())
+        assert head is not None and head["generation"] == old["generation"] + 1
+        assert head["status"] == "SUCCEEDED"
+
+
+@pytest.mark.parametrize("receipt_exists", [False, True])
+def test_concurrent_old_receipt_completion_preserves_successor(
+    tmp_path, monkeypatch, receipt_exists,
+):
+    from astock.schemas import AgentSourceProposal, SourceClass
+
+    continuation, _, web, selection, state, objects = setup(tmp_path)
+    second_selection, _ = _second_original_consumer(continuation, web, selection)
+    operation = web.repository.get(selection.operation_id)
+    assert operation is not None
+    request = WebToolRequest.model_validate(operation["request"])
+    proposal = AgentSourceProposal(
+        requested_capability=request.requested_capability,
+        query=request.query or request.evidence_scope, candidate_url=HttpUrl(selection.url),
+        expected_fact=request.expected_fact,
+        preferred_source_class=SourceClass.PRIMARY_OFFICIAL_WEB,
+        formal_use=True, require_complete=False, reason="concurrent receipt regression",
+    )
+    identity, fresh_after = web._pdf_shared_scope(request, selection, proposal)
+    old, acquired = web.repository.claim_acquisition(
+        identity, provider="official-pdf", domain="www.sse.com.cn", policy=web.policy,
+        now=web.clock() - timedelta(seconds=2),
+        deadline_at=web.clock() - timedelta(seconds=1), fresh_after=fresh_after,
+    )
+    assert acquired
+    if receipt_exists:
+        frozen = web._shared_result(old)
+        assert frozen is not None and frozen["result"]["reason_code"] == "SHARED_NOT_DISPATCHED"
+    with pymupdf.open() as document:
+        document.new_page().insert_text((72, 72), "One recovered official original")
+        raw = document.tobytes()
+    downloads, successors = [], []
+
+    def fetch(proposal, **kwargs):
+        budget = current_request_budget()
+        assert budget is not None
+        budget.reserve_attempt()
+        downloads.append(str(proposal.candidate_url))
+        return PublicPdfDownload(raw, selection.url, (selection.url,))
+
+    monkeypatch.setattr("astock.documents.public_pdf.fetch_official_pdf", fetch)
+    original_finish = web.repository.finish_acquisition
+
+    def interleaved_finish(key, generation, **kwargs):
+        if generation == old["generation"] and not successors:
+            original_finish(key, generation, **kwargs)
+            # Another consumer completes generation g+1 before this finisher of g resumes.
+            successors.append(web.resolve_official_result(second_selection))
+        return original_finish(key, generation, **kwargs)
+
+    monkeypatch.setattr(web.repository, "finish_acquisition", interleaved_finish)
+    payload = web._shared_result(old)
+    assert payload is not None and payload["result"]["reason_code"] == "SHARED_NOT_DISPATCHED"
+    first = web.resolve_official_result(selection)
+    assert len(downloads) == len(successors) == 1
+    assert first.continuation_id != successors[0].continuation_id
+    for resolution in (first, successors[0]):
+        bound = continuation.apply_automatic_resolution(resolution)
+        assert bound.external_tasks[0].status is ExternalResearchTaskStatus.EVIDENCE_BOUND
+    receipt = state.artifact_record(web._shared_result_id(old))
+    assert receipt is not None and objects.verify(receipt["object_hash"])
+    head = web.repository.acquisition(old["acquisition_id"], web.clock())
+    assert head is not None
+    assert head["generation"] == old["generation"] + 1 and head["status"] == "SUCCEEDED"
+    # The strict ownership API must still reject an unproven stale completion.
+    with pytest.raises(ValueError, match="another acquisition generation"):
+        original_finish(old["acquisition_id"], old["generation"], status="FAILED", now=web.clock())
+    assert web.repository.acquisition(old["acquisition_id"], web.clock()) == head
+
+
+@pytest.mark.parametrize("pause_at", ["receipt", "claim"])
+@pytest.mark.parametrize("clock_kind", ["wall", "monotonic"])
+@pytest.mark.parametrize("elapsed", [25, 31])
+def test_reclaimed_pdf_keeps_remaining_operation_timeout(
+    tmp_path, monkeypatch, clock_kind, elapsed, pause_at,
+):
+    from types import SimpleNamespace
+
+    from astock.research import web_tools as web_module
+    from astock.schemas import AgentSourceProposal, SourceClass
+
+    _, _, web, selection, _, _ = setup(tmp_path)
+    operation = web.repository.get(selection.operation_id)
+    assert operation is not None
+    request = WebToolRequest.model_validate(operation["request"])
+    proposal = AgentSourceProposal(
+        requested_capability=request.requested_capability,
+        query=request.query or request.evidence_scope, candidate_url=HttpUrl(selection.url),
+        expected_fact=request.expected_fact,
+        preferred_source_class=SourceClass.PRIMARY_OFFICIAL_WEB,
+        formal_use=True, require_complete=False, reason="remaining deadline regression",
+    )
+    identity, fresh_after = web._pdf_shared_scope(request, selection, proposal)
+    old, acquired = web.repository.claim_acquisition(
+        identity, provider="official-pdf", domain="www.sse.com.cn", policy=web.policy,
+        now=web.clock() - timedelta(seconds=2),
+        deadline_at=web.clock() - timedelta(seconds=1), fresh_after=fresh_after,
+    )
+    assert acquired and web.policy.timeout_seconds == 30
+    wall_start, original_time = web.clock(), web_module.time
+    waited = [False]
+    monkeypatch.setattr(web_module, "time", SimpleNamespace(
+        monotonic=lambda: original_time.monotonic() + (
+            elapsed if waited[0] and clock_kind == "monotonic" else 0
+        ),
+        sleep=original_time.sleep,
+    ))
+    web.clock = lambda: wall_start + timedelta(
+        seconds=elapsed if waited[0] and clock_kind == "wall" else 0,
+    )
+    original_result = web._shared_result
+
+    def after_wait(acquisition):
+        payload = original_result(acquisition)
+        if acquisition["generation"] == old["generation"] and pause_at == "receipt":
+            waited[0] = True
+        return payload
+
+    monkeypatch.setattr(web, "_shared_result", after_wait)
+    original_start = web.repository.start_acquisition
+
+    def after_claim(*args):
+        original_start(*args)
+        if pause_at == "claim":
+            waited[0] = True
+
+    monkeypatch.setattr(web.repository, "start_acquisition", after_claim)
+    with pymupdf.open() as document:
+        document.new_page().insert_text((72, 72), "Deadline bounded original")
+        raw = document.tobytes()
+    timeouts = []
+
+    def fetch(proposal, **kwargs):
+        budget = current_request_budget()
+        assert budget is not None
+        budget.reserve_attempt()
+        timeouts.append(kwargs["timeout_seconds"])
+        return PublicPdfDownload(raw, selection.url, (selection.url,))
+
+    monkeypatch.setattr("astock.documents.public_pdf.fetch_official_pdf", fetch)
+    if elapsed >= 30:
+        with pytest.raises(RequestBudgetExhausted):
+            web.resolve_official_result(selection)
+        assert timeouts == []
+    else:
+        web.resolve_official_result(selection)
+        assert len(timeouts) == 1 and 0 < timeouts[0] <= 30 - elapsed
+
+
+def test_uncertain_pdf_dispatch_is_not_redispatched(tmp_path, monkeypatch):
+    _, _, web, selection, _, _ = setup(tmp_path)
+    downloads = []
+
+    def interrupted(proposal, **kwargs):
+        downloads.append(str(proposal.candidate_url))
+        raise RuntimeError("controlled unknown dispatch outcome")
+
+    monkeypatch.setattr("astock.documents.public_pdf.fetch_official_pdf", interrupted)
+    with pytest.raises(RuntimeError, match="controlled unknown"):
+        web.resolve_official_result(selection)
+    with pytest.raises(RuntimeError, match="completion is unknown"):
+        web.resolve_official_result(selection)
+    assert len(downloads) == 1
 
 
 def test_shared_raw_never_inherits_another_requests_admission_or_period(tmp_path, monkeypatch):

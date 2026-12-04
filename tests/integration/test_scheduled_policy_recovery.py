@@ -90,7 +90,10 @@ def test_failed_feed_repairs_same_bucket_without_refetching_independent_original
             )
             return macro.capture_checked(spec, live=True, web_selection=selected)
 
-        actions = {item["evidence_scope"]: item for item in pending["web_requests"]}
+        recovery_requests = pending["web_requests"]
+        assert isinstance(recovery_requests, list)
+        assert all(isinstance(item, dict) for item in recovery_requests)
+        actions = {item["evidence_scope"]: item for item in recovery_requests}
         assert len(actions) == 2
         nbs_scope = f"NBS/{nbs.release_family}"
         pmi_scope = f"NBS/{pmi.release_family}"
@@ -104,6 +107,8 @@ def test_failed_feed_repairs_same_bucket_without_refetching_independent_original
         assert after.request.run_id == before.request.run_id
         assert after.evidence_cutoff > before.evidence_cutoff
         partial = service.policy_recovery_actions(after.request)["web_requests"]
+        assert isinstance(partial, list)
+        assert all(isinstance(item, dict) for item in partial)
         assert [item["evidence_scope"] for item in partial] == [pmi_scope]
         new_request = worker._investor_request(
             after.request, policy, ("XSHG:600519",), worker._report_map(after.request),
@@ -113,9 +118,9 @@ def test_failed_feed_repairs_same_bucket_without_refetching_independent_original
         )
         assert new_request.request_id != old_request.request_id
         assert worker.preflight.build(new_request).as_of == after.evidence_cutoff
-        assert (
-            store.get_preflight_for_request(old_request.request_id).receipt_id == frozen.receipt_id
-        )
+        old_preflight = store.get_preflight_for_request(old_request.request_id)
+        assert old_preflight is not None
+        assert old_preflight.receipt_id == frozen.receipt_id
         expected_calls = [nbs.url, mof.url, pmi.url, moved, broken_item]
         assert calls == expected_calls
         reports = [service.audit.verify_registered(key) for key in after.source_report_ids]
@@ -129,6 +134,7 @@ def test_failed_feed_repairs_same_bucket_without_refetching_independent_original
             assert new_report.reviewable and new_report.checks[0].checked_through is None
             assert old.artifact_id != new_report.artifact_id
         checkpoint = store.get_scheduled_checkpoint(*args)
+        assert checkpoint is not None
         assert checkpoint["request"].source_coverage_artifact_ids == after.source_report_ids
         repeated = service.prepare_pending(*args, live=False, policy_captures=bound)
         assert repeated.request == after.request and calls == expected_calls
@@ -178,7 +184,10 @@ def test_host_page_repairs_blocked_policy_without_retrying_local_http(
             wake.binding_id, wake.schedule_bucket, live=True,
             families=(ScheduledInputFamily.POLICIES,),
         )
-        search, = service.policy_recovery_actions(before.request)["web_requests"]
+        search_requests = service.policy_recovery_actions(before.request)["web_requests"]
+        assert isinstance(search_requests, list)
+        search, = search_requests
+        assert isinstance(search, dict)
         assert search["query"].startswith("site:www.stats.gov.cn ")
         url = "https://www.stats.gov.cn/releases/current-policy.html"
         body = (

@@ -15,7 +15,7 @@ from pydantic import Field, ValidationError
 from astock.core.errors import AStockError, ProviderError, StorageError
 from astock.core.hashing import canonical_json_bytes, content_hash, sha256_bytes
 from astock.core.object_store import ObjectStore
-from astock.core.source_resilience import SourceFailureClass
+from astock.core.request_budget import RequestBudgetExhausted, is_request_budget_exhausted
 from astock.core.state import StateStore
 from astock.evidence import EvidenceRepository
 from astock.financial_integrity import FinancialIntegrityService
@@ -33,6 +33,7 @@ from astock.financial_sources.instrument import (
 from astock.financial_sources.official import (
     OfficialFinancialReport,
     OfficialFinancialReportService,
+    official_source_unavailable,
 )
 from astock.financial_sources.repository import (
     FinancialSourceReleaseRepository,
@@ -236,6 +237,92 @@ class FinancialSourceService:
             self.state.finish_job(job_id, "RETRYABLE_FAILED" if retryable else "PERMANENT_FAILED")
             raise
 
+    def _reuse_certified_report(
+        self,
+        company_id: str,
+        market: Market,
+        period_end: date,
+        period_type: FinancialPeriodType,
+        *,
+        as_of: datetime,
+        refresh_gaps: list[str],
+        attempt_snapshot_ids: list[str],
+    ) -> FinancialSourceSyncReport | None:
+        existing = self.repository.get(
+            company_id, period_end.isoformat(), period_type.value, as_of=as_of,
+        )
+        if existing is None:
+            return None
+        manifest = self._verified_manifest(existing)
+        if manifest.market is not market:
+            raise ValueError("Cached financial release exchange mismatch")
+        if not _is_formal_release_visible(manifest, as_of):
+            return None
+        reasons = [*manifest.coverage.reason_codes, "EXISTING_CERTIFIED_RELEASE_REUSED"]
+        if refresh_gaps:
+            reasons.extend([
+                "OFFICIAL_REVISION_CHECK_INCOMPLETE",
+                *(
+                    "OFFICIAL_DISCOVERY_NO_MATCH"
+                    if code == "OFFICIAL_REPORT_NOT_AVAILABLE_AT_AS_OF" else code
+                    for code in refresh_gaps
+                    if code != "OFFICIAL_EXCHANGE_FALLBACK_BLOCKED"
+                ),
+            ])
+        report = _report_from_manifest(manifest, str(existing["manifest_object_hash"]), reasons)
+        # The report is an acquisition receipt; the release's immutable provenance
+        # and counts remain unchanged. Retain new raw hints for further recovery.
+        return report.model_copy(update={
+            "raw_snapshot_ids": list(dict.fromkeys([
+                *manifest.raw_snapshot_ids, *attempt_snapshot_ids,
+            ])),
+        })
+
+    def _lookup_official_report(
+        self,
+        company_id: str,
+        market: Market,
+        period_end: date,
+        period_type: FinancialPeriodType,
+        *,
+        as_of: datetime,
+        live: bool,
+        allow_network: bool,
+        official_coverage: str,
+    ) -> tuple[OfficialFinancialReport | None, list[str]]:
+        """Keep expected source gaps distinct from verified absence and integrity failure."""
+        try:
+            official = self.official.get(
+                company_id,
+                market,
+                period_end,
+                period_type,
+                as_of=as_of,
+                live=live,
+                **({"allow_network": False} if not allow_network or (
+                    live and official_coverage == "UNAVAILABLE"
+                ) else {}),
+            )
+        except RequestBudgetExhausted:
+            return None, ["OFFICIAL_REPORT_BUDGET_EXHAUSTED", "OFFICIAL_REVISION_CHECK_INCOMPLETE"]
+        except ProviderError as exc:
+            # An unavailable official source must not erase registered structured
+            # captures. Integrity, policy, storage and unexpected failures raise.
+            if not live or not allow_network or not official_source_unavailable(exc):
+                raise
+            return None, [
+                f"OFFICIAL_REPORT_ACQUISITION_FAILED:{exc.failure_class.value}",
+                "OFFICIAL_EXCHANGE_FALLBACK_REQUIRED",
+            ]
+        if official is not None:
+            return official, list(official.refresh_gaps)
+        if live and official_coverage != "AVAILABLE":
+            return None, ["OFFICIAL_FINANCIAL_REPORT_COVERAGE_INSUFFICIENT"]
+        reasons = ["OFFICIAL_REPORT_NOT_AVAILABLE_AT_AS_OF"]
+        if live:
+            reasons.append("OFFICIAL_EXCHANGE_FALLBACK_BLOCKED")
+        return None, reasons
+
     def _sync(
         self,
         company_id: str,
@@ -252,22 +339,13 @@ class FinancialSourceService:
         _ = explicit_as_of
         binding = self.instruments.resolve(company_id, market, as_of=as_of)
         official_coverage = self.config.official_market_coverage.get(market, "UNAVAILABLE")
-        if live and allow_network and official_coverage == "UNAVAILABLE":
-            return self._empty_report(
-                company_id,
-                period_end,
-                period_type,
-                list(self.config.provider_order),
-                [],
-                FinancialSourceReleaseStatus.NEEDS_INFO,
-                ["OFFICIAL_FINANCIAL_REPORT_UNAVAILABLE_FOR_MARKET"],
-                [],
-            )
         reasons: list[str] = []
         observations: list[FinancialSourceObservation] = []
+        partial_observations: list[FinancialSourceObservation] = []
         successful_providers = 0
         captured_snapshots = []
         first_success_index: int | None = None
+        budget_exhausted = False
         provider_order = [
             provider_id for provider_id in self.config.provider_order
             if allow_network and (live or getattr(
@@ -320,13 +398,16 @@ class FinancialSourceService:
                 )
                 reasons.extend(parsed_reasons)
                 if _critical_missing(parsed):
+                    partial_observations.extend(parsed)
                     reasons.append(
                         f"{_provider_reason_token(provider_id)}_CRITICAL_PERIOD_OR_TABLE_MISSING"
                     )
-                    self.provider_factory.record_capability_failure(
+                    # A parsed issuer/period coverage gap is not evidence that the
+                    # provider is unavailable for other requests. Keep the gap and
+                    # raw captures, try another source, and release any half-open claim.
+                    self.provider_factory.defer_capability_attempt(
                         provider_id,
                         "financial.statement_values",
-                        SourceFailureClass.COVERAGE_INCOMPLETE,
                         live=live,
                     )
                     continue
@@ -347,6 +428,7 @@ class FinancialSourceService:
                     break
             except (
                 FinancialRawCaptureError,
+                RequestBudgetExhausted,
                 ProviderError,
                 KeyError,
                 TypeError,
@@ -366,6 +448,13 @@ class FinancialSourceService:
                     reasons.append(
                         f"{_provider_reason_token(provider_id)}_{exc.failure_class.value}"
                     )
+                if is_request_budget_exhausted(exc):
+                    self.provider_factory.defer_capability_attempt(
+                        provider_id, "financial.statement_values", live=live,
+                    )
+                    reasons.append("FINANCIAL_REQUEST_BUDGET_EXHAUSTED")
+                    budget_exhausted = True
+                    break
                 self.provider_factory.record_capability_failure(
                     provider_id,
                     "financial.statement_values",
@@ -388,50 +477,46 @@ class FinancialSourceService:
         raw_snapshot_ids = list(dict.fromkeys(item.source_snapshot_id for item in observations))
         provider_ids = list(dict.fromkeys(item.provider_id for item in observations))
         observed_statements = list(dict.fromkeys(item.statement_type for item in observations))
-        official = self.official.get(
-            company_id,
-            market,
-            period_end,
-            period_type,
-            as_of=as_of,
-            live=live,
-            **({"allow_network": False} if not allow_network else {}),
+        official, official_gaps = self._lookup_official_report(
+            company_id, market, period_end, period_type,
+            as_of=as_of, live=live, allow_network=allow_network and not budget_exhausted,
+            official_coverage=official_coverage,
         )
-        if official is None and not allow_network:
-            existing = self.repository.get(
-                company_id, period_end.isoformat(), period_type.value, as_of=as_of,
-            )
-            if existing is not None:
-                manifest = self._verified_manifest(existing)
-                if manifest.market is not market:
-                    raise ValueError("Cached financial release exchange mismatch")
-                if manifest.official_lineage_kind in {
-                    OfficialFinancialLineageKind.OFFICIAL_WEB_EXACT_ITEM_ADMISSION,
-                    OfficialFinancialLineageKind.CNINFO_EXHAUSTIVE_ENUMERATION,
-                }:
-                    return _report_from_manifest(
-                        manifest, str(existing["manifest_object_hash"]),
-                        [*manifest.coverage.reason_codes, "EXISTING_CERTIFIED_RELEASE_REUSED"],
-                    )
+        if budget_exhausted:
+            official_gaps = [
+                *official_gaps, "FINANCIAL_REQUEST_BUDGET_EXHAUSTED",
+                "OFFICIAL_REVISION_CHECK_INCOMPLETE",
+            ]
         if official is None:
-            if not observations:
-                reasons.append("STRUCTURED_FINANCIAL_SOURCES_UNAVAILABLE")
-            if live and official_coverage != "AVAILABLE":
-                reasons.append("OFFICIAL_FINANCIAL_REPORT_COVERAGE_INSUFFICIENT")
+            # A source outage is not a revocation of an already verified exact-period
+            # release. Reuse its facts, not a fabricated fresh revision or certification.
+            if live or not allow_network:
+                reused = self._reuse_certified_report(
+                    company_id, market, period_end, period_type, as_of=as_of,
+                    refresh_gaps=official_gaps if live and allow_network else [],
+                    attempt_snapshot_ids=captured_snapshot_ids,
+                )
+                if reused is not None:
+                    return reused
+            # Preserve validated structured observations as hints, without writing
+            # a certified release or combining incomplete vendors into one statement.
+            hints = observations or partial_observations
+            if hints:
+                reasons.append("STRUCTURED_FINANCIAL_VALUES_AVAILABLE_UNCERTIFIED")
             else:
-                reasons.append("OFFICIAL_REPORT_NOT_AVAILABLE_AT_AS_OF")
-                if live:
-                    reasons.append("OFFICIAL_EXCHANGE_FALLBACK_BLOCKED")
+                reasons.append("STRUCTURED_FINANCIAL_SOURCES_UNAVAILABLE")
+            reasons.extend(official_gaps)
             return self._empty_report(
                 company_id,
                 period_end,
                 period_type,
-                provider_ids or list(self.config.provider_order),
-                raw_snapshot_ids or captured_snapshot_ids,
+                list(dict.fromkeys(item.provider_id for item in hints))
+                or list(self.config.provider_order),
+                list(dict.fromkeys([*raw_snapshot_ids, *captured_snapshot_ids])),
                 FinancialSourceReleaseStatus.NEEDS_INFO,
                 reasons,
-                observed_statements,
-                source_count=len(observations),
+                list(dict.fromkeys(item.statement_type for item in hints)),
+                source_count=len(hints),
             )
         if official.document.publisher not in self.config.allowed_official_publishers:
             reasons.append("OFFICIAL_PUBLISHER_NOT_ALLOWED")
@@ -574,7 +659,7 @@ class FinancialSourceService:
             return _report_from_manifest(
                 historical,
                 str(historical_row["manifest_object_hash"]),
-                [*coverage.reason_codes, "IDEMPOTENT_EXISTING_RELEASE"],
+                [*coverage.reason_codes, *official_gaps, "IDEMPOTENT_EXISTING_RELEASE"],
             )
         current_row = self.repository.get(company_id, period_end.isoformat(), period_type.value)
         current = self._verified_manifest(current_row) if current_row is not None else None
@@ -594,7 +679,7 @@ class FinancialSourceService:
             return _report_from_manifest(
                 current,
                 str(current_row["manifest_object_hash"]),
-                [*coverage.reason_codes, "IDEMPOTENT_EXISTING_RELEASE"],
+                [*coverage.reason_codes, *official_gaps, "IDEMPOTENT_EXISTING_RELEASE"],
             )
         previous = current.release_id if current is not None else None
         if current is not None and current.available_to_system_at > available:
@@ -644,7 +729,9 @@ class FinancialSourceService:
         if not self.objects.verify(object_ref.sha256):
             raise ValueError("Financial source manifest object verification failed")
         self.repository.publish(manifest, object_ref.sha256)
-        return _report_from_manifest(manifest, object_ref.sha256, coverage.reason_codes)
+        return _report_from_manifest(
+            manifest, object_ref.sha256, [*coverage.reason_codes, *official_gaps],
+        )
 
     def status(
         self,
@@ -699,15 +786,7 @@ class FinancialSourceService:
         if row is None:
             return None
         manifest = self._verified_manifest(row)
-        if (
-            manifest.status is not FinancialSourceReleaseStatus.CERTIFIED
-            or manifest.available_to_system_at > as_of
-            or manifest.schema_version != "financial-source-release-v2"
-            or manifest.official_lineage_kind not in {
-                OfficialFinancialLineageKind.CNINFO_EXHAUSTIVE_ENUMERATION,
-                OfficialFinancialLineageKind.OFFICIAL_WEB_EXACT_ITEM_ADMISSION,
-            }
-        ):
+        if not _is_formal_release_visible(manifest, as_of):
             return None
         return VerifiedFinancialRelease(
             manifest=manifest,
@@ -1395,6 +1474,20 @@ def _verify_release_row(row: dict[str, Any], manifest: FinancialSourceReleaseMan
         raise ValueError("Financial source release row mismatch")
     if row["manifest_object_hash"] != row["artifact_object_hash"]:
         raise ValueError("Financial source manifest artifact mismatch")
+
+
+def _is_formal_release_visible(
+    manifest: FinancialSourceReleaseManifest, as_of: datetime,
+) -> bool:
+    return (
+        manifest.status is FinancialSourceReleaseStatus.CERTIFIED
+        and manifest.available_to_system_at <= as_of
+        and manifest.schema_version == "financial-source-release-v2"
+        and manifest.official_lineage_kind in {
+            OfficialFinancialLineageKind.CNINFO_EXHAUSTIVE_ENUMERATION,
+            OfficialFinancialLineageKind.OFFICIAL_WEB_EXACT_ITEM_ADMISSION,
+        }
+    )
 
 
 def _report_from_manifest(

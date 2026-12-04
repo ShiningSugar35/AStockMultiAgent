@@ -608,10 +608,27 @@ class InvestorOrchestrationService:
     def publish_verified(
         self, *, coverage_receipt_id: str, diagnostics: dict[str, Any] | None = None
     ) -> InvestorAnswer:
-        """Generate and audit the answer from already-verified domain artifacts."""
-        return self.gateway.publish_verified(
-            coverage_receipt_id=coverage_receipt_id, diagnostics=diagnostics
+        """Generate and audit the answer, retaining measured publication substeps."""
+        from contextlib import nullcontext
+
+        from astock.research.resource_meter import (
+            RequestResourceMeter,
+            current_resource_meter,
+            research_span,
         )
+
+        active = current_resource_meter()
+        meter = active if active is not None else RequestResourceMeter()
+        checkpoint = meter.span_checkpoint()
+        try:
+            with meter.bind() if active is None else nullcontext():
+                with research_span("publication", stage="PRESENTATION"):
+                    return self.gateway.publish_verified(
+                        coverage_receipt_id=coverage_receipt_id, diagnostics=diagnostics
+                    )
+        finally:
+            if diagnostics is not None:
+                diagnostics["publication_spans"] = meter.timings_since(checkpoint)
 
     def _built_in_handlers(self) -> dict[str, CapabilityHandler]:
         return {

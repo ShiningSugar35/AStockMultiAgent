@@ -205,24 +205,33 @@ def test_explicit_numeric_factor_limit_remains_binding_when_unquantified(
 
 
 def test_feasible_factor_allocation_does_not_inherit_an_unselected_names_gaps(
-    qualitative_components,
+    qualitative_components, monkeypatch,
 ) -> None:
     service = FullResearchRecommendationService()
-    # A small real lattice leaves enough budget to prove maximality under the factor rule.
-    request = full._request("本金1万元，请推荐股票").model_copy(
+    # The default principal must complete under the production search budget.
+    request = full._request("请推荐股票").model_copy(
         update={"metadata": {"portfolio_assumptions": {"max_factor_abs_exposure": 1}}},
     )
     unknown, known = "600001.XSHG", "600002.XSHG"
-    complete = full._factor(known).model_copy(update={
-        "value": Decimal("0.3"), "earnings_revision": Decimal("0.3"),
-    })
-    assert not complete.missing_dimensions()
-    portfolio = service.build_portfolio(
-        service.request_contract(request),
-        (full._candidate(unknown, full._factor(unknown)), full._candidate(known, complete)),
-        (full._valuation(unknown), full._valuation(known)),
-    )
+    source_factor = full._factor
+
+    def factor(code: str, *, dominant: tuple[str, ...] = ()):
+        snapshot = source_factor(code, dominant=dominant)
+        if code == known:
+            snapshot = snapshot.model_copy(update={
+                "value": Decimal("0.3"), "earnings_revision": Decimal("0.3"),
+            })
+        return snapshot
+
+    monkeypatch.setattr(full, "_factor", factor)
+    receipt = full._build_receipt(service, request, candidate_count=2)
+    assert service.verify_receipt(receipt)["status"] == "PASS"
+    assert receipt.publication.formal_recommendation_allowed
+    assert receipt.risk_audit.factor_constraint_pass
+    portfolio = receipt.portfolio
     assert portfolio.allocation_audit["status"] == "BEST_VERIFIED_FEASIBLE_FOUND"
+    assert portfolio.capital == Decimal("100000")
+    assert portfolio.allocation_audit["quantity_vectors_checked"] <= 4096
     assert set(portfolio.allocation_exclusions) == {unknown}
     assert tuple(position.instrument_id for position in portfolio.positions) == (known,)
     assert portfolio.factor_exposures["VALUE"] is not None

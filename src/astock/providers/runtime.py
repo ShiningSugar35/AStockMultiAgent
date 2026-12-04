@@ -20,10 +20,11 @@ import httpx
 import yaml
 
 from astock.core.credentials import credential_is_configured
-from astock.core.errors import AStockError, PublicErrorMapper
+from astock.core.errors import AStockError, LocalSourceDeferred, PublicErrorMapper
 from astock.core.hashing import content_hash
 from astock.core.object_store import ObjectStore
 from astock.core.project_root import resolve_project_root
+from astock.core.request_budget import is_request_budget_exhausted
 from astock.core.source_resilience import (
     SourceCircuitBreaker,
     SourceFailureClass,
@@ -433,6 +434,17 @@ class ProviderFactory:
         if live:
             self.source_breaker.record_success(provider_id, capability)
 
+    def defer_capability_attempt(
+        self,
+        provider_id: str,
+        capability: str,
+        *,
+        live: bool,
+    ) -> None:
+        """Release an inconclusive claim without changing source failure history."""
+        if live:
+            self.source_breaker.defer_attempt(provider_id, capability)
+
     def record_capability_failure(
         self,
         provider_id: str,
@@ -442,6 +454,11 @@ class ProviderFactory:
         live: bool,
     ) -> None:
         if not live:
+            return
+        if isinstance(error, LocalSourceDeferred) or (
+            isinstance(error, BaseException) and is_request_budget_exhausted(error)
+        ):
+            self.defer_capability_attempt(provider_id, capability, live=live)
             return
         failure_class = (
             error if isinstance(error, SourceFailureClass) else classify_source_error(error)

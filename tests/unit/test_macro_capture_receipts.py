@@ -75,10 +75,12 @@ def test_long_policy_scope_still_produces_bounded_distinct_search_requests():
         policy_public_fact_search("run", common + suffix, "预算执行 " * 400, NOW)
         for suffix in ("甲", "乙")
     )
+    assert a.query is not None
     assert len(a.query) <= 240 and len(a.expected_fact) == 1000
     assert a.evidence_scope != b.evidence_scope
     assert "预算执行" in a.query
     tail = policy_public_fact_search("run", "财政", "预算 " * 600 + "哪个地区已经拨付？", NOW)
+    assert tail.query is not None
     assert "哪个地区已经拨付？" in tail.query and "哪个地区已经拨付？" in tail.expected_fact
 
 

@@ -124,7 +124,7 @@ class DomainContractAudit:
         self._checkpoint_witnesses.clear()
         self._check(node, artifact_id, output, request)
         for key, expected in self._checkpoint_witnesses.items():
-            if self.verifier.state.get_checkpoint("research-team-task", key) != expected:
+            if self.verifier.read_state.get_checkpoint("research-team-task", key) != expected:
                 raise ValueError("research dependency changed during output verification")
 
     def _check(
@@ -189,7 +189,7 @@ class DomainContractAudit:
                 raise ValueError("holding review has unresolved evidence or rule conflicts")
             from astock.research.lifecycle_repository import LifecycleRepository
 
-            repository = LifecycleRepository(self.verifier.state, self.verifier.objects)
+            repository = LifecycleRepository(self.verifier.read_state, self.verifier.objects)
             if output.plan_id is None:
                 raise ValueError("holding review is missing its canonical monitoring plan identity")
             plan = repository.get_plan(output.plan_id)
@@ -244,7 +244,7 @@ class DomainContractAudit:
                 or artifact_id != f"DecisionPack:{decision.decision_id}"):
             raise ValueError("committee decision cannot authorize this research scope")
         self._require_company(decision.company_id, request)
-        repository = CommitteeRepository(self.verifier.state, self.verifier.objects)
+        repository = CommitteeRepository(self.verifier.read_state, self.verifier.objects)
         bundle = repository.get_bundle(decision.bundle_id)
         if bundle is None:
             raise ValueError("committee decision is missing its frozen bundle")
@@ -257,7 +257,7 @@ class DomainContractAudit:
         rules = repository.get_rules(bundle.rules_version)
         if rules is None:
             raise ValueError("committee decision has no registered rules")
-        service = CommitteeService(self.verifier.state, self.verifier.objects, rules)
+        service = CommitteeService(self.verifier.read_state, self.verifier.objects, rules)
         if service.audit(decision.decision_id)["status"] != "PASS":
             raise ValueError("committee decision failed canonical audit")
 
@@ -265,7 +265,7 @@ class DomainContractAudit:
         if output.qualitative_basis is not None:
             snapshots: list[CompanyFundamentalSnapshot] = []
             for artifact_id in output.source_artifact_ids:
-                record = self.verifier.state.artifact_record(artifact_id)
+                record = self.verifier.read_state.artifact_record(artifact_id)
                 if record is None or record["type"] != "CompanyFundamentalSnapshot":
                     continue
                 snapshot = self.verifier.load(artifact_id, CompanyFundamentalSnapshot)
@@ -304,7 +304,7 @@ class DomainContractAudit:
     def _evidence(self, evidence_ids: list[str]) -> None:
         if not evidence_ids:
             raise ValueError("domain research requires verifiable evidence")
-        repository = EvidenceRepository(self.verifier.state)
+        repository = EvidenceRepository(self.verifier.read_state)
         visible_at = self._cutoff or utc_now()
         for evidence_id in evidence_ids:
             evidence = repository.get_evidence(evidence_id)
@@ -383,7 +383,7 @@ class DomainContractAudit:
         for output_id in result.output_artifact_ids:
             output = self.verifier.load(output_id, ResearchRoleOutput)
             for member_id in output.member_artifact_ids:
-                record = self.verifier.state.artifact_record(member_id)
+                record = self.verifier.read_state.artifact_record(member_id)
                 if record is not None and record["type"] == ResearchSeedReport.__name__:
                     reports.append(self.verifier.load(member_id, ResearchSeedReport))
         if len(reports) != 1 or reports[0].status.value != "READY":
@@ -411,10 +411,10 @@ class DomainContractAudit:
             (request_id, "InvestorRequestEnvelope"),
             (f"ResearchTeamPlan:{plan.plan_id}", "ResearchTeamPlan"),
         ):
-            record = self.verifier.state.artifact_record(identifier)
+            record = self.verifier.read_state.artifact_record(identifier)
             assert record is not None
             expected[name] = str(record["object_hash"])
-        with self.verifier.state.connect() as connection:
+        with self.verifier.read_state.connect() as connection:
             rows = connection.execute(
                 "SELECT r.bundle_id FROM committee_bundle_input_index r "
                 "JOIN committee_bundle_input_index p ON r.bundle_id=p.bundle_id "
@@ -422,7 +422,7 @@ class DomainContractAudit:
                 "AND p.artifact_type='ResearchTeamPlan' AND p.object_hash=? ORDER BY r.bundle_id",
                 (expected["InvestorRequestEnvelope"], expected["ResearchTeamPlan"]),
             ).fetchall()
-        repository = CommitteeRepository(self.verifier.state, self.verifier.objects)
+        repository = CommitteeRepository(self.verifier.read_state, self.verifier.objects)
         for row in rows:
             bundle = repository.get_bundle(str(row["bundle_id"]))
             if bundle is None:
@@ -442,7 +442,7 @@ class DomainContractAudit:
         self, plan_id: str, task_id: str,
     ) -> tuple[ResearchRoleResult, list[str]]:
         checkpoint_key = f"{plan_id}:{task_id}"
-        checkpoint = self.verifier.state.get_checkpoint("research-team-task", checkpoint_key)
+        checkpoint = self.verifier.read_state.get_checkpoint("research-team-task", checkpoint_key)
         self._checkpoint_witnesses[checkpoint_key] = checkpoint
         if checkpoint is None or checkpoint["status"] != "COMPLETE":
             raise ValueError("research task dependency is not complete")
@@ -451,7 +451,7 @@ class DomainContractAudit:
             raise ValueError("research checkpoint has no registered result identity")
         result = self.verifier.load(str(artifact_id), ResearchRoleResult)
         assert isinstance(result, ResearchRoleResult)
-        record = self.verifier.state.artifact_record(str(artifact_id))
+        record = self.verifier.read_state.artifact_record(str(artifact_id))
         if record is None or record["object_hash"] != checkpoint["object_hash"]:
             raise ValueError("research checkpoint and registered result hashes differ")
         if (
@@ -490,7 +490,7 @@ class DomainContractAudit:
             ):
                 raise ValueError("research role member lineage differs from the canonical plan")
             self.verifier._check_time(output.model_dump(mode="json"), self._cutoff)
-            output_record = self.verifier.state.artifact_record(output_id)
+            output_record = self.verifier.read_state.artifact_record(output_id)
             assert output_record is not None
             if set(output.readiness_check_results) != set(task.readiness_checks) or not all(
                 output.readiness_check_results.values()
@@ -501,7 +501,7 @@ class DomainContractAudit:
             for member_id in output.member_artifact_ids:
                 from astock.investor_orchestration.output_validation import output_model
 
-                member = self.verifier.state.artifact_record(member_id)
+                member = self.verifier.read_state.artifact_record(member_id)
                 if member is None or member["object_hash"] not in output_record["input_hashes"]:
                     raise ValueError(
                         "research role member is not bound to its registered input hashes"
@@ -564,7 +564,7 @@ class DomainContractAudit:
             return False
         team = ResearchTeamService(
             project_root=Path(__file__).resolve().parents[3],
-            state=self.verifier.state, objects=self.verifier.objects,
+            state=self.verifier.read_state, objects=self.verifier.objects,
         )
         return team.reviewed_financial_member(pack, quality[0], set(output.evidence_ids))
 
@@ -577,7 +577,7 @@ class DomainContractAudit:
 
         service = ResearchTeamService(
             project_root=Path(__file__).resolve().parents[3],
-            state=self.verifier.state,
+            state=self.verifier.read_state,
             objects=self.verifier.objects,
         )
         plan = service.get_plan(output.plan_id)

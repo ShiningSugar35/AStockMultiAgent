@@ -54,6 +54,7 @@ def test_drawdown_uses_initial_nav_and_later_peaks(
     stats = portfolio_risk_statistics(_aligned(returns), np.array([1.0]))
 
     assert stats.max_drawdown == pytest.approx(expected)
+    assert stats.historical_cdar_95 is not None
     assert isfinite(stats.historical_cdar_95)
 
 

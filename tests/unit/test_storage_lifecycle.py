@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import pathlib
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -28,7 +27,7 @@ from astock.operations import (
     load_storage_lifecycle_policy,
 )
 from astock.settings import ProjectPaths
-from astock.storage_retention import ProcessIdentity
+from astock.storage_retention import ProcessIdentity, scan_file_batch
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
@@ -690,8 +689,7 @@ class TestStorageLifecycleRun:
         paths = _make_paths(tmp_path)
         paths.ensure_directories()
         state = _make_state(tmp_path)
-        sha = _dummy_sha256("f")  # 'f' is valid hex
-        obj_path = _make_object(paths.objects, sha)
+        obj_path = ObjectStore(paths.objects).put_bytes(b"f").path
         old_time = time.time() - 30 * 86400
         os.utime(obj_path, (old_time, old_time))
         objects = ObjectStore(paths.objects)
@@ -740,31 +738,73 @@ class TestStorageLifecycleRun:
         assert run.deleted_file_count == 0
         assert any("CHANGED_SINCE_PLAN" in r for r in run.skip_reasons)
 
-    def test_run_skips_windows_locked_file(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        ("winerror", "expected_reason"),
+        [(32, "LOCKED_SKIPPED"), (33, "LOCKED_SKIPPED"), (5, "PERMISSION_DENIED"),
+         (None, "DELETE_FAILED")],
+    )
+    def test_run_skips_windows_locked_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        winerror: int | None, expected_reason: str,
+    ) -> None:
         paths = _make_paths(tmp_path)
         paths.ensure_directories()
         state = _make_state(tmp_path)
-        sha = _dummy_sha256("i")
-        obj_path = _make_object(paths.objects, sha)
-        old_time = time.time() - 30 * 86400
-        os.utime(obj_path, (old_time, old_time))
         objects = ObjectStore(paths.objects)
-        service = StorageLifecycleService(paths, state, objects, _make_policy())
+        obj_path = objects.put_bytes(b"i").path
+        other = objects.put_bytes(b"j").path
+        old_time = time.time() - 30 * 86400
+        for path in (obj_path, other):
+            os.utime(path, (old_time, old_time))
+        service = StorageLifecycleService(paths, state, ObjectStore(paths.objects), _make_policy())
         plan = service.plan()
         original_unlink = Path.unlink
 
+        class SimulatedWindowsError(PermissionError):
+            def __init__(self, code: int) -> None:
+                super().__init__("access denied")
+                self.winerror = code
+
         def locked_unlink(self: Path, *args: Any, **kwargs: Any) -> None:
             if self == obj_path:
-                raise OSError("Permission denied (Windows file lock)")
+                if winerror is not None:
+                    raise SimulatedWindowsError(winerror)
+                raise OSError("I/O")
             return original_unlink(self, *args, **kwargs)
 
-        pathlib.Path.unlink = locked_unlink  # type: ignore[assignment]
-        try:
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "unlink", locked_unlink)
             run = service.run(plan, confirm=True)
-            assert run.deleted_file_count == 0
-            assert any("DELETE_FAILED" in r for r in run.skip_reasons)
-        finally:
-            pathlib.Path.unlink = original_unlink  # type: ignore[assignment]
+        assert run.deleted_file_count == 1
+        assert not other.exists()
+        assert obj_path.exists()
+        relative = obj_path.relative_to(paths.root).as_posix()
+        assert run.skip_reasons == [f"{expected_reason}:{relative}"]
+        # Re-plan rather than retrying a stale deletion decision.
+        retried = service.run(service.plan(), confirm=True)
+        assert retried.deleted_file_count == 1
+        assert not obj_path.exists()
+
+    def test_scan_permission_failure_is_incomplete(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        root = tmp_path / "scan"
+        denied = root / "denied"
+        denied.mkdir(parents=True)
+        (denied / "protected.txt").write_text("protected", encoding="utf-8")
+        visible = root / "visible.txt"
+        visible.write_text("visible", encoding="utf-8")
+        original_scandir = os.scandir
+
+        def denied_scandir(path: Any = ".") -> Any:
+            if path == denied:
+                raise PermissionError("denied")
+            return original_scandir(path)
+
+        monkeypatch.setattr(os, "scandir", denied_scandir)
+        rows, incomplete = StorageLifecycleService._scan_files(root, 20)  # noqa: SLF001
+        assert incomplete
+        assert [path for path, _ in rows] == [visible]
 
     def test_run_skips_outside_allowed_root(self, tmp_path: Path) -> None:
         paths = _make_paths(tmp_path)
@@ -1079,8 +1119,7 @@ class TestEndToEndFlow:
         paths = _make_paths(tmp_path)
         paths.ensure_directories()
         state = _make_state(tmp_path)
-        sha = _dummy_sha256("v")
-        obj_path = _make_object(paths.objects, sha)
+        obj_path = ObjectStore(paths.objects).put_bytes(b"v").path
         old_time = time.time() - 30 * 86400
         os.utime(obj_path, (old_time, old_time))
         staging_file = paths.report_staging / "old" / "report.docx"
@@ -1088,16 +1127,16 @@ class TestEndToEndFlow:
         objects = ObjectStore(paths.objects)
         service = StorageLifecycleService(paths, state, objects, _make_policy())
         plan = service.plan()
-        # At least staging file should be eligible; object may or may not be depending on hash
-        assert plan.eligible_file_count >= 1
+        assert plan.eligible_file_count == 2
         assert plan.deletion_requires_confirmation is True
         audit = service.audit(plan)
         assert audit.status == "PASS"
         assert audit.finding_codes == []
         run = service.run(plan, confirm=True)
         assert run.confirmed is True
-        assert run.deleted_file_count >= 1
+        assert run.deleted_file_count == 2
         assert run.deleted_bytes > 0
+        assert not obj_path.exists() and not staging_file.exists()
 
     def test_plan_audit_fail_blocks_run(self, tmp_path: Path) -> None:
         paths = _make_paths(tmp_path)
@@ -1494,3 +1533,894 @@ class TestOperationsCLI:
             "operations-slo-report",
         }
         assert expected.issubset(commands)
+
+
+def test_report_reference_queries_preserve_exact_names_beyond_old_limits(tmp_path: Path) -> None:
+    # Keep the scale regression cheap: exercise the actual SQL lookup against
+    # isolated minimal tables, without creating 100,000 report files.
+    paths = _make_paths(tmp_path)
+    state = StateStore(paths.state_db)
+    with state.transaction() as connection:
+        connection.execute(
+            "CREATE TABLE checkpoint (scope_type TEXT, scope_key TEXT, status TEXT)"
+        )
+        connection.execute(
+            "CREATE TABLE report_manifest (output_file_name TEXT, publish_status TEXT)"
+        )
+        connection.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<10000) "
+            "INSERT INTO checkpoint SELECT 'report',printf('old-%06d',i),'STAGED' FROM n"
+        )
+        connection.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<100000) "
+            "INSERT INTO report_manifest SELECT printf('old-%06d.docx',i),'PUBLISHED' FROM n"
+        )
+        connection.execute(
+            "INSERT INTO checkpoint VALUES ('report','retained-stage','STAGED'),"
+            "('report','failed-stage','FAILED'),('other','foreign-stage','STAGED')"
+        )
+        connection.execute(
+            "INSERT INTO report_manifest VALUES ('retained.docx','PUBLISHED'),"
+            "('failed.docx','FAILED')"
+        )
+        old_staging = connection.execute(
+            "SELECT scope_key FROM checkpoint WHERE scope_type='report' "
+            "AND status IN ('PENDING','STAGED') LIMIT 10000"
+        ).fetchall()
+        old_reports = connection.execute(
+            "SELECT output_file_name FROM report_manifest WHERE output_file_name IS NOT NULL "
+            "AND publish_status IN ('STAGED','PUBLISHED','DEGRADED') LIMIT 100000"
+        ).fetchall()
+        assert "retained-stage" not in {row[0] for row in old_staging}
+        assert "retained.docx" not in {row[0] for row in old_reports}
+    service = StorageLifecycleService(paths, state, ObjectStore(paths.objects), _make_policy())
+    assert service._active_report_staging_keys({  # noqa: SLF001
+        "retained-stage", "failed-stage", "foreign-stage", "missing-stage",
+    }) == {"retained-stage"}
+    assert service._referenced_report_output_names({  # noqa: SLF001
+        "retained.docx", "failed.docx", "missing.docx",
+    }) == {"retained.docx"}
+
+
+def test_cleanup_rechecks_new_report_references_and_preserves_independent_work(
+    tmp_path: Path,
+) -> None:
+    paths = _make_paths(tmp_path)
+    paths.ensure_directories()
+    state = _make_state(tmp_path)
+    age = time.time() - 120 * 86400
+    staged = paths.report_staging / "new-stage" / "report.docx"
+    output = paths.reports / "output" / "new-report.docx"
+    orphan = paths.runtime / "tmp" / "old.tmp"
+    for path in (staged, output, orphan):
+        _write_file(path, mtime=age)
+    service = StorageLifecycleService(paths, state, ObjectStore(paths.objects), _make_policy())
+    plan = service.plan()
+    assert all(item.eligible for item in plan.candidates)
+    state.set_checkpoint(
+        scope_type="report", scope_key="new-stage", cursor={"phase": "render"}, status="STAGED",
+    )
+    with state.transaction() as connection:
+        connection.execute(
+            "INSERT INTO report_manifest(report_key,request_hash,input_hashes_json,"
+            "template_version,renderer,renderer_version,output_format,privacy_level,"
+            "citation_level,citations_json,assets_json,output_file_name,publish_status,"
+            "publish_attempts,destination_policy,recovered_existing,created_at,"
+            "manifest_json,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                "new-report", "rh", "[]", "v1", "DOCX", "1.0", "DOCX",
+                "INTERNAL_PRIVATE", "SUMMARY", "{}", "{}", "new-report.docx",
+                "PUBLISHED", 1, "RUNTIME", 0, "2026-01-01T00:00:00Z", "{}",
+                "2026-01-01T00:00:00Z",
+            ),
+        )
+    run = service.run(plan, confirm=True)
+    assert staged.exists() and output.exists() and not orphan.exists()
+    assert run.deleted_file_count == 1
+    assert any(reason.startswith("BECAME_ACTIVE_STAGING:") for reason in run.skip_reasons)
+    assert any(reason.startswith("BECAME_REFERENCED_REPORT:") for reason in run.skip_reasons)
+
+
+def test_misplaced_hash_named_object_is_not_disposable(tmp_path: Path) -> None:
+    paths = _make_paths(tmp_path)
+    objects = ObjectStore(paths.objects)
+    service = StorageLifecycleService(paths, _make_state(tmp_path), objects, _make_policy())
+    good = objects.put_bytes(b"valid object").path
+    misplaced = paths.objects / "unknown" / good.name
+    old = time.time() - 30 * 86400
+    os.utime(good, (old, old))
+    _write_file(misplaced, good.read_bytes(), mtime=old)
+    plan = service.plan()
+    bad = next(c for c in plan.candidates if c.relative_path.endswith("unknown/" + good.name))
+    assert not bad.eligible and bad.reason == "INVALID_OBJECT_STORE_ENTRY_PROTECTED"
+    assert service.audit(plan).status == "PASS"
+    forged = plan.model_copy(update={
+        "candidates": [
+            c.model_copy(update={"eligible": True}) if c == bad else c
+            for c in plan.candidates
+        ],
+    })
+    assert service.audit(forged).status == "PASS"
+    run = service.run(forged, confirm=True)
+    assert run.skip_reasons == [
+        f"INVALID_OBJECT_STORE_ENTRY_PROTECTED:{bad.relative_path}",
+    ]
+    assert run.deleted_file_count == 1
+    assert not good.exists() and misplaced.exists()
+
+
+@pytest.mark.parametrize("explicit_disposal", [False, True])
+def test_corrupt_object_same_size_and_mtime_is_protected(
+    tmp_path: Path, explicit_disposal: bool,
+) -> None:
+    paths = _make_paths(tmp_path)
+    objects = ObjectStore(paths.objects)
+    service = StorageLifecycleService(paths, _make_state(tmp_path), objects, _make_policy())
+    corrupt = objects.put_bytes(b"abcd")
+    good = objects.put_bytes(b"safe")
+    old = time.time() - 30 * 86400
+    for item in (corrupt, good):
+        os.utime(item.path, (old, old))
+    if explicit_disposal:
+        plan = service.plan_object_disposal({corrupt.sha256, good.sha256}, reason="fixture")
+    else:
+        plan = service.plan()
+    original = corrupt.path.stat()
+    corrupt.path.write_bytes(b"wxyz")
+    os.utime(corrupt.path, ns=(original.st_atime_ns, original.st_mtime_ns))
+    assert corrupt.path.stat().st_size == original.st_size
+    assert corrupt.path.stat().st_mtime_ns == original.st_mtime_ns
+    run = service.run(plan, confirm=True)
+    relative = corrupt.path.relative_to(paths.root).as_posix()
+    assert run.skip_reasons == [f"OBJECT_HASH_MISMATCH_PROTECTED:{relative}"]
+    assert run.deleted_file_count == 1 and run.deleted_bytes == 4
+    assert corrupt.path.read_bytes() == b"wxyz" and not good.path.exists()
+
+
+def test_object_hash_read_failure_keeps_unrelated_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = _make_paths(tmp_path)
+    objects = ObjectStore(paths.objects)
+    service = StorageLifecycleService(paths, _make_state(tmp_path), objects, _make_policy())
+    obj = objects.put_bytes(b"object").path
+    old = time.time() - 30 * 86400
+    os.utime(obj, (old, old))
+    temporary = paths.runtime / "tmp" / "old.txt"
+    _write_file(temporary, mtime=old)
+    plan = service.plan()
+
+    def fail_digest(*args: Any, **kwargs: Any) -> Any:
+        raise OSError("read failed")
+
+    monkeypatch.setattr("astock.operations.hashlib.file_digest", fail_digest)
+    run = service.run(plan, confirm=True)
+    assert run.deleted_file_count == 1
+    assert obj.exists() and not temporary.exists()
+    assert run.skip_reasons == [
+        f"OBJECT_HASH_READ_FAILED:{obj.relative_to(paths.root).as_posix()}",
+    ]
+
+
+@pytest.mark.parametrize("limit_during_plan", [True, False])
+def test_object_reference_limit_does_not_stop_safe_unrelated_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit_during_plan: bool,
+) -> None:
+    paths = _make_paths(tmp_path)
+    paths.ensure_directories()
+    state = _make_state(tmp_path)
+    obj = _make_object(paths.objects, _dummy_sha256("a"))
+    old_time = time.time() - 120 * 86400
+    os.utime(obj, (old_time, old_time))
+    temporary = paths.runtime / "tmp" / "owned-old.tmp"
+    _write_file(temporary, mtime=old_time)
+    with state.transaction() as connection:
+        connection.execute("CREATE TABLE gc_reference_probe (object_hash TEXT)")
+        connection.executemany(
+            "INSERT INTO gc_reference_probe VALUES(?)",
+            [(_dummy_sha256("b"),), (_dummy_sha256("c"),)],
+        )
+    service = StorageLifecycleService(paths, state, ObjectStore(paths.objects), _make_policy())
+    if limit_during_plan:
+        monkeypatch.setattr("astock.operations._REFERENCE_SCAN_LIMIT", 1)
+    plan = service.plan()
+    candidate = next(item for item in plan.candidates if item.category == "OBJECT_STORE")
+    if limit_during_plan:
+        assert plan.scan_truncated and not candidate.eligible
+        assert candidate.reason == "OBJECT_REFERENCE_INVENTORY_INCOMPLETE"
+        assert service.audit(plan).status == "PASS"
+    else:
+        assert candidate.eligible
+        monkeypatch.setattr("astock.operations._REFERENCE_SCAN_LIMIT", 1)
+    run = service.run(plan, confirm=True)
+    assert obj.exists() and not temporary.exists() and run.deleted_file_count == 1
+    if not limit_during_plan:
+        assert any(
+            reason.startswith("OBJECT_REFERENCE_INVENTORY_INCOMPLETE:")
+            for reason in run.skip_reasons
+        )
+    # An explicit object retirement still requires complete reference inventory.
+    with pytest.raises(ValueError, match="bounded scan"):
+        service.plan_object_disposal({_dummy_sha256("a")}, reason="explicit retirement")
+
+
+def test_reference_inventory_error_is_not_treated_as_a_scan_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = _make_paths(tmp_path)
+    paths.ensure_directories()
+    state = _make_state(tmp_path)
+    _make_object(paths.objects, _dummy_sha256("a"))
+    service = StorageLifecycleService(paths, state, ObjectStore(paths.objects), _make_policy())
+
+    def failed():
+        raise ValueError("object reference inventory is incomplete")
+
+    monkeypatch.setattr(service, "_referenced_hashes", failed)
+    with pytest.raises(ValueError, match="inventory is incomplete"):
+        service.plan()
+
+
+def test_partial_tree_cleanup_keeps_authority_and_counts_observed_removal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = _make_paths(tmp_path)
+    paths.ensure_directories()
+    service = StorageLifecycleService(
+        paths, _make_state(tmp_path), ObjectStore(paths.objects), _make_policy(),
+    )
+    now = datetime(2026, 12, 2, tzinfo=UTC)
+    old = (now - timedelta(hours=48)).timestamp()
+    scratch = paths.root / ".scratchpad" / "partial-tree"
+    marker = scratch / ".cleanup-ready"
+    _write_file(marker, b"task-finished")
+    locked = scratch / "nested" / "locked.bin"
+    free_nested = scratch / "nested" / "free.bin"
+    free_root = scratch / "free.bin"
+    other = scratch / "removable-dir" / "payload.bin"
+    for path, data in (
+        (locked, b"locked"), (free_nested, b"free"), (free_root, b"root"),
+        (other, b"other"),
+    ):
+        _write_file(path, data)
+    _age_tree(scratch, old)
+    plan = service.automatic_plan(now=now)
+    candidate = next(c for c in plan.candidates if c.relative_path.endswith("partial-tree"))
+    assert candidate.eligible
+
+    original_unlink = os.unlink
+
+    class LockedFile(PermissionError):
+        winerror = 32
+
+    def unlink(path, *args, **kwargs):
+        if Path(path).name == "locked.bin":
+            raise LockedFile("sharing violation")
+        return original_unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "unlink", unlink)
+        run = service.run(plan, confirm=True)
+    assert run.deleted_file_count == 3
+    assert run.deleted_bytes == 13
+    assert run.deleted_directory_count == 1
+    assert run.skip_reasons == [
+        "PARTIAL_TREE_REMOVAL:LOCKED_SKIPPED:.scratchpad/partial-tree",
+    ]
+    assert locked.read_bytes() == b"locked"
+    assert marker.read_bytes() == b"task-finished"
+    assert not free_nested.exists() and not free_root.exists() and not other.exists()
+    # A fresh plan (after the ordinary retention interval) can finish the remainder.
+    _age_tree(scratch, old)
+    retried = service.run(service.automatic_plan(now=now), confirm=True)
+    assert retried.deleted_file_count == 2
+    assert retried.deleted_bytes == len(b"locked") + len(b"task-finished")
+    assert not scratch.exists()
+
+
+def test_partial_tree_cleanup_never_counts_unverified_concurrent_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = _make_paths(tmp_path)
+    paths.ensure_directories()
+    service = StorageLifecycleService(
+        paths, _make_state(tmp_path), ObjectStore(paths.objects), _make_policy(),
+    )
+    now = datetime(2026, 12, 2, tzinfo=UTC)
+    old = (now - timedelta(hours=48)).timestamp()
+    scratch = paths.root / ".scratchpad" / "changed-during-remove"
+    _write_file(scratch / ".cleanup-ready", b"task-finished")
+    _write_file(scratch / "payload.bin", b"payload")
+    _age_tree(scratch, old)
+    plan = service.automatic_plan(now=now)
+
+    original_unlink = Path.unlink
+
+    def unlink_and_add(self, *args, **kwargs):
+        result = original_unlink(self, *args, **kwargs)
+        if self == scratch / "payload.bin":
+            _write_file(scratch / "unexpected.bin", b"new content")
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", unlink_and_add)
+        run = service.run(plan, confirm=True)
+    assert run.deleted_file_count == run.deleted_bytes == 0
+    assert any(reason.startswith("PARTIAL_TREE_REMOVAL_UNVERIFIED:") for reason in run.skip_reasons)
+    assert (scratch / "unexpected.bin").read_bytes() == b"new content"
+    assert (scratch / ".cleanup-ready").exists()
+
+
+def test_file_scan_continues_past_protected_prefix_and_deleted_cursor(tmp_path: Path) -> None:
+    paths = _make_paths(tmp_path)
+    paths.ensure_directories()
+    state = _make_state(tmp_path)
+    root = paths.runtime / "tmp"
+    # The first two entries are too new to delete. The old implementation
+    # repeatedly inspected them and never reached later expired files.
+    for name in ("a.new", "b.new"):
+        _write_file(root / name)
+    for name in ("c.old", "d.old", "e.old"):
+        _write_file(root / name, mtime=time.time() - 48 * 3600)
+    _write_file(paths.logs / "single.log")
+    service = StorageLifecycleService(
+        paths, state, ObjectStore(paths.objects), _make_policy(scan_limit=2),
+    )
+    first = service.plan()
+    assert first.file_scan_progress is not None
+    assert first.file_scan_progress.next_after == {"RUNTIME_TMP": "b.new"}
+    assert not any(c.eligible for c in first.candidates)
+    service.persist_plan(first)
+    saved = service.load_plan(first.plan_id)
+    assert saved == first
+
+    second = service.plan(continue_from=saved)
+    assert second.file_scan_progress is not None
+    assert second.file_scan_progress.after == {"RUNTIME_TMP": "b.new"}
+    assert second.file_scan_progress.next_after == {"RUNTIME_TMP": "d.old"}
+    assert {Path(c.relative_path).name for c in second.candidates} == {"c.old", "d.old"}
+    assert service.run(second, confirm=True).deleted_file_count == 2
+    # The cursor file itself has now disappeared. No dependence on an inode,
+    # enumeration offset or retained parent directory.
+    third = service.plan(continue_from=second)
+    assert third.file_scan_progress is not None
+    assert not third.file_scan_progress.next_after
+    assert {Path(c.relative_path).name for c in third.candidates} == {"e.old"}
+    assert third.scan_truncated
+    assert service.run(third, confirm=True).deleted_file_count == 1
+    assert sorted(p.name for p in root.iterdir()) == ["a.new", "b.new"]
+    with pytest.raises(ValueError, match="no pending file scan"):
+        service.plan(continue_from=third)
+
+
+def test_nested_file_scan_is_bounded_and_does_not_revisit_earlier_subtrees(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "scan"
+    for name in ("a/aa", "a/ab", "a0", "b/ba", "b/bb", "z"):
+        _write_file(root / name)
+    original_scandir = os.scandir
+    visited_dirs: list[Path] = []
+
+    def tracked(directory: Any):
+        visited_dirs.append(Path(directory))
+        return original_scandir(directory)
+
+    monkeypatch.setattr(os, "scandir", tracked)
+    after = None
+    files: list[str] = []
+    cursors: list[str] = []
+    for _ in range(12):
+        batch = scan_file_batch(root, 1, after=after)
+        assert not batch.incomplete
+        assert len(batch.rows) <= 1
+        files.extend(path.relative_to(root).as_posix() for path, _ in batch.rows)
+        if batch.next_after is None:
+            break
+        assert batch.next_after not in cursors
+        cursors.append(batch.next_after)
+        after = batch.next_after
+        if after == "b":
+            visited_dirs.clear()
+    else:
+        pytest.fail("file scan did not terminate")
+    assert files == ["a/aa", "a/ab", "a0", "b/ba", "b/bb", "z"]
+    assert root / "a" not in visited_dirs
+    assert "a" in cursors and "b" in cursors
+
+
+def test_file_scan_errors_remain_visible_while_other_categories_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = _make_paths(tmp_path)
+    paths.ensure_directories()
+    state = _make_state(tmp_path)
+    denied = paths.runtime / "tmp" / "a-denied"
+    _write_file(denied / "hidden")
+    for name in ("b.old", "c.old", "d.old"):
+        _write_file(paths.runtime / "tmp" / name, mtime=time.time() - 48 * 3600)
+    original_scandir = os.scandir
+
+    def controlled(directory: Any):
+        if Path(directory) == denied:
+            raise PermissionError("controlled inaccessible directory")
+        return original_scandir(directory)
+
+    monkeypatch.setattr(os, "scandir", controlled)
+    service = StorageLifecycleService(
+        paths, state, ObjectStore(paths.objects), _make_policy(scan_limit=2),
+    )
+    first = service.plan()
+    assert first.file_scan_progress is not None
+    assert first.file_scan_progress.incomplete_categories == ["RUNTIME_TMP"]
+    assert first.file_scan_progress.next_after == {"RUNTIME_TMP": "b.old"}
+    assert service.audit(first).status == "PASS"
+    last = service.plan(continue_from=first)
+    assert last.file_scan_progress is not None
+    assert last.file_scan_progress.incomplete_categories == ["RUNTIME_TMP"]
+    assert not last.file_scan_progress.next_after
+    assert last.scan_truncated
+    assert service.run(last, confirm=True).deleted_file_count == 2
+    assert (denied / "hidden").exists()
+
+
+@pytest.mark.parametrize("cursor", ["", "../x", "/abs", "a/../b", "a//b", "C:/x", "a\\b"])
+def test_scan_cursor_cannot_escape_or_be_ambiguous(tmp_path: Path, cursor: str) -> None:
+    with pytest.raises(ValueError, match="canonical relative"):
+        scan_file_batch(tmp_path, 1, after=cursor)
+
+
+def test_file_scan_progress_is_bound_to_persisted_plan_identity(tmp_path: Path) -> None:
+    paths = _make_paths(tmp_path)
+    paths.ensure_directories()
+    state = _make_state(tmp_path)
+    for name in ("a.txt", "b.txt"):
+        _write_file(paths.runtime / "tmp" / name)
+    service = StorageLifecycleService(
+        paths, state, ObjectStore(paths.objects), _make_policy(scan_limit=1),
+    )
+    plan = service.plan()
+    assert plan.file_scan_progress is not None
+    service.persist_plan(plan)
+    progress = plan.file_scan_progress.model_copy(update={"next_after": {"RUNTIME_TMP": "z.txt"}})
+    tampered = plan.model_copy(update={"file_scan_progress": progress})
+    with pytest.raises(ValueError, match="identity mismatch"):
+        service.persist_plan(tampered)
+    with state.transaction() as connection:
+        connection.execute(
+            "UPDATE storage_lifecycle_plan SET plan_json=? WHERE plan_id=?",
+            (tampered.model_dump_json(), plan.plan_id),
+        )
+    assert service.load_plan(plan.plan_id) is None
+
+
+def test_cli_resumes_saved_plan_without_deleting_or_revisiting_files(tmp_path: Path) -> None:
+    import typer
+    from typer.testing import CliRunner
+
+    from astock.operations_cli import register_operations_commands
+
+    paths = _make_paths(tmp_path)
+    paths.ensure_directories()
+    state = _make_state(tmp_path)
+    policy = _make_policy(scan_limit=1)
+    _write_file(
+        tmp_path / "configs" / "storage_lifecycle.yaml",
+        policy.model_dump_json().encode("utf-8"),
+    )
+    for name in ("a.txt", "b.txt"):
+        _write_file(paths.runtime / "tmp" / name)
+    views: list[dict[str, Any]] = []
+    app = typer.Typer()
+    register_operations_commands(
+        app, lambda: (paths, state, ObjectStore(paths.objects)), views.append,
+    )
+    runner = CliRunner()
+    first = runner.invoke(app, ["storage-lifecycle-plan"])
+    assert first.exit_code == 0, first.output
+    initial_id = views[-1]["plan_id"]
+    assert views[-1]["file_scan_progress"]["next_after"] == {"RUNTIME_TMP": "a.txt"}
+    second = runner.invoke(app, ["storage-lifecycle-plan", "--continue-from", initial_id])
+    assert second.exit_code == 0, second.output
+    assert views[-1]["file_scan_progress"]["after"] == {"RUNTIME_TMP": "a.txt"}
+    assert not views[-1]["file_scan_progress"]["next_after"]
+    assert [Path(row["relative_path"]).name for row in views[-1]["candidates"]] == ["b.txt"]
+    final_id = views[-1]["plan_id"]
+    terminal = runner.invoke(app, ["storage-lifecycle-plan", "--continue-from", final_id])
+    assert terminal.exit_code == 3
+    assert views[-1]["status"] == "REJECTED"
+    assert sorted(p.name for p in (paths.runtime / "tmp").iterdir()) == ["a.txt", "b.txt"]
+
+
+def test_legacy_plan_without_file_progress_keeps_content_identity(tmp_path: Path) -> None:
+    from astock.core.hashing import content_hash
+
+    paths = _make_paths(tmp_path)
+    paths.ensure_directories()
+    state = _make_state(tmp_path)
+    service = StorageLifecycleService(paths, state, ObjectStore(paths.objects), _make_policy())
+    plan = service.plan()
+    assert plan.file_scan_progress is None
+    assert "file_scan_progress" not in plan.model_dump(mode="json")
+    previous_identity = content_hash({
+        "schema_version": "storage-lifecycle-plan-v1",
+        "policy": service.policy.model_dump(mode="json"),
+        "candidates": [candidate.model_dump(mode="json") for candidate in plan.candidates],
+        "scan_truncated": plan.scan_truncated,
+    })
+    assert previous_identity == plan.plan_id
+    service.persist_plan(plan)
+    assert service.load_plan(previous_identity) == plan
+
+
+@pytest.mark.parametrize("change_kind", ["new_nested_entry", "replace_known_entry"])
+def test_verified_tree_cleanup_never_absorbs_changed_descendants(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change_kind: str,
+) -> None:
+    paths = _make_paths(tmp_path)
+    paths.ensure_directories()
+    service = StorageLifecycleService(
+        paths, _make_state(tmp_path), ObjectStore(paths.objects), _make_policy(),
+    )
+    now = datetime(2026, 12, 2, tzinfo=UTC)
+    root = paths.root / ".scratchpad" / "nested-race"
+    branch = root / "branch"
+    marker = root / ".cleanup-ready"
+    nested_receipt = branch / "result.json"
+    trigger = branch / "a-first.bin"
+    known = branch / "z-second.bin"
+    sibling = root / "other" / "unrelated.bin"
+    for path, payload in (
+        (marker, b"task-finished"), (nested_receipt, b"prior receipt"),
+        (trigger, b"first"), (known, b"second"), (sibling, b"other"),
+    ):
+        _write_file(path, payload)
+    _age_tree(root, (now - timedelta(hours=48)).timestamp())
+    plan = service.automatic_plan(now=now)
+    candidate = next(c for c in plan.candidates if c.relative_path.endswith("nested-race"))
+    assert candidate.eligible
+
+    created = branch / "new.bin" if change_kind == "new_nested_entry" else known
+    original_unlink = Path.unlink
+
+    def unlink_and_change(self, *args, **kwargs):
+        result = original_unlink(self, *args, **kwargs)
+        if self == trigger:
+            _write_file(created, b"arrived after inventory")
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", unlink_and_change)
+        run = service.run(plan, confirm=True)
+
+    assert created.read_bytes() == b"arrived after inventory"
+    assert marker.read_bytes() == b"task-finished"
+    assert nested_receipt.read_bytes() == b"prior receipt"
+    assert not trigger.exists() and not sibling.exists()
+    if change_kind == "new_nested_entry":
+        assert not known.exists()
+    # Concurrent additions or replacements invalidate the whole observed-size
+    # difference. Do not claim it as bytes freed even if some deletes succeeded.
+    assert run.deleted_file_count == run.deleted_bytes == 0
+    assert any(reason.startswith("PARTIAL_TREE_REMOVAL_UNVERIFIED:") for reason in run.skip_reasons)
+
+
+def test_changed_nested_directory_preserves_its_own_payload_and_allows_sibling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = _make_paths(tmp_path)
+    paths.ensure_directories()
+    service = StorageLifecycleService(
+        paths, _make_state(tmp_path), ObjectStore(paths.objects), _make_policy(),
+    )
+    now = datetime(2026, 12, 2, tzinfo=UTC)
+    root = paths.root / ".scratchpad" / "changed-branch-before-entry"
+    trigger = root / "a-trigger.bin"
+    changed = root / "b-branch" / "old.bin"
+    added = changed.parent / "new.bin"
+    sibling = root / "z-sibling" / "old.bin"
+    marker = root / ".cleanup-ready"
+    for path in (trigger, changed, sibling, marker):
+        _write_file(path, b"original")
+    _age_tree(root, (now - timedelta(hours=48)).timestamp())
+    plan = service.automatic_plan(now=now)
+    original_unlink = Path.unlink
+
+    def unlink_and_add(self, *args, **kwargs):
+        result = original_unlink(self, *args, **kwargs)
+        if self == trigger:
+            _write_file(added, b"new")
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", unlink_and_add)
+        run = service.run(plan, confirm=True)
+    assert changed.read_bytes() == b"original" and added.read_bytes() == b"new"
+    assert not sibling.exists() and marker.exists()
+    assert run.deleted_file_count == run.deleted_bytes == 0
+    assert any(reason.startswith("PARTIAL_TREE_REMOVAL_UNVERIFIED:") for reason in run.skip_reasons)
+
+
+def test_object_reference_inventory_remains_consistent_across_committed_reference_move(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = _make_paths(tmp_path)
+    state = StateStore(paths.state_db)
+    moving = _dummy_sha256("moving-reference")
+    anchor = _dummy_sha256("scan-anchor")
+    with state.transaction() as connection:
+        connection.execute("CREATE TABLE first_reference (object_hash TEXT)")
+        connection.execute("CREATE TABLE later_reference (object_hash TEXT)")
+        connection.execute("INSERT INTO first_reference VALUES (?)", (anchor,))
+        connection.execute("INSERT INTO later_reference VALUES (?)", (moving,))
+    service = StorageLifecycleService(paths, state, ObjectStore(paths.objects), _make_policy())
+    original_collect = service._collect_hashes
+    committed = False
+
+    def collect_and_move(value: object, target: set[str]) -> None:
+        nonlocal committed
+        if value == anchor and not committed:
+            # Commit the move after the first table has been read but before the
+            # later table is scanned. Autocommit reads lose the moving reference.
+            with state.transaction() as writer:
+                writer.execute("INSERT INTO first_reference VALUES (?)", (moving,))
+                writer.execute("DELETE FROM later_reference WHERE object_hash=?", (moving,))
+            committed = True
+        original_collect(value, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service, "_collect_hashes", collect_and_move)
+        references = service._referenced_hashes()
+    assert committed and references == {anchor, moving}
+    # The read transaction has ended: a subsequent scan sees the committed move.
+    with state.transaction() as writer:
+        writer.execute("DELETE FROM first_reference WHERE object_hash=?", (moving,))
+    assert service._referenced_hashes() == {anchor}
+
+
+def _small_budget_service(
+    tmp_path: Path, budget: int,
+) -> tuple[ProjectPaths, StorageLifecycleService]:
+    paths = _make_paths(tmp_path)
+    paths.ensure_directories()
+    state = _make_state(tmp_path)
+    policy = _make_policy()
+    policy.automation.max_delete_bytes_per_run = budget
+    return paths, StorageLifecycleService(paths, state, ObjectStore(paths.objects), policy)
+
+
+def test_oversize_terminal_scratch_makes_bounded_progress_and_finishes(
+    tmp_path: Path,
+) -> None:
+    paths, service = _small_budget_service(tmp_path, 12)
+    root = paths.root / ".scratchpad" / "bounded"
+    marker = root / ".cleanup-ready"
+    for path, payload in (
+        (marker, b"done"), (root / "a.bin", b"a" * 8),
+        (root / "nested" / "b.bin", b"b" * 8),
+        (root / "z.bin", b"z" * 4),
+    ):
+        _write_file(path, payload)
+    now = datetime.now(UTC)
+    _age_tree(root, (now - timedelta(hours=48)).timestamp())
+    plan = service.automatic_plan(now=now)
+    candidate = next(item for item in plan.candidates if item.relative_path.endswith("bounded"))
+    assert candidate.eligible and candidate.reason == "AUTO_DELETE_BOUNDED_PAYLOAD"
+    assert candidate.byte_size == 24 and candidate.file_count == 4
+    assert candidate.tree_file_batch is not None
+    assert plan.eligible_file_count == 2 and plan.eligible_bytes == 12
+    assert service.audit(plan).status == "PASS"
+    service.persist_plan(plan)
+    recovered = service.load_plan(plan.plan_id)
+    assert recovered == plan
+    assert recovered is not None
+    first = service.run(recovered, confirm=True)
+    assert first.deleted_file_count == 2 and first.deleted_bytes == 12
+    assert first.deleted_directory_count == 0 and first.skip_reasons == []
+    assert marker.read_bytes() == b"done"
+    assert (root / "nested" / "b.bin").read_bytes() == b"b" * 8
+    assert not (root / "a.bin").exists() and not (root / "z.bin").exists()
+    replay = service.run(recovered, confirm=True)
+    assert replay.deleted_bytes == 0
+    assert any(reason.startswith("CHANGED_SINCE_PLAN:") for reason in replay.skip_reasons)
+    later = datetime.now(UTC) + timedelta(hours=48)
+    final_plan = service.automatic_plan(now=later)
+    assert final_plan.eligible_bytes == 12
+    assert all(item.tree_file_batch is None for item in final_plan.candidates)
+    final = service.run(final_plan, confirm=True)
+    assert final.deleted_bytes == 12 and final.deleted_file_count == 2
+    assert not root.exists()
+
+
+def test_large_single_file_does_not_block_independent_smaller_payload(
+    tmp_path: Path,
+) -> None:
+    paths, service = _small_budget_service(tmp_path, 10)
+    root = paths.root / ".scratchpad" / "large-single-file"
+    _write_file(root / ".cleanup-ready", b"done")
+    _write_file(root / "a-large.bin", b"x" * 25)
+    _write_file(root / "b-small.bin", b"small")
+    now = datetime.now(UTC)
+    _age_tree(root, (now - timedelta(hours=48)).timestamp())
+    plan = service.automatic_plan(now=now)
+    assert plan.eligible_bytes == 5
+    run = service.run(plan, confirm=True)
+    assert run.deleted_bytes == 5
+    assert not (root / "b-small.bin").exists()
+    assert (root / "a-large.bin").stat().st_size == 25
+    later = datetime.now(UTC) + timedelta(hours=48)
+    deferred = service.automatic_plan(now=later)
+    assert deferred.eligible_bytes == 0
+    assert deferred.candidates[0].reason == "AUTO_DELETE_BUDGET_DEFERRED"
+    assert (root / ".cleanup-ready").exists()
+
+
+def test_oversize_database_family_is_not_split_and_unrelated_cleanup_continues(
+    tmp_path: Path,
+) -> None:
+    paths, service = _small_budget_service(tmp_path, 10)
+    root = paths.root / ".scratchpad" / "database-fixture"
+    _write_file(root / ".cleanup-ready", b"done")
+    _write_file(root / "example.db", b"x" * 12)
+    _write_file(root / "example.db-wal", b"wal")
+    _write_file(root / "ordinary.bin", b"free")
+    other = paths.root / ".scratchpad" / "small-safe"
+    _write_file(other / ".cleanup-ready", b"done")
+    _write_file(other / "payload.bin", b"ok")
+    now = datetime.now(UTC)
+    for directory in (root, other):
+        _age_tree(directory, (now - timedelta(hours=48)).timestamp())
+    plan = service.automatic_plan(now=now)
+    candidate = next(item for item in plan.candidates if item.relative_path.endswith(root.name))
+    assert not candidate.eligible and candidate.tree_file_batch is None
+    assert plan.eligible_bytes == 6
+    run = service.run(plan, confirm=True)
+    assert run.deleted_bytes == 6 and not other.exists()
+    assert (root / "example.db").exists() and (root / "example.db-wal").exists()
+    assert (root / "ordinary.bin").exists()
+
+
+def test_bounded_batch_identity_is_persisted_and_revalidated(tmp_path: Path) -> None:
+    paths, service = _small_budget_service(tmp_path, 8)
+    root = paths.root / ".scratchpad" / "batch-identity"
+    _write_file(root / ".cleanup-ready", b"done")
+    _write_file(root / "a.bin", b"a" * 8)
+    _write_file(root / "b.bin", b"b" * 8)
+    now = datetime.now(UTC)
+    _age_tree(root, (now - timedelta(hours=48)).timestamp())
+    plan = service.automatic_plan(now=now)
+    candidate = plan.candidates[0]
+    assert candidate.tree_file_batch is not None
+    changed = candidate.model_copy(update={
+        "tree_file_batch": candidate.tree_file_batch.model_copy(update={"fingerprint": "0" * 64})
+    })
+    tampered = plan.model_copy(update={"candidates": [changed]})
+    with pytest.raises(ValueError, match="plan identity mismatch"):
+        service.persist_plan(tampered)
+    run = service.run(tampered, confirm=True)
+    assert run.deleted_bytes == 0
+    assert any(reason.startswith("CHANGED_SINCE_PLAN:") for reason in run.skip_reasons)
+    # A new active owner or newly created file invalidates the old root snapshot.
+    _write_file(root / "new.bin", b"arrived later")
+    run = service.run(plan, confirm=True)
+    assert run.deleted_bytes == 0
+    assert (root / "a.bin").exists() and (root / "new.bin").exists()
+
+
+def test_bounded_batch_preserves_authority_and_progress_when_selected_file_is_locked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths, service = _small_budget_service(tmp_path, 10)
+    root = paths.root / ".scratchpad" / "batch-locked"
+    marker = root / ".cleanup-ready"
+    locked = root / "a.bin"
+    free = root / "b.bin"
+    deferred = root / "c.bin"
+    for path, payload in (
+        (marker, b"done"), (locked, b"a" * 5), (free, b"b" * 5), (deferred, b"c" * 6),
+    ):
+        _write_file(path, payload)
+    now = datetime.now(UTC)
+    _age_tree(root, (now - timedelta(hours=48)).timestamp())
+    plan = service.automatic_plan(now=now)
+    assert plan.eligible_bytes == 10
+    original_unlink = Path.unlink
+
+    class LockedFile(PermissionError):
+        winerror = 32
+
+    def unlink(self, *args, **kwargs):
+        if self == locked:
+            raise LockedFile("sharing violation")
+        return original_unlink(self, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", unlink)
+        run = service.run(plan, confirm=True)
+    assert run.deleted_file_count == 1 and run.deleted_bytes == 5
+    assert run.deleted_directory_count == 0
+    assert run.skip_reasons == ["PARTIAL_TREE_REMOVAL:LOCKED_SKIPPED:.scratchpad/batch-locked"]
+    assert not free.exists() and deferred.exists() and locked.exists() and marker.exists()
+
+
+def test_bounded_batch_does_not_absorb_new_entries_or_count_unselected_removals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths, service = _small_budget_service(tmp_path, 8)
+    root = paths.root / ".scratchpad" / "batch-race"
+    marker = root / ".cleanup-ready"
+    selected = root / "a.bin"
+    unselected = root / "b.bin"
+    for path, payload in ((marker, b"done"), (selected, b"a" * 8), (unselected, b"b" * 8)):
+        _write_file(path, payload)
+    now = datetime.now(UTC)
+    _age_tree(root, (now - timedelta(hours=48)).timestamp())
+    plan = service.automatic_plan(now=now)
+    assert plan.eligible_bytes == 8
+    original_unlink = Path.unlink
+
+    def unlink(self, *args, **kwargs):
+        result = original_unlink(self, *args, **kwargs)
+        if self == selected:
+            original_unlink(unselected)
+            _write_file(root / "new.bin", b"not part of plan")
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", unlink)
+        run = service.run(plan, confirm=True)
+    assert run.deleted_file_count == run.deleted_bytes == 0
+    assert any(reason.startswith("PARTIAL_TREE_REMOVAL_UNVERIFIED:") for reason in run.skip_reasons)
+    assert (root / "new.bin").read_bytes() == b"not part of plan" and marker.exists()
+
+
+def test_multiple_bounded_scratch_roots_share_the_original_cycle_budget(tmp_path: Path) -> None:
+    paths, service = _small_budget_service(tmp_path, 10)
+    first = paths.root / ".scratchpad" / "a-old"
+    second = paths.root / ".scratchpad" / "b-old"
+    for root, small in ((first, 6), (second, 4)):
+        _write_file(root / ".cleanup-ready", b"done")
+        _write_file(root / "a-small.bin", b"a" * small)
+        _write_file(root / "z-too-big.bin", b"z" * 12)
+    now = datetime.now(UTC)
+    for root in (first, second):
+        _age_tree(root, (now - timedelta(hours=48)).timestamp())
+    plan = service.automatic_plan(now=now)
+    assert plan.eligible_file_count == 2 and plan.eligible_bytes == 10
+    assert all(item.tree_file_batch is not None for item in plan.candidates)
+    run = service.run(plan, confirm=True)
+    assert run.deleted_bytes == 10 and run.deleted_file_count == 2
+    assert all(
+        (root / ".cleanup-ready").exists() and (root / "z-too-big.bin").exists()
+        for root in (first, second)
+    )
+
+
+def test_incomplete_or_unowned_scratch_cannot_receive_a_bounded_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from astock.storage_retention import snapshot_tree
+
+    paths, service = _small_budget_service(tmp_path, 8)
+    incomplete = paths.root / ".scratchpad" / "incomplete"
+    unknown = paths.root / ".scratchpad" / "unknown"
+    _write_file(incomplete / ".cleanup-ready", b"done")
+    for root in (incomplete, unknown):
+        for index in range(4):
+            _write_file(root / f"{index}.bin", b"x" * 8)
+    now = datetime.now(UTC)
+    for root in (incomplete, unknown):
+        _age_tree(root, (now - timedelta(hours=48)).timestamp())
+
+    def limited(path, **kwargs):
+        if path == incomplete:
+            return snapshot_tree(path, max_entries=2, **kwargs)
+        return snapshot_tree(path, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr("astock.operations.snapshot_tree", limited)
+        plan = service.automatic_plan(now=now)
+    assert all(not item.eligible and item.tree_file_batch is None for item in plan.candidates)
+    assert plan.scan_truncated and plan.eligible_bytes == 0
+    assert service.audit(plan).status == "PASS"
+    assert (incomplete / "3.bin").exists() and (unknown / "3.bin").exists()

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import io
 import json
 import os
 from base64 import b64decode
 from datetime import UTC, datetime
 from pathlib import Path
+from xml.etree import ElementTree
 from zipfile import ZipFile
 
 import pytest
@@ -248,6 +250,8 @@ def test_unknown_or_corrupt_artifact_fails_closed(tmp_path: Path) -> None:
 
 
 def test_receipt_backed_public_docx_audits_embedded_caption_and_title(tmp_path: Path) -> None:
+    from astock.research.presentation import public_research_narrative
+
     service, state, objects = _service(tmp_path)
     store = InvestorOrchestrationStore(state.path)
     store.initialize()
@@ -282,6 +286,35 @@ def test_receipt_backed_public_docx_audits_embedded_caption_and_title(tmp_path: 
         document = docx.read("word/document.xml").decode()
         assert caption in document and f"{bundle.subject}报告" in document
         assert untrusted_title not in document
+        root = ElementTree.fromstring(document)
+        ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+        docx_text = "\n".join(
+            "".join(node.text or "" for node in paragraph.findall(".//w:t", ns))
+            for paragraph in root.findall(".//w:p", ns)
+        )
+        actual_rows = [
+            [tuple("".join(cell.itertext()) for cell in row.findall("w:tc", ns))
+             for row in table.findall("w:tr", ns)]
+            for table in root.findall(".//w:tbl", ns)
+        ]
+    assert actual_rows == [[table.columns, *table.rows] for table in bundle.portfolio_tables]
+    headings = {table.heading for table in bundle.portfolio_tables}
+    assert {"规划组合与资金核对", "报价来源与配置偏离", "离散配置的取舍与敏感性"} <= headings
+    md = service.publish(request.model_copy(update={"report_key": "model-tables-markdown",
+                                                    "format": ReportFormat.MD}))
+    assert md.safe_file_name
+    text = (published / md.safe_file_name).read_text(encoding="utf-8")
+    for table in bundle.portfolio_tables:
+        assert f"## {table.heading}" in text
+        for row in table.rows:
+            assert "| " + " | ".join(row) + " |" in text
+    approved = public_research_narrative(bundle)
+    for claim in (*approved.risks, *approved.change_conditions):
+        assert claim in docx_text
+        assert claim in text
+    altered = text.replace("规划股数", "实际账户成交股数", 1)
+    with pytest.raises(ValueError, match="changed the sealed research"):
+        service._audit_privacy(altered, PrivacyLevel.PUBLIC, frozen=bundle)
     private = asset.model_copy(update={"caption": r"C:\Users\fixture\Documents\private.txt"})
     unsafe = request.model_copy(update={
         "report_key": "public-chart-private", "assets": AssetManifest(assets=[private]),
@@ -461,3 +494,97 @@ def test_effective_format_is_part_of_idempotency_identity(tmp_path: Path) -> Non
     conflict = service.publish(_request(request_id="req-effective-format"))
     assert conflict.status is ReportStatus.CONFLICT
     assert conflict.degradation_reason == "REPORT_KEY_CONTENT_CONFLICT"
+
+
+@pytest.mark.parametrize("defect", ["missing-table", "changed-cell", "extra-claim"])
+def test_receipt_docx_content_defect_uses_same_audited_markdown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, defect: str,
+) -> None:
+    from docx import Document
+
+    service, state, objects = _service(tmp_path)
+    store = InvestorOrchestrationStore(state.path)
+    store.initialize()
+    receipt = _build_receipt(
+        FullResearchRecommendationService(store, objects=objects),
+        _research_request("推荐现在可以买的股票"),
+    )
+    bundle = receipt.public_research_narrative
+    assert bundle is not None and bundle.portfolio_tables
+    native_render = service._render_docx_bytes
+    markdown_render = service._render_markdown_text
+    audited: list[str] = []
+
+    def corrupt_docx(*args, **kwargs) -> bytes:
+        document = Document(io.BytesIO(native_render(*args, **kwargs)))
+        assert document.tables
+        table = document.tables[0]
+        if defect == "missing-table":
+            table._element.getparent().remove(table._element)
+        elif defect == "changed-cell":
+            table.cell(1, 0).text = "未授权替代值"
+        else:
+            document.add_paragraph("未授权新增投资判断")
+        buffer = io.BytesIO()
+        document.save(buffer)
+        return buffer.getvalue()
+
+    def track_markdown(*args, **kwargs) -> str:
+        text = markdown_render(*args, **kwargs)
+        audited.append(text)
+        return text
+
+    monkeypatch.setattr(service, "_render_docx_bytes", corrupt_docx)
+    monkeypatch.setattr(service, "_render_markdown_text", track_markdown)
+    result = service.publish(_request(
+        request_id=f"receipt-docx-defect-{defect}",
+        input_artifact_ids=[receipt.receipt_id],
+        privacy_level=PrivacyLevel.PUBLIC, citation_level=CitationLevel.FULL,
+        format=ReportFormat.DOCX,
+    ))
+    assert result.status is ReportStatus.DEGRADED
+    assert result.published_format is ReportFormat.MD
+    assert result.degradation_reason == "DOCX_RENDER_FAILED:DataQualityError"
+    assert result.safe_file_name and len(audited) == 1
+    output = Path(os.environ["ASTOCK_REPORT_ROOT"]) / result.safe_file_name
+    assert output.read_bytes() == audited[0].encode("utf-8")
+    assert not list(output.parent.glob("*.docx"))
+    for table in bundle.portfolio_tables:
+        assert table.heading in audited[0]
+
+
+def test_direct_markdown_reuses_exactly_one_audited_render(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, _state, _objects = _service(tmp_path)
+    render = service._render_markdown_text
+    outputs: list[str] = []
+
+    def observed(*args, **kwargs) -> str:
+        text = render(*args, **kwargs)
+        outputs.append(text)
+        return text
+
+    monkeypatch.setattr(service, "_render_markdown_text", observed)
+    result = service.publish(_request(request_id="once-render", format=ReportFormat.MD))
+    assert result.status is ReportStatus.PUBLISHED and result.safe_file_name
+    assert len(outputs) == 1
+    assert (Path(os.environ["ASTOCK_REPORT_ROOT"]) / result.safe_file_name).read_bytes() == (
+        outputs[0].encode("utf-8")
+    )
+
+
+def test_docx_render_path_validates_structure_only_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, _state, _objects = _service(tmp_path)
+    checked: list[Path] = []
+
+    def observed(path: Path, **kwargs):
+        checked.append(path)
+        return validate_docx(path, **kwargs)
+
+    monkeypatch.setattr("astock.reports.service.validate_docx", observed)
+    result = service.publish(_request(request_id="once-validation", format=ReportFormat.DOCX))
+    assert result.status is ReportStatus.PUBLISHED
+    assert len(checked) == 1

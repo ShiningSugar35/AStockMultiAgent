@@ -1,7 +1,7 @@
 schema_version: project-work-package-manifest-v1
 plan_id: investor-orchestration-and-regime-plan-v1
 status: CURRENT
-updated_on: 2026-12-02
+updated_on: 2026-12-04
 
 authority:
   machine_index: planning/work_packages_v1.yaml
@@ -20,7 +20,55 @@ work_packages:
   - id: WP-104
     order: 1
     title: 全额投资约束下的离散组合选择
-    status: IN_PROGRESS
+    status: BLOCKED
     priority: P0
     owner_lane: portfolio_selection
     depends_on: []
+
+  - id: WP-105
+    order: 2
+    title: 完整研究公开表达与报告交付
+    status: REVIEW
+    priority: P0
+    owner_lane: public_presentation
+    depends_on: [WP-104]
+
+  - id: WP-107
+    order: 3
+    title: 物理目录契约、单一卫生守卫与安全清理
+    status: IN_PROGRESS
+    priority: P1
+    owner_lane: storage_lifecycle
+    depends_on: []
+
+  - id: WP-108
+    order: 4
+    title: 风险关注项的两层执行、作用域和复评期限
+    status: PLANNED
+    priority: P1
+    owner_lane: research_monitoring
+    depends_on: [WP-104, WP-105]
+
+  - id: WP-109
+    order: 5
+    title: 账户事件、可用资金口径与交易增量优化
+    status: PLANNED
+    priority: P1
+    owner_lane: account_portfolio
+    depends_on: [WP-107, WP-108]
+
+  - id: WP-110
+    order: 6
+    title: 现有市场状态到三档风险预算的真实组合消费
+    status: PLANNED
+    priority: P1
+    owner_lane: regime_portfolio
+    depends_on: [WP-109]
+
+  - id: WP-111
+    order: 7
+    title: 统一影子验证、DSR/PBO复用与停止无证据的模型扩张
+    status: PLANNED
+    priority: P1
+    owner_lane: strategy_validation
+    depends_on: [WP-109, WP-110]

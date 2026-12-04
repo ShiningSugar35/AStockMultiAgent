@@ -27,10 +27,15 @@ def _run(
     *, timeout: float = 20.0, output_budget: int = 8192,
 ) -> tuple[int, dict[str, Any], Path]:
     monkeypatch.setattr(run_local_quality, "ROOT", tmp_path)
+    policy = tmp_path / "configs" / "workspace_layout_v1.yaml"
+    policy.parent.mkdir(exist_ok=True)
+    shutil.copyfile(ROOT / "configs" / "workspace_layout_v1.yaml", policy)
+    evidence_root = tmp_path / ".ai-bridge" / "quality-runs"
+    existing = set(evidence_root.glob("*/result.json"))
     exit_code = run_local_quality.run_quality(
         "python", ["-c", code], timeout_seconds=timeout, max_output_bytes=output_budget,
     )
-    receipts = list((tmp_path / ".ai-bridge" / "quality-runs").glob("*/result.json"))
+    receipts = list(set(evidence_root.glob("*/result.json")) - existing)
     assert len(receipts) == 1
     return exit_code, json.loads(receipts[0].read_text(encoding="utf-8")), receipts[0].parent
 
@@ -59,6 +64,37 @@ def _tree_code(marker: Path, *, finish: bool = False) -> str:
         "'grandchild_pid':child.pid}),encoding='utf-8'); pending.replace(marker)\n"
         + ("print('finished')\n" if finish else "time.sleep(60)\n")
     )
+
+
+def test_import_linter_default_cache_stays_in_quality_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(run_local_quality, "ROOT", tmp_path)
+    arguments = ["--no-logo"]
+    assert run_local_quality._import_linter_arguments(arguments) == [
+        "--cache-dir", str(tmp_path / ".ai-bridge" / "quality-cache" / "import-linter"),
+        "--no-logo",
+    ]
+    assert arguments == ["--no-logo"]
+
+
+def test_import_linter_rejects_redirected_default_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(run_local_quality, "ROOT", tmp_path)
+    monkeypatch.setattr(run_local_quality, "path_has_redirect", lambda root, path: True)
+    with pytest.raises(ValueError, match="without redirects"):
+        run_local_quality._import_linter_arguments([])
+    assert run_local_quality._import_linter_arguments(["--no-cache"]) == ["--no-cache"]
+
+
+@pytest.mark.parametrize("arguments", [
+    ["--no-cache", "--no-logo"],
+    ["--cache-dir", "custom-cache"],
+    ["--cache-dir=custom-cache"],
+])
+def test_import_linter_preserves_explicit_cache_choice(arguments: list[str]) -> None:
+    assert run_local_quality._import_linter_arguments(arguments) == arguments
 
 
 def test_success_keeps_compatible_receipt_and_cleans_owned_scratch(
@@ -131,7 +167,8 @@ def test_source_mutation_cannot_produce_a_pass(
 def test_timeout_reaps_command_and_descendant_and_records_terminal_state(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    marker = tmp_path / "timeout-pids.json"
+    marker = tmp_path / "runtime" / "runs" / "timeout-pids.json"
+    marker.parent.mkdir(parents=True, exist_ok=True)
     code, result, _ = _run(tmp_path, monkeypatch, _tree_code(marker), timeout=8.0)
 
     assert code == 124
@@ -146,7 +183,8 @@ def test_timeout_reaps_command_and_descendant_and_records_terminal_state(
 def test_success_also_reaps_a_lingering_owned_descendant(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    marker = tmp_path / "normal-pids.json"
+    marker = tmp_path / "runtime" / "runs" / "normal-pids.json"
+    marker.parent.mkdir(parents=True, exist_ok=True)
     code, result, _ = _run(tmp_path, monkeypatch, _tree_code(marker, finish=True))
 
     assert code == 0
@@ -180,7 +218,8 @@ def test_job_assignment_failure_cannot_start_the_quality_command(
 def test_interrupt_cancels_the_command_tree_and_records_a_terminal_receipt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    marker = tmp_path / "cancel-pids.json"
+    marker = tmp_path / "runtime" / "runs" / "cancel-pids.json"
+    marker.parent.mkdir(parents=True, exist_ok=True)
     finished = threading.Event()
 
     def interrupt_when_started() -> None:
@@ -364,3 +403,70 @@ def test_type_environment_rejects_non_pyright_or_arbitrary_path_overrides(
             type_environment=type_environment,
         )
     assert not (tmp_path / ".ai-bridge").exists()
+
+
+def test_layout_legacy_entries_do_not_block_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_path / ".legacy.tmp").write_bytes(b"old")
+    code, result, _ = _run(
+        tmp_path, monkeypatch,
+        "from pathlib import Path; "
+        "p=Path('runtime/state.sqlite-wal'); p.parent.mkdir(); p.write_bytes(b'sidecar')",
+    )
+    assert code == 0 and result["status"] == "COMPLETED"
+    layout = result["workspace_layout"]
+    assert layout["status"] == "WARN_LEGACY"
+    assert layout["legacy_count"] == 1
+    assert layout["new_findings"] == []
+    assert (tmp_path / ".legacy.tmp").read_bytes() == b"old"
+
+
+@pytest.mark.parametrize("relative", ["leaked.tmp", "runtime/new-debug.json"])
+def test_layout_new_untracked_output_fails_the_quality_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relative: str,
+) -> None:
+    code, result, directory = _run(
+        tmp_path, monkeypatch,
+        f"from pathlib import Path; p=Path({relative!r}); "
+        "p.parent.mkdir(parents=True,exist_ok=True); p.write_text('output')",
+    )
+    assert code == 3 and result["child_exit_code"] == 0
+    assert result["status"] == "FAILED"
+    assert result["failure_reason"] == "WORKSPACE_LAYOUT_REGRESSION"
+    assert result["workspace_layout"]["new_findings"] == [{
+        "scope": "runtime" if relative.startswith("runtime/") else ".",
+        "path": relative, "reason": "UNDECLARED_ENTRY", "kind": "FILE",
+    }]
+    assert result["temporary_cleanup"] == "REMOVED"
+    assert (tmp_path / relative).is_file()  # A check is never deletion authority.
+    owner = json.loads((directory / "owner.json").read_text(encoding="utf-8"))
+    assert owner["status"] == "FAILED"
+
+
+def test_layout_regression_does_not_mask_child_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    code, result, _ = _run(
+        tmp_path, monkeypatch,
+        "from pathlib import Path; Path('leaked.tmp').touch(); raise SystemExit(17)",
+    )
+    assert code == 17
+    assert result["failure_reason"] == "CHILD_EXIT_NONZERO"
+    assert result["workspace_layout"]["status"] == "FAIL"
+
+
+def test_frozen_layout_baseline_rejects_out_of_band_output_after_running_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    code, first, _ = _run(tmp_path, monkeypatch, "print('first')")
+    assert code == 0
+    (tmp_path / "between-runs.json").touch()
+    code, second, _ = _run(tmp_path, monkeypatch, "print('second')")
+    assert code == 3 and second["child_exit_code"] == 0
+    assert second["failure_reason"] == "WORKSPACE_LAYOUT_REGRESSION"
+    first_layout = first["workspace_layout"]
+    second_layout = second["workspace_layout"]
+    assert first_layout["baseline_sha256"] == second_layout["baseline_sha256"]
+    assert second_layout["new_findings"] == second_layout["out_of_band_findings"]
+    assert second_layout["out_of_band_findings"][0]["path"] == "between-runs.json"

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from itertools import combinations, product
@@ -11,13 +11,13 @@ from math import comb, prod
 from time import monotonic
 from typing import Any
 
-from astock.portfolio.discrete import BuyLimits, TradeLeg, solve_discrete
 from astock.portfolio.research_sizing import _declaration_floor, research_buy_units, staged_buy_fee
 from astock.schemas.paper import ReplayFeeSchedule
 from astock.schemas.portfolio_decision import InstrumentTradingUnitRule
 
 _ZERO = Decimal(0)
 _ONE = Decimal(1)
+SELECTION_VERSION = "full-investment-discrete-selection-v2"
 
 
 @dataclass(frozen=True)
@@ -63,6 +63,7 @@ class SelectionCandidate:
     slippage: dict[str, Decimal]
     cash: Decimal
     distance: Decimal
+    distance_squared: Decimal
 
     def summary(self) -> dict[str, Any]:
         return {
@@ -92,6 +93,7 @@ class _Search:
     remaining: int
     deadline: float
     evaluated: int = 0
+    projection_checks: int = 0
 
     def tick(self) -> bool:
         if self.remaining <= 0 or monotonic() >= self.deadline:
@@ -130,7 +132,7 @@ class _Search:
             + (self.count - len(weights)) * reference**2 + (cash / self.capital) ** 2
         )
         return SelectionCandidate(dict(sorted(shares.items())), nominal, fees, slippage,
-                                  cash, distance_sq.sqrt())
+                                  cash, distance_sq.sqrt(), distance_sq)
 
     def upper(self, shares: dict[str, int], key: str) -> int:
         """Necessary nominal bounds, valid even for joint changes under signed-factor caps."""
@@ -147,6 +149,22 @@ class _Search:
         """Search joint increases even when a signed constraint blocks one-leg changes."""
         shares = candidate.quantities.copy()
         keys = tuple(self.assets)
+        possible = {}
+        for key in keys:
+            old = shares.get(key, 0)
+            if not old and len(shares) == self.count:
+                continue
+            first = self.assets[key].next_quantity(old)
+            if first <= self.upper(shares, key):
+                possible[key] = first
+        # Inspect every direct witness before exploring joint increases with signed factors.
+        # The per-key upper bounds only decrease as other legs are increased.
+        for key, quantity in possible.items():
+            if not self.tick():
+                return None
+            if self.evaluate({**shares, key: quantity}) is not None:
+                return True
+        keys = tuple(possible)
 
         def visit(start: int) -> bool | None:
             for index in range(start, len(keys)):
@@ -175,11 +193,16 @@ class _Search:
                     shares.pop(key, None)
             return False
 
-        return visit(0)
+        return visit(0) if keys else False
+
+    def projection_feasible(self, shares: dict[str, int]) -> bool:
+        self.projection_checks += 1
+        return self.evaluate(shares) is not None
 
     def fill(self, subset: tuple[str, ...], seed: dict[str, int]) -> dict[str, int]:
         """Grow existing orders within the same list using exact split-ticket fees."""
         shares = dict(seed)
+        preserve_feasibility = self.feasible is not None and self.projection_feasible(shares)
         for key in subset:
             asset = self.assets[key]
             _, step = research_buy_units(asset.rule)
@@ -191,7 +214,10 @@ class _Search:
             while lo <= hi:
                 middle = (lo + hi) // 2
                 quantity = asset.floor(middle * step)
-                if sum(self.price(asset, quantity)) <= self.budget - other_spend:
+                feasible = (
+                    not preserve_feasibility or self.projection_feasible({**shares, key: quantity})
+                )
+                if feasible and sum(self.price(asset, quantity)) <= self.budget - other_spend:
                     best = max(best, quantity)
                     lo = middle + 1
                 else:
@@ -199,48 +225,42 @@ class _Search:
             shares[key] = best
         return shares
 
-    def proxy(self, keys: tuple[str, ...]) -> tuple[str, dict[str, int] | None]:
-        assets = [self.assets[key] for key in keys]
-        # The linear solver uses fen and a single-declaration fee estimate. Its incumbent
-        # is only a seed; all legal split tickets are repriced before ranking.
-        if any(asset.price * 100 != int(asset.price * 100) for asset in assets):
-            return "FRACTIONAL_FEN_PRICE", None
-        legs: list[TradeLeg] = []
-        for asset in assets:
-            minimum, step = research_buy_units(asset.rule)
-            maximum = self.upper({}, asset.instrument_id)
-            if maximum < minimum:
-                return "MINIMUM_UNAFFORDABLE", None
-            legs.append(TradeLeg(asset.instrument_id, 0, int(asset.price * 100), 1,
-                                 (range(minimum, maximum + 1, step),), 1 / self.count,
-                                 float(self.fee_rate + self.slip_rate)))
-        groups = tuple((asset.industry_id,) for asset in assets)
-        limits = BuyLimits((0.,) * len(legs), groups,
-                           dict.fromkeys((a.industry_id for a in assets),
-                                         float(self.industry / self.capital)),
-                           float(self.budget / self.capital), float(self.single / self.capital))
-        available = self.deadline - monotonic()
-        if available <= 0:
-            return "TIME_LIMIT", None
-        schedule = assets[0].schedule
-        if any(asset.schedule != schedule for asset in assets):
-            schedule = None
-        result, proposal = solve_discrete(legs, limits, schedule, int(self.capital * 100),
-                                         int(self.budget * 100), time_limit=min(.1, available),
-                                         node_limit=1000, relative_gap=0)
-        if proposal is not None:
-            proposal = {key: self.assets[key].floor(qty) for key, qty in proposal.items()}
-        return result.status, proposal
+
+def continuous_cash_targets(
+    industries: Mapping[str, str], *, capital: Decimal, max_total: Decimal,
+    max_single: Decimal, max_industry: Decimal,
+) -> dict[str, Decimal]:
+    """Project equal cash budgets onto the investable total and the symmetric exposure caps."""
+    remaining = capital * max_total
+    group_counts = Counter(industries.values())
+    limits = {key: min(capital * max_single, capital * max_industry / group_counts[group])
+              for key, group in industries.items()}
+    targets: dict[str, Decimal] = {}
+    for key in sorted(limits, key=lambda name: (limits[name], name)):
+        # Do not round a recurring equal share repeatedly against a shrinking denominator.
+        equal = remaining / (len(limits) - len(targets))
+        if limits[key] >= equal:
+            targets.update(dict.fromkeys(limits.keys() - targets.keys(), equal))
+            break
+        targets[key] = limits[key]
+        remaining -= limits[key]
+    return dict(sorted(targets.items()))
+
 
 def _equal_seed(
     search: _Search, keys: tuple[str, ...], minimums: dict[str, int], upper: dict[str, int],
 ) -> dict[str, int]:
-    target = search.budget / len(keys) / (1 + search.fee_rate + search.slip_rate)
+    targets = continuous_cash_targets(
+        {key: search.assets[key].industry_id for key in keys}, capital=search.capital,
+        max_total=search.budget / search.capital, max_single=search.single / search.capital,
+        max_industry=search.industry / search.capital,
+    )
+    rate = 1 + search.fee_rate + search.slip_rate
     equal = {key: min(upper[key], max(minimums[key], search.assets[key].floor(
-        int(target / search.assets[key].price)
+        int(targets[key] / (rate * search.assets[key].price))
     ))) for key in keys}
     # Begin with a cash-feasible water level even when mandatory expensive lots crowd out
-    # equal-sized orders. The exact MILP seed and finite one-step neighbours follow.
+    # equal-sized orders. Every resulting vector is verified at its exact ticket costs.
     low, high = 0, 1024
     while low < high:
         middle = (low + high + 1) // 2
@@ -256,10 +276,33 @@ def _equal_seed(
     return equal
 
 
+def _exchange_seeds(
+    search: _Search, current: SelectionCandidate, minimums: Mapping[str, int],
+) -> Iterator[dict[str, int]]:
+    """Release donor lots, then use the same refill over every held name, including the donor."""
+    keys = tuple(current.quantities)
+    pairs = sorted(
+        ((a, b) for a in keys for b in keys if a != b),
+        key=lambda pair: (current.notional[pair[1]] - current.notional[pair[0]], pair),
+    )
+    for donor, receiver in pairs:
+        asset = search.assets[donor]
+        _, step = research_buy_units(asset.rule)
+        difference = current.notional[donor] - current.notional[receiver]
+        crossing = max(1, int(difference / (2 * step * asset.price)))
+        for lots in sorted({1, 2, crossing, crossing + 1}):
+            quantity = asset.floor(current.quantities[donor] - lots * step)
+            if quantity < minimums[donor]:
+                continue
+            seed = {**current.quantities, donor: quantity}
+            order = (receiver, *(key for key in keys if key not in (donor, receiver)), donor)
+            yield search.fill(order, seed)
+
+
 def _subset_candidates(
     search: _Search, keys: tuple[str, ...], local_budget: int, statuses: Counter[str],
 ) -> tuple[list[SelectionCandidate], int, SelectionCandidate | None]:
-    """Compare exact small lattices, or deterministic equal/L1 seeds and finite neighbours."""
+    """Find terminal baskets from continuous targets, bounded exact grids and lot exchanges."""
     search.remaining = local_budget
     minimums = {key: research_buy_units(search.assets[key].rule)[0] for key in keys}
     upper = {key: search.upper(minimums, key) for key in keys}
@@ -287,41 +330,45 @@ def _subset_candidates(
             if unverified is None or candidate.distance < unverified.distance:
                 unverified = candidate
 
+    # Seed every subset before a low-quantity lattice point can consume the proof budget.
+    equal = _equal_seed(search, keys, minimums, upper)
+    for order in (keys, keys[::-1]):
+        consider(search.fill(order, equal))
+    consider(equal)
+    if not maximal and search.feasible is not None:
+        for order in (keys, keys[::-1]):
+            consider(search.fill(order, minimums))
     spaces = [range(minimums[key], upper[key] + 1, search.assets[key].rule.buy_lot_size)
               for key in keys]
-    # Every real quantity is in this superset. Invalid totals between ticket counts
-    # are rejected by the real declaration model.
-    lattice = prod(len(space) for space in spaces)
-    if lattice <= max(1, local_budget // 4):
+    if prod(len(space) for space in spaces) <= min(128, max(1, local_budget // 4)):
         statuses["SMALL_QUANTITY_GRID"] += 1
         for quantities in product(*spaces):
+            if search.remaining <= 0 or monotonic() >= search.deadline:
+                break
             consider(dict(zip(keys, quantities, strict=True)))
-            if search.remaining <= 0 or monotonic() >= search.deadline:
+    elif maximal:
+        statuses["BOUNDED_LOT_EXCHANGE"] += 1
+        for _ in range(16):
+            current = _winner(maximal)
+            for trial in _exchange_seeds(search, current, minimums):
+                if search.remaining <= 0 or monotonic() >= search.deadline:
+                    break
+                consider(trial)
+            if _winner(maximal) == current:
                 break
-        return maximal, unresolved, unverified
-
-    equal = _equal_seed(search, keys, minimums, upper)
-    seeds = [equal]
-    if len(keys) > 1:
-        status, proxy = search.proxy(keys)
-        statuses["L1_" + status] += 1
-        if proxy and all(proxy.values()) and proxy != equal:
-            seeds.append(proxy)
-    for seed in list(seeds):
-        for key in keys:
-            smaller = search.assets[key].floor(seed[key] - search.assets[key].rule.buy_lot_size)
-            if smaller >= minimums[key]:
-                seeds.append({**seed, key: smaller})
-    for seed in seeds:
-        for order in (keys, keys[::-1]):
-            if search.remaining <= 0 or monotonic() >= search.deadline:
-                break
-            consider(search.fill(order, seed))
-        consider(seed)
     return maximal, unresolved, unverified
 
 
-def _winner(candidates: Sequence[SelectionCandidate], epsilon: Decimal) -> SelectionCandidate:
+def _winner(candidates: Sequence[SelectionCandidate]) -> SelectionCandidate:
+    return min(candidates, key=lambda item: (
+        item.distance_squared, item.cash, tuple(item.quantities.items()),
+    ))
+
+
+def _legacy_winner(
+    candidates: Sequence[SelectionCandidate], epsilon: Decimal,
+) -> SelectionCandidate:
+    """Read historical v1 audits with their original tie-breaking semantics."""
     best = min(item.distance for item in candidates)
     return min((item for item in candidates if item.distance <= best + epsilon), key=lambda item: (
         -sum(item.notional.values()), sum(item.fees.values()) + sum(item.slippage.values()),
@@ -332,16 +379,16 @@ def _winner(candidates: Sequence[SelectionCandidate], epsilon: Decimal) -> Selec
 def _comparison_indices(
     roster: Mapping[str, SelectionAsset], candidates: Sequence[SelectionCandidate], count: int,
     fee_rate: Decimal, slip_rate: Decimal, epsilon: Decimal,
-    index: Callable[[SelectionCandidate], int],
+    index: Callable[[SelectionCandidate], int], *, legacy: bool = False,
 ) -> dict[str, Any]:
     def ranked(pool: Sequence[SelectionCandidate]) -> int | None:
         if not pool:
             return None
-        winner = _winner(pool, epsilon)
+        winner = _legacy_winner(pool, epsilon) if legacy else _winner(pool)
         chosen = index(winner)
         # Preserve the true distance boundary when a tolerance tie changes the winner.
         closest = min(pool, key=lambda item: item.distance)
-        if closest.distance < winner.distance:
+        if legacy and closest.distance < winner.distance:
             index(closest)
         return chosen
 
@@ -389,6 +436,7 @@ def validate_frozen_comparisons(
         _unique_assets(assets), checked, int(audit["reference_count"]),
         Decimal(str(audit["cost_rate"])), Decimal(str(audit["slippage_rate"])),
         Decimal(str(audit["absolute_distance_tolerance"])), lambda item: by_vector[signature(item)],
+        legacy=audit["schema_version"] == "full-investment-discrete-selection-v1",
     )
     for name, value in expected.items():
         if name != "security_comparisons":
@@ -532,7 +580,7 @@ def select_full_investment(
         if checked >= planned or monotonic() >= search.deadline:
             break
 
-    selected = _winner(verified, epsilon_d) if verified else None
+    selected = _winner(verified) if verified else None
     alternatives: list[dict[str, Any]] = []
     comparison_ids: dict[tuple[tuple[str, int], ...], int] = {}
 
@@ -547,18 +595,24 @@ def select_full_investment(
         roster, verified, count, fee_rate, slippage_rate, epsilon_d, index,
     )
     audit = {
-        "schema_version": "full-investment-discrete-selection-v1",
+        "schema_version": SELECTION_VERSION,
+        "selected_target_budgets": continuous_cash_targets(
+            {key: roster[key].industry_id for key in selected.quantities} if selected else {},
+            capital=capital, max_total=max_total, max_single=max_single, max_industry=max_industry,
+        ),
         "method": "EQUAL_WEIGHT_CONSTRAINED",
         "objective": "SORTED_NOMINAL_WEIGHTS_AND_RESIDUAL_CASH_L2",
         "eligible_count": len(roster), "reference_count": count,
-        "absolute_distance_tolerance": epsilon_d, "capital": capital,
+        "absolute_distance_tolerance": _ZERO, "capital": capital,
         "max_total": max_total, "max_single": max_single, "max_industry": max_industry,
         "min_count": min_count, "max_count": max_count,
         "cost_rate": fee_rate, "slippage_rate": slippage_rate,
         "subset_budget": subset_budget, "quantity_budget": quantity_budget,
         "time_limit_seconds": time_limit, "subsets_total": total_subsets,
         "subsets_examined": checked,
-        "quantity_vectors_checked": search.evaluated, "subsets_at_quantity_limit": exhausted,
+        "quantity_vectors_checked": search.evaluated,
+        "projection_feasibility_checks": search.projection_checks,
+        "subsets_at_quantity_limit": exhausted,
         "time_limit_reached": monotonic() >= search.deadline, "proxy_search": dict(statuses),
         "verified_maximal_candidates": len(verified), "unverified_maximality_count": unresolved,
         "status": "BEST_VERIFIED_FEASIBLE_FOUND" if selected else (

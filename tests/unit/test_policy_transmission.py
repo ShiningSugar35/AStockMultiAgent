@@ -99,12 +99,14 @@ def test_empty_policy_labels_require_typed_members_and_allow_repair(tmp_path, re
     }))
     assert gap["status"] == "PUBLIC_FACT_MISSING"
     assert gap["next_command"] == "web-tool-run"
-    assert gap["web_requests"][0]["operation"] == "SEARCH"
-    assert gap["web_requests"][0]["expected_fact"] == "预算由谁核定？"
+    requests = gap["web_requests"]
+    assert isinstance(requests, list) and requests
+    request = WebToolRequest.model_validate(requests[0])
+    assert request.operation == "SEARCH"
+    assert request.expected_fact == "预算由谁核定？"
     assert "artifact_id" not in gap
     web = WebToolExecutionService(ROOT, state, objects, clock=lambda: NOW)
     capability = host(observed_at=NOW, expires_at=NOW + timedelta(minutes=10))
-    request = WebToolRequest.model_validate(gap["web_requests"][0])
     handoff = web.run(request, capability)
     assert handoff["host_call"]["tool_name"] == "search_web"
     result = web.complete_host(receipt(handoff, observed_at=NOW, hits=[{
@@ -143,7 +145,9 @@ def test_empty_policy_labels_require_typed_members_and_allow_repair(tmp_path, re
         output_artifact_ids=[str(accepted["artifact_id"])],
         evidence_ids=[recovered_id],
     ))
-    assert task.task_id in team.status(plan.plan_id)["completed_tasks"]
+    completed = team.status(plan.plan_id)["completed_tasks"]
+    assert isinstance(completed, list)
+    assert task.task_id in completed
     assert team._task_checkpoint(plan.plan_id, "cio-intent") == independent
     assert team.get_plan(plan.plan_id) == plan
     assert team.status(plan.plan_id)["full_research_input_ready"] is False
@@ -183,11 +187,13 @@ def test_policy_authority_needs_a_named_actor_in_the_original():
         jurisdiction="案例地区", responsibility="在本财年负责拨款", function="BUDGET_ALLOCATION",
         source_date=NOW.date(), source=quote,
     )
-    assert PolicyResponsibility(actor="预算委员会", **values).source == quote
-    translated = PolicyResponsibility(actor="Budget Committee", source_name="预算委员会", **values)
+    assert PolicyResponsibility.model_validate({**values, "actor": "预算委员会"}).source == quote
+    translated = PolicyResponsibility.model_validate({
+        **values, "actor": "Budget Committee", "source_name": "预算委员会",
+    })
     assert translated.source.excerpt == quote.excerpt
     with pytest.raises(ValidationError, match="naming the actor"):
-        PolicyResponsibility(actor="未列名的执行机构", **values)
+        PolicyResponsibility.model_validate({**values, "actor": "未列名的执行机构"})
 
 
 def test_old_untyped_market_result_must_be_repaired_before_completion_or_replay(
@@ -231,7 +237,9 @@ def test_old_untyped_market_result_must_be_repaired_before_completion_or_replay(
         original_hashes[artifact_id] = record["object_hash"]
 
     read = FullResearchInputReadinessRequest(plan_id=plan.plan_id)
-    assert "policy-regime" in team.status(plan.plan_id)["ready_tasks"]
+    ready = team.status(plan.plan_id)["ready_tasks"]
+    assert isinstance(ready, list)
+    assert "policy-regime" in ready
     assert "TEAM_DAG_COMPLETE" in team.evaluate_readiness(read).missing_or_failed_checks
     _complete_task(team, state, objects, plan_id=plan.plan_id, task_id="policy-regime")
     assert "TEAM_DAG_COMPLETE" in team.evaluate_readiness(read).passed_checks
@@ -724,12 +732,16 @@ def test_policy_zero_evidence_gap_recovers_through_web_before_role_completion(tm
     pending = team.register_role_output(output)
     assert pending["status"] == "PUBLIC_FACT_MISSING" and "artifact_id" not in pending
     assert team._task_checkpoint(plan.plan_id, task.task_id) == checkpoint
-    assert task.task_id not in team.status(plan.plan_id)["completed_tasks"]
+    completed = team.status(plan.plan_id)["completed_tasks"]
+    assert isinstance(completed, list)
+    assert task.task_id not in completed
     with pytest.raises(ValidationError, match="requires evidence"):
         PolicyRegimeProfile(as_of=NOW, evidence_ids=[], summary="No evidence but marked complete.")
 
     web = WebToolExecutionService(ROOT, state, objects, clock=lambda: NOW)
-    request = WebToolRequest.model_validate(pending["web_requests"][0])
+    requests = pending["web_requests"]
+    assert isinstance(requests, list) and requests
+    request = WebToolRequest.model_validate(requests[0])
     view = web.run(request, host(observed_at=NOW, expires_at=NOW + timedelta(minutes=5)))
     result = web.complete_host(receipt(view, observed_at=NOW, hits=[{
         "url": "https://www.sse.com.cn/disclosure/listedinfo/policy-gap.pdf",
@@ -754,5 +766,7 @@ def test_policy_zero_evidence_gap_recovers_through_web_before_role_completion(tm
         independent_context_id="zero-policy-evidence-recovery",
         output_artifact_ids=[str(accepted["artifact_id"])], evidence_ids=[evidence_id],
     ))
-    assert task.task_id in team.status(plan.plan_id)["completed_tasks"]
+    completed = team.status(plan.plan_id)["completed_tasks"]
+    assert isinstance(completed, list)
+    assert task.task_id in completed
     assert team._task_checkpoint(plan.plan_id, "cio-intent") == independent

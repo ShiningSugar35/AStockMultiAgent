@@ -100,6 +100,7 @@ def validation_input_closure(root: Path, tests: list[str]) -> dict[str, Any]:
         "third_party/audits/**/*",
         "third_party/qualifications/**/*",
         "scripts/run_local_quality.py",
+        "scripts/workspace_layout.py",
         "scripts/plan_validation.py",
         "scripts/validation_inputs.py",
     }

@@ -13,6 +13,7 @@ from astock import schemas
 from astock.core import artifact_reading
 from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore
+from astock.investor_orchestration import verification_reads
 from astock.investor_orchestration.domain_contracts import (
     DomainContractAudit,
     uses_current_research_evidence,
@@ -108,12 +109,16 @@ class RegisteredOutputVerifier:
     ) -> None:
         self.store = store
         self.state = StateStore(store.path)
+        # Domain admission only reads; avoid reissuing writable WAL/durability PRAGMAs
+        # for every evidence/lineage lookup. Proof and draft writes retain self.state.
+        self.read_state = verification_reads.VerificationReadState(store.path)
         self.objects = objects or ObjectStore(store.path.parent / "objects" / "sha256")
         self.validation_cache = ResearchValidationCache(self.state, self.objects)
         try:
             self._validator_hash = content_hash(
                 {
                     "registered_output_verifier": inspect.getsource(type(self)),
+                    "verification_reads": inspect.getsource(verification_reads),
                     "domain_contract_audit": inspect.getsource(DomainContractAudit),
                     "research_evidence_clock": inspect.getsource(uses_current_research_evidence),
                     "artifact_reading": inspect.getsource(artifact_reading),
@@ -126,10 +131,10 @@ class RegisteredOutputVerifier:
             )
 
     def load[ModelT: BaseModel](self, artifact_id: str, model: type[ModelT]) -> ModelT:
-        record = self.state.artifact_record(artifact_id)
+        record = self.read_state.artifact_record(artifact_id)
         if record is None or record["type"] != model.__name__:
             raise ValueError("output is not registered with the required artifact type")
-        require_active_institutional_inputs(self.state, [str(record["object_hash"])])
+        require_active_institutional_inputs(self.read_state, [str(record["object_hash"])])
         return artifact_reading.decode_registered_artifact(
             self.objects.get_bytes(str(record["object_hash"])),
             model,
@@ -137,6 +142,16 @@ class RegisteredOutputVerifier:
         )
 
     def verify(
+        self,
+        node: CapabilityNode,
+        artifact_ids: tuple[str, ...],
+        request: InvestorRequestEnvelope,
+        preflight: InvestorSessionPreflightReceipt,
+    ) -> None:
+        with self.read_state.session():
+            self._verify(node, artifact_ids, request, preflight)
+
+    def _verify(
         self,
         node: CapabilityNode,
         artifact_ids: tuple[str, ...],
@@ -180,10 +195,10 @@ class RegisteredOutputVerifier:
             if current_sla:
                 payload = self.load(artifact_id, model).model_dump(mode="json")
                 self._check_time(payload, freshness_seconds=node.freshness_seconds)
-            record = self.state.artifact_record(artifact_id)
+            record = self.read_state.artifact_record(artifact_id)
             if record is not None:
                 # Mutable premise eligibility is never inherited from an immutable cache proof.
-                require_active_institutional_inputs(self.state, [str(record["object_hash"])])
+                require_active_institutional_inputs(self.read_state, [str(record["object_hash"])])
             self.validation_cache.verify_once(
                 artifact_id=artifact_id,
                 validator_hash=self._validator_hash,
@@ -293,7 +308,7 @@ class RegisteredOutputVerifier:
     def _verify_reference(self, artifact_id: str, digest: str) -> None:
         if not isinstance(artifact_id, str) or not isinstance(digest, str):
             raise ValueError("artifact lineage id/hash must be strings")
-        record = self.state.artifact_record(artifact_id)
+        record = self.read_state.artifact_record(artifact_id)
         if record is None or record["object_hash"] != digest:
             raise ValueError("artifact lineage does not match the canonical registry")
         self.objects.get_bytes(digest)
@@ -319,7 +334,7 @@ class RegisteredOutputVerifier:
         if not required:
             return
         for artifact_id, digest in receipt.input_artifact_hashes.items():
-            record = self.state.artifact_record(artifact_id)
+            record = self.read_state.artifact_record(artifact_id)
             if record is None or record["type"] != "ValuationPack":
                 continue
             if record["object_hash"] != digest:
@@ -344,7 +359,7 @@ class RegisteredOutputVerifier:
             raise ValueError("price pressure inputs differ from their frozen anchors")
         for item, anchor in zip(inputs, valuation.pressure_anchors, strict=True):
             calculated = calculate_price_pressure(
-                self.state, self.objects, item, quote, valuation.as_of,
+                self.read_state, self.objects, item, quote, valuation.as_of,
             )
             if calculated != anchor:
                 raise ValueError("price pressure differs from registered calculation inputs")
@@ -374,43 +389,63 @@ class RegisteredOutputVerifier:
         ))
 
     def _verify_linked_hashes(self, payload: dict[str, Any]) -> None:
+        requirements: list[tuple[str, frozenset[str]]] = []
+        digests: set[str] = set()
         for part in self._payload_mappings(payload):
-            stems = {"source", "decision_pack", "committee_protocol", "trading_classification"}
-            stems.update(
-                key.removesuffix("_artifact_id")
-                for key in part
-                if key.endswith("_artifact_id")
-                and key.removesuffix("_artifact_id") + "_object_hash" in part
-            )
-            for stem in stems:
-                artifact_id = part.get(f"{stem}_artifact_id")
-                digest = part.get(f"{stem}_object_hash")
-                if artifact_id is None and digest is None:
-                    continue
-                if not artifact_id or not digest:
-                    raise ValueError("artifact lineage id/hash binding is incomplete")
-                self._verify_reference(artifact_id, digest)
-            ids = part.get("source_artifact_ids", [])
-            hashes = part.get("source_object_hashes", [])
-            if not isinstance(ids, (list, tuple)) or not isinstance(hashes, (list, tuple)):
-                raise ValueError("source lineage collections must be explicit arrays")
-            if any(not isinstance(value, str) or not value for value in (*ids, *hashes)):
-                raise ValueError("source lineage collections contain invalid references")
-            if len(ids) != len(set(ids)):
-                raise ValueError("source lineage identifiers must not be duplicated")
-            # Canonical models sort IDs and hashes independently; some additionally
-            # bind source snapshots. Do not zip the two lists or invent a pairing.
-            for artifact_id in ids:
-                record = self.state.artifact_record(artifact_id)
-                if record is None or record["object_hash"] not in hashes:
-                    raise ValueError("source artifact is not bound to its declared lineage hashes")
-            for digest in set(hashes):
-                self.objects.get_bytes(digest)
-            bindings = part.get("artifact_object_hashes", {})
-            if not isinstance(bindings, dict):
-                raise ValueError("artifact lineage hash bindings must be a mapping")
-            for artifact_id, digest in bindings.items():
-                self._verify_reference(artifact_id, digest)
+            self._collect_lineage(part, requirements, digests)
+        # Fetch the union once for this validation, not one SELECT per occurrence.
+        # Re-read on every subsequent validation; mutable eligibility is checked separately.
+        records = self.read_state.artifact_records(aid for aid, _ in requirements)
+        for aid, allowed_hashes in requirements:
+            record = records.get(aid)
+            if record is None or record["object_hash"] not in allowed_hashes:
+                raise ValueError("artifact lineage does not match the canonical registry")
+        for digest in sorted(digests):
+            self.objects.get_bytes(digest)
+
+    @staticmethod
+    def _collect_lineage(
+        part: dict[str, Any], requirements: list[tuple[str, frozenset[str]]],
+        digests: set[str],
+    ) -> None:
+        def bind(artifact_id: Any, digest: Any) -> None:
+            if not isinstance(artifact_id, str) or not isinstance(digest, str):
+                raise ValueError("artifact lineage id/hash must be strings")
+            requirements.append((artifact_id, frozenset((digest,))))
+            digests.add(digest)
+
+        stems = {"source", "decision_pack", "committee_protocol", "trading_classification"}
+        stems.update(
+            key.removesuffix("_artifact_id")
+            for key in part
+            if key.endswith("_artifact_id")
+            and key.removesuffix("_artifact_id") + "_object_hash" in part
+        )
+        for stem in stems:
+            artifact_id = part.get(f"{stem}_artifact_id")
+            digest = part.get(f"{stem}_object_hash")
+            if artifact_id is None and digest is None:
+                continue
+            if not artifact_id or not digest:
+                raise ValueError("artifact lineage id/hash binding is incomplete")
+            bind(artifact_id, digest)
+        ids = part.get("source_artifact_ids", [])
+        hashes = part.get("source_object_hashes", [])
+        if not isinstance(ids, (list, tuple)) or not isinstance(hashes, (list, tuple)):
+            raise ValueError("source lineage collections must be explicit arrays")
+        if any(not isinstance(value, str) or not value for value in (*ids, *hashes)):
+            raise ValueError("source lineage collections contain invalid references")
+        if len(ids) != len(set(ids)):
+            raise ValueError("source lineage identifiers must not be duplicated")
+        # Canonical models sort IDs and hashes independently; do not invent a pairing.
+        allowed = frozenset(hashes)
+        requirements.extend((aid, allowed) for aid in ids)
+        digests.update(allowed)
+        bindings = part.get("artifact_object_hashes", {})
+        if not isinstance(bindings, dict):
+            raise ValueError("artifact lineage hash bindings must be a mapping")
+        for artifact_id, digest in bindings.items():
+            bind(artifact_id, digest)
 
     @staticmethod
     def _same_identity(left: str, right: str) -> bool:

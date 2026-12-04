@@ -24,6 +24,7 @@ routes:
     - {provider_id: sina-reference, operation: sina-exact}
     - {provider_id: eastmoney-reference, operation: eastmoney-paginated-master}
   market.calendar:
+    - {provider_id: tushare-reference, operation: tushare-calendar, markets: [XSHG, XSHE]}
     - {provider_id: baostock-reference, operation: baostock-calendar}
   market.daily_unadjusted:
     - {provider_id: tushare-reference, operation: tushare-daily, markets: [XSHG, XSHE, BJSE], daily_volume_quantum_shares: 1}
@@ -31,6 +32,7 @@ routes:
     - {provider_id: eastmoney-reference, operation: eastmoney-daily, daily_volume_quantum_shares: 100}
     - {provider_id: sina-reference, operation: sina-daily}
   corporate_actions.structured_hint:
+    - {provider_id: tushare-reference, operation: tushare-corporate-hint, markets: [XSHG, XSHE, BJSE]}
     - {provider_id: baostock-reference, operation: baostock-corporate-hint}
   corporate_actions.official_evidence:
     - {provider_id: cninfo-disclosures, operation: cninfo-official}

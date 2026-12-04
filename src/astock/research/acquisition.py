@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 from astock.core.hashing import content_hash
 from astock.core.logging import emit_operational_event
 from astock.core.object_store import ObjectStore
+from astock.core.request_budget import is_request_budget_exhausted
 from astock.core.state import StateStore
 from astock.documents.official_web import load_official_web_capture
 from astock.financial_sources import FinancialSourceParquetStore, FinancialSourceService
@@ -30,6 +31,7 @@ from astock.schemas import (
     OperationalSeverity,
     ReferenceCoverageStatus,
     ReferenceDatasetKind,
+    SourceSnapshot,
 )
 from astock.schemas.adaptation import ValidatedResearchPlan
 from astock.schemas.documents import DisclosureExchange
@@ -159,6 +161,7 @@ class CurrentResearchAcquisitionService:
             AcquisitionCapability, tuple[date, FinancialPeriodType]
         ] = {}
         period_discovery_reasons: list[str] = []
+        period_discovery_snapshots: list[SourceSnapshot] = []
         financial_discovery_done = False
         attempts: list[AcquisitionAttempt] = []
         attempt_by_capability: dict[AcquisitionCapability, AcquisitionAttempt] = {}
@@ -197,11 +200,13 @@ class CurrentResearchAcquisitionService:
                     step.capability in financial_capabilities for step in live_stage_steps
                 )
             ):
-                financial_specs, period_discovery_reasons = self._discover_financial_periods(
-                    company_id, market, current_date,
-                    allow_network=_financial_discovery_network_allowed(
-                        live_stage_steps, allow_network, network_blocked_capabilities,
-                    ),
+                financial_specs, period_discovery_reasons, period_discovery_snapshots = (
+                    self._discover_financial_periods(
+                        company_id, market, current_date,
+                        allow_network=_financial_discovery_network_allowed(
+                            live_stage_steps, allow_network, network_blocked_capabilities,
+                        ),
+                    )
                 )
                 financial_by_capability = {
                     capability: (period_end, period_type)
@@ -232,7 +237,9 @@ class CurrentResearchAcquisitionService:
                         step.capability, allow_network, network_blocked_capabilities,
                     ),
                 )
-            stage_results = self._run_parallel(tasks, max_workers=schedule.max_workers)
+            stage_results = self._run_parallel(
+                tasks, max_workers=schedule.max_workers, company_id=company_id,
+            )
             if period_discovery_reasons:
                 stage_results = [
                     item.model_copy(
@@ -260,7 +267,11 @@ class CurrentResearchAcquisitionService:
         if external_needs:
             status = CurrentResearchAcquisitionStatus.NEEDS_EXTERNAL_RESEARCH
         elif all(item.status is AcquisitionAttemptStatus.SUCCEEDED for item in core_attempts):
-            if any(item.status is not AcquisitionAttemptStatus.SUCCEEDED for item in attempts):
+            if any(
+                item.status is not AcquisitionAttemptStatus.SUCCEEDED
+                or "OFFICIAL_REVISION_CHECK_INCOMPLETE" in item.internal_reason_codes
+                for item in attempts
+            ):
                 status = CurrentResearchAcquisitionStatus.DEGRADED
             else:
                 status = CurrentResearchAcquisitionStatus.READY
@@ -268,6 +279,9 @@ class CurrentResearchAcquisitionService:
             status = CurrentResearchAcquisitionStatus.DEGRADED
 
         decision_as_of = self.clock()
+        period_snapshot_ids = list(dict.fromkeys(
+            item.snapshot_id for item in period_discovery_snapshots
+        ))
         identity_payload = {
             "company_id": company_id,
             "market": market.value,
@@ -279,6 +293,10 @@ class CurrentResearchAcquisitionService:
             "planner_plan_artifact_id": planner_plan_artifact_id,
             "reused_report_artifact_id": reused_report_id,
             "allow_network": allow_network,
+            **(
+                {"period_discovery_snapshot_ids": period_snapshot_ids}
+                if period_snapshot_ids else {}
+            ),
             "attempts": [item.model_dump(mode="json", exclude={"created_at"}) for item in attempts],
             "external_needs": [
                 item.model_dump(mode="json", exclude={"created_at"}) for item in external_needs
@@ -300,6 +318,7 @@ class CurrentResearchAcquisitionService:
             reused_report_artifact_id=reused_report_id,
             automatic_resolution_budget_seconds=schedule.automatic_resolution_budget_seconds,
             attempts=attempts,
+            period_discovery_snapshot_ids=period_snapshot_ids,
             external_research_needs=external_needs,
             manual_actions=[],
             created_at=decision_as_of,
@@ -309,6 +328,7 @@ class CurrentResearchAcquisitionService:
             schedule_ref.sha256,
             *([reused_report_hash] if reused_report_hash is not None else []),
             *self._snapshot_object_hashes(attempts),
+            *(item.object_sha256 for item in period_discovery_snapshots),
         ]
         input_hashes = list(dict.fromkeys(input_hashes))
         self.state.register_artifact(
@@ -563,75 +583,67 @@ class CurrentResearchAcquisitionService:
     ) -> tuple[
         list[tuple[AcquisitionCapability, date, FinancialPeriodType]],
         list[str],
+        list[SourceSnapshot],
     ]:
-        fallback = _current_financial_periods(current)
         if not allow_network:
-            return fallback, ["LOCAL_ONLY_REPORT_CALENDAR"]
+            return _current_financial_periods(current), ["LOCAL_ONLY_REPORT_CALENDAR"], []
         financial = self._financial_service()
-        definitions = financial.provider_factory.definitions_for_capability(
-            "financial.report_period_index"
-        )
+        factory = financial.provider_factory
+        capability = "financial.report_period_index"
+        definitions = factory.definitions_for_capability(capability)
+        preferred = financial.config.provider_order[0]
+        definitions.sort(key=lambda item: item.provider_id != preferred)
         reasons: list[str] = []
+        snapshots: list[SourceSnapshot] = []
+        eligible: set[date] = set()
         for definition in definitions:
-            provider = financial.providers.get(definition.provider_id)
-            if provider is None:
-                candidate = financial.provider_factory.create(definition.provider_id)
-                provider = candidate if hasattr(candidate, "discover_report_periods") else None
-            discover = getattr(provider, "discover_report_periods", None)
-            if not callable(discover):
-                reasons.append(f"REPORT_PERIOD_INDEX_UNAVAILABLE:{definition.provider_id}")
+            provider_id = definition.provider_id
+            if not factory.claim_capability_attempt(provider_id, capability, live=True):
+                reasons.append(f"REPORT_PERIOD_INDEX_CIRCUIT_OPEN:{provider_id}")
                 continue
             try:
-                discovery_result = discover(company_id, market, live=True)
-                if not isinstance(discovery_result, tuple) or len(discovery_result) != 2:
-                    raise ValueError("report-period provider returned an invalid contract")
-                dates = discovery_result[0]
-                if not isinstance(dates, list) or any(not isinstance(item, date) for item in dates):
+                provider = financial.providers.get(provider_id) or factory.create(provider_id)
+                discover = getattr(provider, "discover_report_periods", None)
+                if not callable(discover):
+                    raise ValueError("report-period provider unavailable")
+                result = discover(company_id, market, live=True)
+                if not isinstance(result, tuple) or len(result) != 2:
+                    raise ValueError("report-period provider returned invalid result")
+                dates, snapshot = result
+                if not isinstance(snapshot, SourceSnapshot):
+                    raise ValueError("report-period provider returned invalid provenance")
+                registered = self.state.get_snapshot(snapshot.snapshot_id)
+                if (
+                    registered is None or registered.object_sha256 != snapshot.object_sha256
+                    or not self.objects.verify(snapshot.object_sha256)
+                ):
+                    raise ValueError("report-period source is not registered and intact")
+                if not isinstance(dates, list) or any(
+                    type(item) is not date or (item.month, item.day) not in {
+                        (3, 31), (6, 30), (9, 30), (12, 31),
+                    } for item in dates
+                ):
                     raise ValueError("report-period provider returned invalid dates")
             except Exception as exc:
-                reasons.extend(
-                    [
-                        f"REPORT_PERIOD_INDEX_FAILED:{definition.provider_id}",
-                        f"EXCEPTION:{type(exc).__name__}",
-                    ]
-                )
+                if is_request_budget_exhausted(exc):
+                    factory.defer_capability_attempt(provider_id, capability, live=True)
+                    reasons.append("REPORT_PERIOD_INDEX_BUDGET_EXHAUSTED")
+                    break
+                factory.record_capability_failure(provider_id, capability, exc, live=True)
+                reasons.extend([
+                    f"REPORT_PERIOD_INDEX_FAILED:{provider_id}", f"EXCEPTION:{type(exc).__name__}",
+                ])
                 continue
-            eligible = sorted({item for item in dates if item <= current}, reverse=True)
-            annual_candidates = [item for item in eligible if item.month == 12]
-            if not annual_candidates:
-                reasons.append(f"REPORT_PERIOD_INDEX_NO_ANNUAL:{definition.provider_id}")
-                continue
-            annual_date = annual_candidates[0]
-            annual = (
-                AcquisitionCapability.FINANCIAL_ANNUAL,
-                annual_date,
-                FinancialPeriodType.ANNUAL,
-            )
-            interim_candidates = [
-                item for item in eligible if item > annual_date and item.month in {3, 6, 9}
-            ]
-            if not interim_candidates:
-                return [annual, fallback[1]], [
-                    *reasons,
-                    f"REPORT_PERIOD_INDEX_USED:{definition.provider_id}",
-                    "CONSERVATIVE_INTERIM_CALENDAR_FALLBACK",
-                ]
-            interim_date = interim_candidates[0]
-            interim_type = (
-                FinancialPeriodType.SEMIANNUAL
-                if interim_date.month == 6
-                else FinancialPeriodType.QUARTERLY
-            )
-            interim = (
-                AcquisitionCapability.FINANCIAL_LATEST_INTERIM,
-                interim_date,
-                interim_type,
-            )
-            return [annual, interim], [
-                *reasons,
-                f"REPORT_PERIOD_INDEX_USED:{definition.provider_id}",
-            ]
-        return fallback, [*reasons, "CONSERVATIVE_REPORT_CALENDAR_FALLBACK"]
+            factory.record_capability_success(provider_id, capability, live=True)
+            snapshots.append(snapshot)
+            eligible.update(item for item in dates if item <= current)
+            reasons.append(f"REPORT_PERIOD_INDEX_USED:{provider_id}")
+            specs, gaps = _select_financial_period_hints(current, eligible)
+            if not gaps:
+                return specs, reasons, snapshots
+            reasons.append(f"REPORT_PERIOD_INDEX_INCOMPLETE:{provider_id}")
+        specs, gaps = _select_financial_period_hints(current, eligible)
+        return specs, [*reasons, *gaps], snapshots
 
     def _task_for_capability(
         self,
@@ -711,13 +723,30 @@ class CurrentResearchAcquisitionService:
         tasks: dict[AcquisitionCapability, Callable[[], AcquisitionAttempt]],
         *,
         max_workers: int,
+        company_id: str,
     ) -> list[AcquisitionAttempt]:
+        from astock.research.resource_meter import (
+            record_span_counts,
+            research_span,
+            research_worker,
+        )
+
+        def measured(capability: AcquisitionCapability, task: Callable[[], AcquisitionAttempt]):
+            with research_worker(), research_span(
+                f"acquisition.{capability.value}", stage="DEEP_RESEARCH",
+                candidate_id=company_id,
+            ):
+                record_span_counts(input_count=1)
+                result = task()
+                record_span_counts(output_count=result.record_count)
+                return result
+
         if not tasks:
             return []
         results: dict[AcquisitionCapability, AcquisitionAttempt] = {}
         with ThreadPoolExecutor(max_workers=min(max_workers, len(tasks))) as executor:
             futures = {
-                executor.submit(copy_context().run, task): capability
+                executor.submit(copy_context().run, measured, capability, task): capability
                 for capability, task in tasks.items()
             }
             for future in as_completed(futures):
@@ -964,12 +993,19 @@ class CurrentResearchAcquisitionService:
             provider_path=provider_path,
             fallback_used=(
                 len(report.provider_ids) > 1
-                or any("FALLBACK" in code for code in report.reason_codes)
+                or any(code.endswith("_FALLBACK_USED") for code in report.reason_codes)
+                or "EXISTING_CERTIFIED_RELEASE_REUSED" in report.reason_codes
+                or "OFFICIAL_DOCUMENT_RECOVERY_USED" in report.reason_codes
             ),
-            record_count=report.coverage.certified_fact_count,
+            record_count=(report.coverage.source_observation_count
+                          if status is AcquisitionAttemptStatus.PARTIAL
+                          else report.coverage.certified_fact_count),
             latency_ms=_latency_ms(started),
             internal_reason_codes=sorted(set(report.reason_codes)),
-            source_snapshot_ids=list(dict.fromkeys(report.raw_snapshot_ids)),
+            source_snapshot_ids=list(dict.fromkeys([
+                *report.raw_snapshot_ids,
+                *([report.official_snapshot_id] if report.official_snapshot_id else []),
+            ])),
         )
 
     def _financial_secondary_hint_attempt(
@@ -1077,6 +1113,31 @@ def _shanghai_acquisition_dates(started_at: datetime) -> tuple[date, date]:
         current_date if local_started_at.time() >= time(15, 0) else current_date - timedelta(days=1)
     )
     return current_date, daily_market_end
+
+
+def _select_financial_period_hints(
+    current: date, eligible: set[date],
+) -> tuple[list[tuple[AcquisitionCapability, date, FinancialPeriodType]], list[str]]:
+    """An incomplete index guides acquisition, never proves a newer report absent."""
+    fallback = _current_financial_periods(current)
+    if not eligible:
+        return fallback, ["CONSERVATIVE_REPORT_CALENDAR_FALLBACK"]
+    annual_date = max((item for item in eligible if item.month == 12), default=None)
+    interim_date = max((item for item in eligible if item.month in {3, 6, 9}), default=None)
+    annual_floor = date(current.year - (1 if current.month >= 5 else 2), 12, 31)
+    gaps: list[str] = []
+    if annual_date is None or annual_date < annual_floor:
+        annual_date = fallback[0][1]
+        gaps.append("CONSERVATIVE_ANNUAL_CALENDAR_FALLBACK")
+    if interim_date is None or interim_date < fallback[1][1]:
+        interim_date = fallback[1][1]
+        gaps.append("CONSERVATIVE_INTERIM_CALENDAR_FALLBACK")
+    return [
+        (AcquisitionCapability.FINANCIAL_ANNUAL, annual_date, FinancialPeriodType.ANNUAL),
+        (AcquisitionCapability.FINANCIAL_LATEST_INTERIM, interim_date,
+         FinancialPeriodType.SEMIANNUAL if interim_date.month == 6
+         else FinancialPeriodType.QUARTERLY),
+    ], gaps
 
 
 def _current_financial_periods(

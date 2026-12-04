@@ -245,7 +245,7 @@ class WebToolExecutionService:
             self.repository.finish_acquisition(
                 head["acquisition_id"], head["generation"], status=payload["status"],
                 now=self.clock(), observed_at=datetime.fromisoformat(payload["observed_at"]),
-                result_hash=artifact["object_hash"],
+                result_hash=artifact["object_hash"], allow_superseded_receipt=True,
             )
         return payload
 
@@ -294,6 +294,7 @@ class WebToolExecutionService:
         self.repository.finish_acquisition(
             acquisition["acquisition_id"], acquisition["generation"], status=status,
             result_hash=ref.sha256, observed_at=observed_at, now=self.clock(),
+            allow_superseded_receipt=True,
         )
         return payload
 
@@ -486,42 +487,58 @@ class WebToolExecutionService:
 
         identity, fresh_after = self._pdf_shared_scope(request, selection, proposal)
         budget = current_request_budget()
-        can_start = allow_network and (
-            budget is None or (budget.remaining_seconds() > 0 and budget.remaining_attempts() > 0)
-        )
-        acquisition, acquired = self.repository.claim_acquisition(
-            identity, provider="official-pdf", domain=urlsplit(identity["target"]).hostname or "",
-            policy=self.policy, now=self.clock(), deadline_at=self._shared_deadline(request),
-            fresh_after=fresh_after, allow_start=can_start,
-        )
-        if "generation" not in acquisition:
-            if allow_network and not can_start:
-                raise RequestBudgetExhausted("Official PDF request budget exhausted")
-            if allow_network:
-                raise ValueError(acquisition.get("reason_code") or acquisition["status"])
-            return None
-        if acquired:
-            return self._download_shared_original(acquisition, proposal)
-        payload = self._shared_result(acquisition)
-        if payload is None and not allow_network:
-            return None
-        deadline = time.monotonic() + max(
-            0.0, (self._shared_deadline(request) - self.clock()).total_seconds(),
-        )
-        while payload is None:
-            if acquisition["status"] == "UNKNOWN":
-                raise RuntimeError("Shared original completion is unknown; do not redispatch")
-            if time.monotonic() >= deadline:
-                raise TimeoutError("Shared original owner did not complete within this request")
-            time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
-            current = self.repository.acquisition(acquisition["acquisition_id"], self.clock())
-            if current is not None and current["generation"] == acquisition["generation"]:
-                acquisition = current
+        deadline_at = self._shared_deadline(request)
+        deadline = time.monotonic() + max(0.0, (deadline_at - self.clock()).total_seconds())
+        # A frozen non-dispatch is safe to reclaim, without restarting the request
+        # clock or replaying a real/unknown transport. Bound contention recovery.
+        reclaimed = False
+        while True:
+            can_start = allow_network and self.clock() < deadline_at and (
+                time.monotonic() < deadline
+                and (budget is None or (
+                    budget.remaining_seconds() > 0 and budget.remaining_attempts() > 0
+                ))
+            )
+            acquisition, acquired = self.repository.claim_acquisition(
+                identity, provider="official-pdf",
+                domain=urlsplit(identity["target"]).hostname or "",
+                policy=self.policy, now=self.clock(), deadline_at=deadline_at,
+                fresh_after=fresh_after, allow_start=can_start,
+            )
+            if "generation" not in acquisition:
+                if allow_network and not can_start:
+                    raise RequestBudgetExhausted("Official PDF request budget exhausted")
+                if allow_network:
+                    raise ValueError(acquisition.get("reason_code") or acquisition["status"])
+                return None
+            if acquired:
+                return self._download_shared_original(acquisition, proposal, deadline=deadline)
             payload = self._shared_result(acquisition)
-        return self._validated_shared_original(payload, proposal, fresh_after)
+            if payload is None and not allow_network:
+                return None
+            while payload is None:
+                if acquisition["status"] == "UNKNOWN":
+                    raise RuntimeError("Shared original completion is unknown; do not redispatch")
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Shared original owner did not complete within this request")
+                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+                current = self.repository.acquisition(acquisition["acquisition_id"], self.clock())
+                if current is not None and current["generation"] == acquisition["generation"]:
+                    acquisition = current
+                payload = self._shared_result(acquisition)
+            if (
+                payload["kind"] == "OFFICIAL_PDF" and payload["status"] == "FAILED"
+                and payload["result"].get("reason_code") == "SHARED_NOT_DISPATCHED"
+            ):
+                if not allow_network:
+                    return None
+                if not reclaimed:
+                    reclaimed = True
+                    continue
+            return self._validated_shared_original(payload, proposal, fresh_after)
 
     def _download_shared_original(
-        self, acquisition: dict[str, Any], proposal: AgentSourceProposal,
+        self, acquisition: dict[str, Any], proposal: AgentSourceProposal, *, deadline: float,
     ) -> tuple[bytes, datetime, str, tuple[str, ...]]:
         from astock.core.request_budget import RequestBudgetExhausted
         from astock.core.source_policy_gate import SourcePolicyGate
@@ -533,16 +550,38 @@ class WebToolExecutionService:
             self.repository.start_acquisition(
                 acquisition["acquisition_id"], acquisition["generation"], self.clock(),
             )
+            remaining = min(
+                self.policy.timeout_seconds, deadline - time.monotonic(),
+                (datetime.fromisoformat(acquisition["lease_expires_at"])
+                 - self.clock()).total_seconds(),
+            )
+            if remaining <= 0:
+                raise RequestBudgetExhausted("Official PDF operation deadline exhausted")
             started = True
             downloaded = fetch_official_pdf(
-                proposal, gate=SourcePolicyGate(), timeout_seconds=self.policy.timeout_seconds,
+                proposal, gate=SourcePolicyGate(), timeout_seconds=remaining,
                 max_bytes=self.policy.max_document_bytes,
                 max_redirects=self.policy.max_document_redirects,
+                use_configured_local_proxy=self.policy.official_pdf_use_configured_local_proxy,
                 before_hop=lambda url: self.repository.move_acquisition_domain(
                     acquisition["acquisition_id"], acquisition["generation"],
                     urlsplit(url).hostname or "", policy=self.policy, now=self.clock(),
                 ),
             )
+        except (ValueError, RequestBudgetExhausted, ConnectionError, TimeoutError) as exc:
+            # A definite transport failure produced no usable PDF. Releasing this
+            # generation permits a later bounded retry; an interruption stays UNKNOWN.
+            if not started and isinstance(exc, (ConnectionError, TimeoutError)):
+                raise
+            self._freeze_shared_result(
+                acquisition, kind="OFFICIAL_PDF", status="FAILED", observed_at=self.clock(),
+                result={"reason_code": type(exc).__name__.upper()}, input_hashes=[],
+            )
+            frozen = True
+            raise
+        else:
+            # Storage/publication failures after the download are not transport
+            # failures. Preserve the existing unknown/committed-receipt recovery.
             raw_ref = self.objects.put_bytes(downloaded.content)
             observed = self.clock()
             self._freeze_shared_result(
@@ -555,13 +594,6 @@ class WebToolExecutionService:
             )
             frozen = True
             return downloaded.content, observed, downloaded.final_url, downloaded.redirect_chain
-        except (ValueError, RequestBudgetExhausted) as exc:
-            self._freeze_shared_result(
-                acquisition, kind="OFFICIAL_PDF", status="FAILED", observed_at=self.clock(),
-                result={"reason_code": type(exc).__name__.upper()}, input_hashes=[],
-            )
-            frozen = True
-            raise
         finally:
             if not frozen:
                 self._close_shared_dispatch(acquisition, started=started)

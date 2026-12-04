@@ -1469,8 +1469,8 @@ def test_fully_funded_basket_cannot_buy_an_additional_unit(
     assert spent + receipt.portfolio.cash == principal
     for position in receipt.portfolio.positions:
         assert position.sizing is not None
-        expected_budget = Decimal(principal) if candidate_count == 1 else position.target_amount
-        assert position.sizing.budget_before_rounding == expected_budget
+        assert position.sizing.budget_basis == "PRE_ROUNDING_CASH_TARGET"
+        assert position.sizing.budget_before_rounding == Decimal(principal) / candidate_count
     if principal == 100000 and candidate_count == 3:
         assert {p.target_shares for p in receipt.portfolio.positions} == {3300}
 
@@ -1570,14 +1570,21 @@ def test_bare_symbol_replay_requires_frozen_seed_lineage(
         service.seal_receipt(payload)
 
 
-def test_allocation_budget_cannot_hide_an_explicit_cap() -> None:
+@pytest.mark.parametrize("refill_from_cost", (False, True))
+def test_allocation_budget_cannot_hide_an_explicit_cap(refill_from_cost: bool) -> None:
     service = FullResearchRecommendationService()
     restricted = _request("本金10万元，请推荐股票").model_copy(update={
         "metadata": {"portfolio_assumptions": {"max_single_weight": 0.25}},
     })
     receipt = _build_receipt(service, restricted)
     payload = receipt.model_dump()
-    payload["portfolio"]["positions"][0]["sizing"]["budget_before_rounding"] = Decimal("100000")
+    position = payload["portfolio"]["positions"][0]
+    forged = position["target_amount"] if refill_from_cost else Decimal("100000")
+    assert position["sizing"]["budget_before_rounding"] != forged
+    position["sizing"]["budget_before_rounding"] = forged
+    if refill_from_cost:
+        audit = payload["portfolio"]["allocation_audit"]
+        audit["selected_target_budgets"][position["instrument_id"]] = forged
     with pytest.raises(ValueError, match="full-investment allocation differs"):
         service.seal_receipt(payload)
 
@@ -1619,6 +1626,7 @@ def test_registered_legacy_allocation_receipt_still_replays(tmp_path: Path) -> N
     positions = {}
     for position in payload["portfolio"]["positions"]:
         position["sizing"].pop("allocation_mode")
+        position["sizing"].pop("budget_basis")
         position["sizing"]["budget_before_rounding"] = Decimal("25000")
         position["sizing"]["risk_budget_weight"] = Decimal("0.25")
         positions[position["instrument_id"]] = PortfolioPositionPlan.model_validate(position)
@@ -1657,6 +1665,11 @@ def test_old_single_asset_cost_budget_only_replays_from_registered_bytes(tmp_pat
     payload = current.model_dump(exclude={"receipt_id", "receipt_hash"})
     position, = payload["portfolio"]["positions"]
     assert position["sizing"]["budget_before_rounding"] > position["target_amount"]
+    audit = payload["portfolio"]["allocation_audit"]
+    audit["schema_version"] = "full-investment-discrete-selection-v1"
+    audit.pop("selected_target_budgets")
+    audit["method_source"] = "portfolio-manager/EQUAL_WEIGHT_CONSTRAINED/v1"
+    position["sizing"].pop("budget_basis")
     position["sizing"]["budget_before_rounding"] = position["target_amount"]
     historical = RecommendationResearchReceipt.model_validate({**current.model_dump(), **payload})
     historical_narrative = narrative_from_receipt(
@@ -1700,7 +1713,9 @@ def test_full_investment_public_projection_explains_residual_without_kelly_disco
         "portfolio": receipt.portfolio.model_copy(update={
             "allocation_audit": {},
             "positions": (position.model_copy(update={
-                "sizing": position.sizing.model_copy(update={"allocation_mode": None}),
+                "sizing": position.sizing.model_copy(update={
+                    "allocation_mode": None, "budget_basis": None,
+                }),
             }),),
         }),
     })

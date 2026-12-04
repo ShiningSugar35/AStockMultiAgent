@@ -6,11 +6,13 @@ import fnmatch
 import hashlib
 import json
 import os
-import shutil
 import stat
+from collections import defaultdict
+from collections.abc import Iterator
 from dataclasses import dataclass
+from heapq import nsmallest
 from itertools import islice
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Literal
 
 
@@ -28,6 +30,8 @@ class TreeSnapshot:
     contains_workspace_control: bool = False
     root_identity: tuple[int, int] | None = None
     contains_runtime_storage: bool = False
+    entries: tuple[tuple[str, os.stat_result], ...] = ()
+    root_mtime_ns: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,7 +117,23 @@ def path_has_redirect(root: Path, path: Path) -> bool:
         return True
 
 
-def snapshot_tree(root: Path, *, max_entries: int = 100_000) -> TreeSnapshot:
+def _inventory_entry_stat(path: str, cached: os.stat_result) -> os.stat_result:
+    """Use real Windows file IDs only when verifying a deletion."""
+    if os.name != "nt":
+        return cached
+    actual = Path(path).lstat()
+    if (
+        actual.st_mode, actual.st_size, actual.st_mtime_ns, actual.st_file_attributes,
+    ) != (
+        cached.st_mode, cached.st_size, cached.st_mtime_ns, cached.st_file_attributes,
+    ):
+        raise OSError("filesystem entry changed during inventory")
+    return actual
+
+
+def snapshot_tree(
+    root: Path, *, max_entries: int = 100_000, capture_entries: bool = False,
+) -> TreeSnapshot:
     """Measure an owned tree without following redirects; incomplete scans cannot delete."""
 
     if root.is_symlink() or root.is_junction():
@@ -123,10 +143,12 @@ def snapshot_tree(root: Path, *, max_entries: int = 100_000) -> TreeSnapshot:
     byte_size = file_count = dir_count = latest_mtime_ns = visited = links = 0
     complete = True
     owner_files: list[Path] = []
+    inventory: list[tuple[str, os.stat_result]] = []
     contains_control_state = False
     contains_workspace_control = False
     contains_runtime_storage = False
     root_identity = None
+    root_mtime_ns = None
     digest = hashlib.sha256()
     stack = [root]
     while stack:
@@ -135,6 +157,7 @@ def snapshot_tree(root: Path, *, max_entries: int = 100_000) -> TreeSnapshot:
             current_stat = current.lstat()
             if current == root and current_stat.st_ino:
                 root_identity = (current_stat.st_dev, current_stat.st_ino)
+                root_mtime_ns = current_stat.st_mtime_ns
             latest_mtime_ns = max(latest_mtime_ns, current_stat.st_mtime_ns)
         except OSError:
             complete = False
@@ -156,12 +179,19 @@ def snapshot_tree(root: Path, *, max_entries: int = 100_000) -> TreeSnapshot:
                 for entry in children:
                     try:
                         entry_stat = entry.stat(follow_symlinks=False)
+                        identity_stat = (
+                            _inventory_entry_stat(entry.path, entry_stat)
+                            if capture_entries else None
+                        )
                     except OSError:
                         complete = False
                         continue
                     latest_mtime_ns = max(latest_mtime_ns, entry_stat.st_mtime_ns)
+                    relative = Path(entry.path).relative_to(root).as_posix()
+                    if identity_stat is not None:
+                        inventory.append((relative, identity_stat))
                     digest.update(json.dumps((
-                        Path(entry.path).relative_to(root).as_posix(),
+                        relative,
                         entry_stat.st_size, entry_stat.st_mtime_ns,
                         entry_stat.st_mode, entry_stat.st_ino,
                     ), ensure_ascii=True, separators=(",", ":")).encode("ascii"))
@@ -198,8 +228,120 @@ def snapshot_tree(root: Path, *, max_entries: int = 100_000) -> TreeSnapshot:
     return TreeSnapshot(
         byte_size, file_count, dir_count, latest_mtime_ns,
         digest.hexdigest(), complete, links, tuple(owner_files), contains_control_state,
-        contains_workspace_control, root_identity, contains_runtime_storage,
+        contains_workspace_control, root_identity, contains_runtime_storage, tuple(inventory),
+        root_mtime_ns,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class FileScanBatch:
+    rows: list[tuple[Path, os.stat_result]]
+    next_after: str | None = None
+    incomplete: bool = False
+
+
+def _cursor_parts(after: str | None) -> tuple[str, ...]:
+    if after is None:
+        return ()
+    path = PurePosixPath(after)
+    if (
+        not path.parts or path.is_absolute() or ".." in path.parts
+        or path.as_posix() != after or "\\" in after or ":" in after
+    ):
+        raise ValueError("file scan cursor must be a canonical relative path")
+    return path.parts
+
+
+def _scan_directory_entries(
+    root: Path, after: tuple[str, ...], limit: int,
+) -> Iterator[tuple[tuple[str, ...], Path, os.stat_result | None]]:
+    """Ordered depth-first scan, pruning already visited siblings and subtrees."""
+    def children(directory: Path, prefix: tuple[str, ...]) -> list[os.DirEntry[str]]:
+        # Retain only one bounded page of names in each directory. Enumeration
+        # itself may still inspect the names in a wide directory.
+        threshold = after[len(prefix)] if after[:len(prefix)] == prefix and (
+            len(after) > len(prefix)
+        ) else ""
+        with os.scandir(directory) as entries:
+            return nsmallest(
+                limit + 2, (entry for entry in entries if entry.name >= threshold),
+                key=lambda entry: entry.name,
+            )
+
+    pending: list[tuple[tuple[str, ...], Iterator[os.DirEntry[str]]]] = []
+    try:
+        pending.append(((), iter(children(root, ()))))
+    except OSError:
+        yield (), root, None
+    while pending:
+        prefix, entries = pending[-1]
+        entry = next(entries, None)
+        if entry is None:
+            pending.pop()
+            continue
+        key = (*prefix, entry.name)
+        path = Path(entry.path)
+        ancestor = after[:len(key)] == key
+        if key <= after and not ancestor:
+            continue
+        try:
+            info = entry.stat(follow_symlinks=False)
+        except OSError:
+            yield key, path, None
+            continue
+        redirected = stat.S_ISLNK(info.st_mode) or (
+            getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        )
+        if redirected:
+            yield key, path, None
+            continue
+        if key > after:
+            yield key, path, info
+        if stat.S_ISDIR(info.st_mode):
+            try:
+                if path.is_symlink() or path.is_junction():
+                    raise OSError("directory redirected during scan")
+                pending.append((key, iter(children(path, key))))
+            except OSError:
+                yield key, path, None
+
+
+def scan_file_batch(root: Path, limit: int, *, after: str | None = None) -> FileScanBatch:
+    """Bound new entry visits, not only regular files; resume even after deletions.
+
+    A cursor describes an ordered namespace, not a consistent filesystem snapshot.
+    New entries behind it are discovered on a later fresh scan.
+    """
+    if limit < 1:
+        raise ValueError("file scan limit must be positive")
+    cursor = _cursor_parts(after)
+    try:
+        info = root.lstat()
+    except FileNotFoundError:
+        return FileScanBatch([])
+    except OSError:
+        return FileScanBatch([], incomplete=True)
+    if not stat.S_ISDIR(info.st_mode) or (
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    ):
+        return FileScanBatch([], incomplete=True)
+    rows: list[tuple[Path, os.stat_result]] = []
+    visited = 0
+    last = cursor
+    incomplete = False
+    for key, path, info in _scan_directory_entries(root, cursor, limit):
+        if key <= last:
+            incomplete |= info is None
+            continue
+        if visited >= limit:
+            return FileScanBatch(rows, "/".join(last), incomplete)
+        visited += 1
+        last = key
+        if info is None:
+            incomplete = True
+        elif stat.S_ISREG(info.st_mode):
+            rows.append((path, info))
+    return FileScanBatch(rows, incomplete=incomplete)
 
 
 def iter_matching_tree_roots(root: Path, patterns: list[str], *, max_depth: int) -> list[Path]:
@@ -264,10 +406,215 @@ def active_linked_worktree_roots(project_root: Path) -> set[Path]:
     return roots
 
 
-def remove_tree(path: Path) -> None:
-    """Delete one owned tree; callers are responsible for all safety checks."""
+def _same_entry(original: os.stat_result, current: os.stat_result) -> bool:
+    if (original.st_dev, original.st_ino, original.st_mode) != (
+        current.st_dev, current.st_ino, current.st_mode,
+    ):
+        return False
+    if getattr(original, "st_file_attributes", 0) != getattr(current, "st_file_attributes", 0):
+        return False
+    if stat.S_ISDIR(original.st_mode):
+        # Removing children legitimately changes directory metadata.
+        return True
+    return (original.st_size, original.st_mtime_ns) == (
+        current.st_size, current.st_mtime_ns,
+    )
 
-    shutil.rmtree(path)
+
+def observed_tree_removal(
+    root: Path, before: TreeSnapshot, *, allowed_names: frozenset[str] | None = None,
+) -> tuple[int, int, int] | None:
+    """Measure absent original entries after a partial removal of the same owned tree."""
+    after = snapshot_tree(root, capture_entries=True)
+    if not after.complete or after.root_identity != before.root_identity:
+        return None
+    old = dict(before.entries)
+    for name, info in after.entries:
+        if name not in old or not _same_entry(old[name], info):
+            return None
+    removed = set(old) - {name for name, _ in after.entries}
+    if allowed_names is not None and not removed <= allowed_names:
+        return None
+    files = dirs = byte_size = 0
+    for name in removed:
+        info = old[name]
+        if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            continue
+        if stat.S_ISREG(info.st_mode):
+            files += 1
+            byte_size += info.st_size
+        elif stat.S_ISDIR(info.st_mode):
+            dirs += 1
+    return files, dirs, byte_size
+
+
+_DISPOSAL_RECEIPTS = frozenset({".cleanup-ready", "owner.json", "result.json"})
+
+
+@dataclass(frozen=True, slots=True)
+class TreeFileBatch:
+    """A bounded selection from an already verified disposable scratch tree."""
+
+    names: tuple[str, ...]
+    byte_size: int
+    fingerprint: str
+
+
+def _database_family_name(name: str) -> bool:
+    return name.casefold().endswith(
+        (".db", ".sqlite", ".sqlite3", "-wal", "-shm", "-journal")
+    )
+
+
+def select_tree_file_batch(before: TreeSnapshot, max_bytes: int) -> TreeFileBatch | None:
+    """Choose ordinary independent payload files; never split database families or receipts."""
+    if max_bytes <= 0 or not before.complete or before.root_identity is None:
+        return None
+    if before.contains_control_state or before.contains_workspace_control or any(
+        _database_family_name(PurePosixPath(name).name) for name, _ in before.entries
+    ):
+        return None
+    selected: list[str] = []
+    used = 0
+    digest = hashlib.sha256()
+    for name, info in sorted(before.entries, key=lambda entry: entry[0]):
+        if (
+            PurePosixPath(name).name.casefold() in _DISPOSAL_RECEIPTS
+            or not stat.S_ISREG(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or not 0 < info.st_size <= max_bytes - used
+        ):
+            continue
+        selected.append(name)
+        used += info.st_size
+        digest.update(json.dumps((
+            name, info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns,
+        ), ensure_ascii=True, separators=(",", ":")).encode("ascii"))
+        if used == max_bytes:
+            break
+    if not selected:
+        return None
+    return TreeFileBatch(tuple(selected), used, digest.hexdigest())
+
+
+def _ordinary_directory(info: os.stat_result) -> bool:
+    return stat.S_ISDIR(info.st_mode) and not (
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def _verified_tree_entry(
+    root: Path, before: TreeSnapshot, entries: dict[tuple[str, ...], os.stat_result],
+    key: tuple[str, ...],
+) -> tuple[Path, os.stat_result]:
+    """Check only the target and its recorded ancestors, never follow a new redirect."""
+    current = root
+    info = current.lstat()
+    if (info.st_dev, info.st_ino) != before.root_identity or not _ordinary_directory(info):
+        raise OSError("verified tree root changed")
+    for depth, name in enumerate(key, 1):
+        current /= name
+        info = current.lstat()
+        if not _same_entry(entries[key[:depth]], info):
+            raise OSError("verified tree entry changed")
+        if depth < len(key) and not _ordinary_directory(info):
+            raise OSError("verified tree ancestor changed")
+    return current, info
+
+
+def _remove_verified_leaf(path: Path, info: os.stat_result) -> None:
+    if stat.S_ISLNK(info.st_mode):
+        path.unlink()
+    elif getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        if not path.is_junction():
+            raise PermissionError("unrecognized filesystem redirect")
+        path.rmdir()
+    elif stat.S_ISREG(info.st_mode):
+        path.unlink()
+    else:
+        raise PermissionError("unrecognized filesystem entry")
+
+
+def _remove_tree_directory(
+    root: Path, before: TreeSnapshot, entries: dict[tuple[str, ...], os.stat_result],
+    key: tuple[str, ...], proofs: list[tuple[str, ...]],
+) -> None:
+    path, _ = _verified_tree_entry(root, before, entries, key)
+    if proofs:
+        # Keep the authority for a later retry if any payload or new entry remains.
+        with os.scandir(path) as scanned:
+            remaining = {entry.name for entry in islice(scanned, len(proofs) + 1)}
+        if remaining != {proof[-1] for proof in proofs}:
+            raise OSError("verified tree has unexpected remaining entries")
+        for proof in sorted(proofs, key=lambda item: item[-1].casefold() == ".cleanup-ready"):
+            child, info = _verified_tree_entry(root, before, entries, proof)
+            _remove_verified_leaf(child, info)
+    path, _ = _verified_tree_entry(root, before, entries, key)
+    # Unlike rmtree, rmdir cannot absorb an unobserved descendant.
+    path.rmdir()
+
+
+def _batch_path_components(batch: TreeFileBatch) -> set[tuple[str, ...]]:
+    selected: set[tuple[str, ...]] = set()
+    for name in batch.names:
+        parts = PurePosixPath(name).parts
+        selected.update(parts[:depth] for depth in range(1, len(parts) + 1))
+    return selected
+
+
+def remove_tree(
+    path: Path, before: TreeSnapshot, *, file_batch: TreeFileBatch | None = None,
+) -> None:
+    """Delete verified entries, children before parents; a payload batch keeps directories.
+
+    A changed or locked branch does not stop unrelated branches. Disposal receipts
+    survive incomplete cleanup of their directory. No recursive deletion of new
+    descendants is permitted; this is not an atomic filesystem snapshot or lock.
+    """
+    if not before.complete or before.root_identity is None or before.root_mtime_ns is None:
+        raise OSError("verified tree inventory is incomplete")
+    entries = {PurePosixPath(name).parts: info for name, info in before.entries}
+    selected_paths = (
+        _batch_path_components(file_batch) if file_batch is not None else None
+    )
+    children: dict[tuple[str, ...], list[tuple[str, ...]]] = defaultdict(list)
+    proofs: dict[tuple[str, ...], list[tuple[str, ...]]] = defaultdict(list)
+    for key, info in entries.items():
+        if key[-1].casefold() in _DISPOSAL_RECEIPTS and not _ordinary_directory(info):
+            proofs[key[:-1]].append(key)
+        elif selected_paths is None or key in selected_paths:
+            children[key[:-1]].append(key)
+
+    first_failure: OSError | None = None
+    failed: set[tuple[str, ...]] = set()
+    stack: list[tuple[tuple[str, ...], bool]] = [((), False)]
+    while stack:
+        key, closing = stack.pop()
+        try:
+            if closing:
+                if key not in failed:
+                    if file_batch is None:
+                        _remove_tree_directory(path, before, entries, key, proofs[key])
+                else:
+                    failed.add(key[:-1])
+                continue
+            child, info = _verified_tree_entry(path, before, entries, key)
+            if not _ordinary_directory(info):
+                _remove_verified_leaf(child, info)
+                continue
+            expected_mtime = entries[key].st_mtime_ns if key else before.root_mtime_ns
+            if info.st_mtime_ns != expected_mtime:
+                raise OSError("verified directory changed before removal")
+            for proof in proofs[key]:
+                _verified_tree_entry(path, before, entries, proof)
+            stack.append((key, True))
+            stack.extend((item, False) for item in reversed(children[key]))
+        except OSError as exc:
+            if first_failure is None:
+                first_failure = exc
+            failed.add(key[:-1])
+    if first_failure is not None:
+        raise first_failure
 
 
 __all__ = [
@@ -276,7 +623,9 @@ __all__ = [
     "active_linked_worktree_roots",
     "iter_matching_tree_roots",
     "path_has_redirect",
+    "observed_tree_removal",
     "process_identity",
+    "select_tree_file_batch",
     "remove_tree",
     "snapshot_tree",
 ]

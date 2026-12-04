@@ -21,7 +21,7 @@ from uuid import uuid4
 
 import yaml
 
-from astock.core.errors import FailureClass, ProviderError
+from astock.core.errors import FailureClass, LocalSourceDeferred
 from astock.core.hashing import canonical_json_bytes, content_hash, sha256_bytes
 from astock.core.request_budget import RequestBudgetExhausted, current_request_budget
 from astock.core.state import StateStore
@@ -244,11 +244,21 @@ class OwnedNetworkRepository:
         self, key: str, generation: int, *, status: str, now: datetime,
         result_hash: str | None = None, observed_at: datetime | None = None,
         reason_code: str | None = None,
+        allow_superseded_receipt: bool = False,
     ) -> dict[str, Any]:
         if status not in {"SUCCEEDED", "FAILED", "UNKNOWN", "NOT_DISPATCHED"}:
             raise ValueError("Invalid shared acquisition terminal status")
+        if allow_superseded_receipt and not result_hash:
+            raise ValueError("Superseded completion requires a frozen receipt")
         with self.state.transaction() as connection:
             cursor = _read(connection, NETWORK_SCOPE, key)
+            # Only verified immutable receipt callers may finish an older generation.
+            # The comparison and no-op share the same transaction as a normal finish.
+            if (
+                allow_superseded_receipt and cursor is not None
+                and cursor["generation"] > generation
+            ):
+                return cursor
             if cursor is None or cursor["generation"] != generation:
                 raise ValueError("Shared result belongs to another acquisition generation")
             if cursor.get("result_hash") not in {None, result_hash}:
@@ -319,7 +329,7 @@ def owned_network_request(
         now=now, deadline_at=now + timedelta(seconds=remaining), fresh_after=now,
     )
     if not acquired:
-        raise ProviderError(
+        raise LocalSourceDeferred(
             "Owned network capacity is occupied", failure_class=FailureClass.RATE_LIMITED,
             retryable=False, details={"reason_code": acquisition.get("reason_code")},
         )

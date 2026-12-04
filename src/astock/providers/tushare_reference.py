@@ -23,11 +23,14 @@ from astock.providers.tushare_structured import (
     TushareStructuredProvider,
 )
 from astock.schemas import (
+    CorporateActionObservation,
+    CorporateActionStatus,
     DailyBarObservation,
     InstrumentRecord,
     InstrumentType,
     Market,
     SourceSnapshot,
+    TradingSession,
 )
 
 _SUFFIX = {Market.XSHG: "SH", Market.XSHE: "SZ", Market.BJSE: "BJ"}
@@ -137,6 +140,30 @@ class TushareReferenceProvider(TushareStructuredProvider):
         })
         result, snapshot = self._capture(request)
         return normalize_daily(result["rows"], snapshot, symbol, market, start, end), snapshot
+
+    def fetch_calendar(
+        self, market: Market, start: date, end: date, *, live: bool = False,
+    ) -> tuple[list[TradingSession], SourceSnapshot]:
+        if not live or market not in {Market.XSHG, Market.XSHE}:
+            raise ValueError("Tushare calendar requires a live supported exchange")
+        request = TushareQueryRequest(endpoint="trade_cal", params={
+            "exchange": _EXCHANGE[market],
+            "start_date": start.strftime("%Y%m%d"), "end_date": end.strftime("%Y%m%d"),
+        })
+        result, snapshot = self._capture(request)
+        return normalize_calendar(result["rows"], snapshot, market, start, end), snapshot
+
+    def fetch_corporate_action_hints(
+        self, symbol: str, market: Market, start: date, end: date, *, live: bool = False,
+    ) -> tuple[list[CorporateActionObservation], SourceSnapshot]:
+        if not live:
+            raise ValueError("Tushare recorded corporate actions are unavailable")
+        # One security history request serves every bounded consumer via the shared cache.
+        request = TushareQueryRequest(
+            endpoint="dividend", params={"ts_code": _code(symbol, market)}, max_rows=2000,
+        )
+        result, snapshot = self._capture(request)
+        return normalize_dividends(result["rows"], snapshot, symbol, market, start, end), snapshot
 
     def valuation_metrics(
         self, symbol: str, market: Market, session: date,
@@ -336,24 +363,31 @@ def load_metric_capture(
     ):
         raise ValueError("Tushare metric endpoint mismatch")
     raw = json.loads(objects.get_bytes(capture.source_object_hash))
-    rows = [dict(zip(raw["data"]["fields"], item, strict=True)) for item in raw["data"]["items"]]
-    selected = [row for row in rows if content_hash(row) == capture.row_hash]
-    if (
-        len(selected) != 1
-        or normalize_tushare_metrics(capture.endpoint, selected[0]) != capture.metrics
-    ):
+    row = _select_metric_row(raw["data"], capture)
+    if normalize_tushare_metrics(capture.endpoint, row) != capture.metrics:
         raise ValueError("Tushare metric normalization differs from original response")
-    row = selected[0]
-    period = str(row.get("trade_date") or row.get("quarter") or row.get("month"))
-    if period != capture.period:
-        raise ValueError("Tushare metric period mismatch")
-    if capture.endpoint == "daily_basic":
-        market, symbol = subject_id.split(":", 1)
-        if row["ts_code"] != _code(symbol, Market(market)):
-            raise ValueError("Tushare daily metric security mismatch")
-    elif subject_id != "CN":
-        raise ValueError("Tushare macro subject must be CN")
     return capture
+
+
+def _select_metric_row(data: dict[str, Any], capture: TushareMetricCapture) -> dict[str, Any]:
+    """Filter by hashed identity fields before expensive canonical row hashing."""
+    code = None
+    if capture.endpoint == "daily_basic":
+        market, symbol = capture.subject_id.split(":", 1)
+        code = _code(symbol, Market(market))
+    elif capture.subject_id != "CN":
+        raise ValueError("Tushare macro subject must be CN")
+    selected = []
+    for item in data["items"]:
+        row = dict(zip(data["fields"], item, strict=True))
+        period = str(row.get("trade_date") or row.get("quarter") or row.get("month"))
+        if period != capture.period or (code is not None and row.get("ts_code") != code):
+            continue
+        if content_hash(row) == capture.row_hash:
+            selected.append(row)
+    if len(selected) != 1:
+        raise ValueError("Tushare metric normalization differs from original response")
+    return selected[0]
 
 
 def normalize_tushare_metrics(endpoint: str, row: dict[str, Any]) -> tuple[TushareMetric, ...]:
@@ -446,6 +480,81 @@ def normalize_instruments(
             available_to_system_at=snapshot.available_to_system_at,
         ))
     return sorted(records, key=lambda item: item.instrument_id)
+
+
+def normalize_calendar(
+    rows: list[dict[str, Any]], snapshot: SourceSnapshot, market: Market,
+    start: date, end: date,
+) -> list[TradingSession]:
+    if market not in {Market.XSHG, Market.XSHE}:
+        raise ValueError("Unsupported Tushare calendar exchange")
+    records: list[TradingSession] = []
+    seen: set[date] = set()
+    for row in rows:
+        day = _optional_date(row["cal_date"])
+        if (
+            day is None or not start <= day <= end or day in seen
+            or row["exchange"] != _EXCHANGE[market] or str(row["is_open"]) not in {"0", "1"}
+        ):
+            raise ValueError("Tushare calendar contains invalid or duplicate sessions")
+        seen.add(day)
+        records.append(TradingSession(
+            created_at=snapshot.available_to_system_at,
+            exchange=market, session_date=day, is_open=str(row["is_open"]) == "1",
+            source_snapshot_id=snapshot.snapshot_id,
+            available_to_system_at=snapshot.available_to_system_at,
+        ))
+    return sorted(records, key=lambda item: item.session_date)
+
+
+def normalize_dividends(
+    rows: list[dict[str, Any]], snapshot: SourceSnapshot, symbol: str, market: Market,
+    start: date, end: date,
+) -> list[CorporateActionObservation]:
+    """Vendor implementation hints only; raw history retains every proposal and revision."""
+    records: dict[str, CorporateActionObservation] = {}
+    for row in rows:
+        if row["ts_code"] != _code(symbol, market):
+            raise ValueError("Tushare dividend security mismatch")
+        if row["div_proc"] != "实施":
+            continue
+        announcement = (
+            _optional_date(row.get("imp_ann_date")) or _optional_date(row.get("ann_date"))
+        )
+        ex_date = _optional_date(row.get("ex_date"))
+        event_date = ex_date or announcement
+        if event_date is None or not start <= event_date <= end:
+            continue
+        terms = {key: str(value) for key, value in row.items()
+                 if key != "ts_code" and value is not None and value != ""}
+        cash, stock, bonus, reserve = (
+            _decimal(row[key]) if row.get(key) is not None else None
+            for key in ("cash_div_tax", "stk_div", "stk_bo_rate", "stk_co_rate")
+        )
+        if any(value is not None and value < 0 for value in (cash, stock, bonus, reserve)):
+            raise ValueError("Tushare dividend amount cannot be negative")
+        if any(value is not None and value > 0 for value in (stock, bonus, reserve)):
+            action_type = "STOCK_DISTRIBUTION_HINT"
+        elif cash is not None and cash > 0:
+            action_type = "CASH_DIVIDEND_HINT"
+        else:
+            action_type = "DISTRIBUTION_HINT"
+        period = _optional_date(row.get("end_date"))
+        observation_id = content_hash({
+            "source": snapshot.object_sha256, "row": row, "mapping": "tushare-dividend-v1",
+        })
+        records[observation_id] = CorporateActionObservation(
+            created_at=snapshot.available_to_system_at,
+            observation_id=observation_id, instrument_id=f"{market.value}:{symbol}",
+            market=market, symbol=symbol, action_type=action_type,
+            report_period=str(period.year) if period else None,
+            announcement_date=announcement, ex_date=ex_date,
+            status=CorporateActionStatus.DISCOVERED_STRUCTURED, structured_terms=terms,
+            source_snapshot_id=snapshot.snapshot_id,
+            available_to_system_at=snapshot.available_to_system_at, ledger_eligible=False,
+        )
+    return sorted(records.values(), key=lambda item: (item.ex_date or item.announcement_date
+                  or date.min, item.observation_id))
 
 
 def normalize_daily(

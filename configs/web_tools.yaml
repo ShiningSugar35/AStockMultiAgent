@@ -4,6 +4,8 @@ host_capability_max_age_seconds: 1800
 max_results: 8
 max_response_bytes: 1048576
 timeout_seconds: 30
+# Reuse the operator's loopback HTTP proxy only for TLS-verified, DNS-pinned originals.
+official_pdf_use_configured_local_proxy: true
 # Only used after an explicit host capability gap; missing/unknown host is a handoff.
 deepseek_enabled: true
 max_paid_per_request: 4

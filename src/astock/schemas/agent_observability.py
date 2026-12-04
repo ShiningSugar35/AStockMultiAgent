@@ -36,6 +36,8 @@ class ResearchRequestCacheMode(StrEnum):
 
 class ResearchTraceSpan(AStockModel):
     span_id: str = Field(min_length=1)
+    parent_span_id: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    exclusive_wall_ms: int | None = Field(default=None, ge=0, exclude_if=lambda v: v is None)
     name: str = Field(min_length=1)
     category: str = Field(min_length=1)
     started_at: AwareDatetime
@@ -68,7 +70,7 @@ class ResearchResourceUsage(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    source: Literal["HOST_REPORTED", "PROVIDER_REPORTED", "LOCAL_MEASURED"]
+    source: Literal["HOST_REPORTED", "PROVIDER_REPORTED", "LOCAL_MEASURED", "MIXED_MEASURED"]
     input_tokens: int | None = Field(default=None, ge=0)
     output_tokens: int | None = Field(default=None, ge=0)
     cache_read_tokens: int | None = Field(default=None, ge=0, exclude_if=lambda v: v is None)
@@ -82,7 +84,9 @@ class ResearchResourceUsage(BaseModel):
 
     @model_validator(mode="after")
     def cache_usage_origin(self) -> ResearchResourceUsage:
-        if self.cache_read_tokens is not None and self.source == "LOCAL_MEASURED":
+        if self.cache_read_tokens is not None and self.source not in {
+            "HOST_REPORTED", "PROVIDER_REPORTED",
+        }:
             raise ValueError("cache usage requires host or provider telemetry")
         return self
 
@@ -144,6 +148,7 @@ class ResearchRequestTrace(AStockModel):
     resource_budget: ResearchResourceBudget | None = Field(
         default=None, exclude_if=lambda v: v is None,
     )
+    measurement_evidence_ids: tuple[str, ...] = Field(default=(), exclude_if=lambda v: not v)
     complete_resource_dimensions: tuple[str, ...] = Field(
         default=(), exclude_if=lambda v: not v,
     )
@@ -180,8 +185,11 @@ class ResearchRequestPerformanceSummary(AStockModel):
     p95_wall_time_ms: int | None = Field(default=None, ge=0)
     useful_delivery_rate: float = Field(ge=0, le=1, allow_inf_nan=False)
     on_time_rate_45m: float = Field(ge=0, le=1, allow_inf_nan=False)
-    provider_call_count: int = Field(ge=0)
-    retry_count: int = Field(ge=0)
+    # Counts are observed lower bounds when fewer than sample_count requests are complete.
+    provider_call_count: int | None = Field(ge=0)
+    retry_count: int | None = Field(ge=0)
+    provider_count_complete_samples: int = Field(default=0, ge=0)
+    retry_count_complete_samples: int = Field(default=0, ge=0)
     cache_hit_count: int = Field(ge=0)
     cache_miss_count: int = Field(ge=0)
     backend_busy_ms: int = Field(ge=0)
@@ -201,6 +209,10 @@ class AgentTaskObservationRequest(AStockModel):
     schema_version: str = "agent-task-observation-request-v1"
     task_id: str = Field(min_length=1)
     task_status: AgentTaskStatus
+    request_id: str | None = Field(default=None, min_length=1, exclude_if=lambda v: v is None)
+    model_call_ids: tuple[str, ...] = Field(default=(), exclude_if=lambda v: not v)
+    spans: tuple[ResearchTraceSpan, ...] = Field(default=(), exclude_if=lambda v: not v)
+    usage: ResearchResourceUsage | None = Field(default=None, exclude_if=lambda v: v is None)
     eligible_skill_ids: list[str] = Field(default_factory=list)
     selected_skill_ids: list[str] = Field(default_factory=list)
     completed_skill_ids: list[str] = Field(default_factory=list)
@@ -210,6 +222,23 @@ class AgentTaskObservationRequest(AStockModel):
 
     @model_validator(mode="after")
     def validate_observation(self) -> AgentTaskObservationRequest:
+        if (self.usage is not None or self.spans) and self.request_id is None:
+            raise ValueError("agent resource measurements require their originating request")
+        if any(not ref.strip() for ref in self.model_call_ids) or len(
+            set(self.model_call_ids)
+        ) != len(self.model_call_ids):
+            raise ValueError("agent model invocation identities must be distinct and nonempty")
+        usage = self.usage
+        if usage and usage.source == "MIXED_MEASURED":
+            raise ValueError("agent measurement requires its original reporting source")
+        if self.model_call_ids and (usage is None or usage.llm_calls != len(self.model_call_ids)):
+            raise ValueError("agent invocation identities differ from the reported call count")
+        if usage and not self.model_call_ids and (
+            usage.llm_calls or usage.input_tokens or usage.output_tokens
+        ):
+            raise ValueError("model usage requires actual invocation identities")
+        if len({s.span_id for s in self.spans}) != len(self.spans):
+            raise ValueError("agent observation contains duplicate span identities")
         _validate_skill_lists(self)
         return self
 

@@ -78,6 +78,37 @@ def test_official_exchange_pdf_capture_freezes_snapshot_pit_and_artifact(tmp_pat
     assert objects.verify(str(artifact["object_hash"]))
 
 
+def test_issuer_official_pdf_is_scoped_to_its_own_company(tmp_path: Path) -> None:
+    service, state, objects = _service(tmp_path)
+    proposal = AgentSourceProposal.model_validate({
+        **_proposal(capability="financial.official_document").model_dump(),
+        "candidate_url": "https://www.cypc.com.cn/cypc/annual.pdf",
+    })
+    args = {
+        "title": "中国长江电力股份有限公司2025年年度报告",
+        "published_at": PUBLISHED,
+        "document_type": DocumentType.ANNUAL_REPORT,
+        "period_end": date(2025, 12, 31),
+        "observed_at": OBSERVED,
+    }
+    for wrong in (["601607"], ["600900", "601607"], []):
+        with pytest.raises(ValueError, match="not eligible"):
+            service.capture(proposal, PDF, company_ids=wrong, **args)
+    capture = service.capture(proposal, PDF, company_ids=["600900"], **args)
+    assert capture.source_id == "cypc-issuer-web"
+    assert not capture.exhaustive_proof_allowed
+    restored, document, snapshot = load_official_web_capture(
+        state, objects, capture.capture_id, company_id="600900", as_of=OBSERVED,
+    )
+    assert restored == capture
+    assert document.company_ids == ["600900"]
+    assert snapshot.object_sha256 == capture.object_sha256
+    with pytest.raises(ValueError, match="company or source"):
+        load_official_web_capture(
+            state, objects, capture.capture_id, company_id="601607", as_of=OBSERVED,
+        )
+
+
 def test_official_web_capture_rejects_non_pdf_and_exhaustive_claim(tmp_path: Path) -> None:
     service, _, _ = _service(tmp_path)
 

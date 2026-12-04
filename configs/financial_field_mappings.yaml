@@ -53,12 +53,14 @@ fields:
   CASH_ENDING:
     statement_type: CASH_FLOW_STATEMENT
     official_label: 期末现金及现金等价物余额
+    official_label_aliases: [年末现金及现金等价物余额]
     provider_fields: {eastmoney-financial: CASH_ENDING, sina-financial: cash_ending, tushare-financial: c_cash_equ_end_period}
     unit: TEN_THOUSAND_CNY
     provider_units: {tushare-financial: CNY}
   NET_CASH_OPERATING:
     statement_type: CASH_FLOW_STATEMENT
     official_label: 经营活动产生的现金流量净额
+    official_label_aliases: [经营活动产生╱（使用）的现金流量净额]
     provider_fields: {eastmoney-financial: NET_CASH_OPERATING, sina-financial: net_cash_operating, tushare-financial: n_cashflow_act}
     unit: TEN_THOUSAND_CNY
     provider_units: {tushare-financial: CNY}
@@ -73,14 +75,14 @@ fields:
   NET_CASH_INVESTING:
     statement_type: CASH_FLOW_STATEMENT
     official_label: 投资活动产生的现金流量净额
-    official_label_aliases: ["投资活动产生/(使用)的现金流量净额"]
+    official_label_aliases: ["投资活动产生/(使用)的现金流量净额", 投资活动产生╱（使用）的现金流量净额]
     provider_fields: {eastmoney-financial: NET_CASH_INVESTING, sina-financial: net_cash_investing, tushare-financial: n_cashflow_inv_act}
     unit: TEN_THOUSAND_CNY
     provider_units: {tushare-financial: CNY}
   NET_CASH_FINANCING:
     statement_type: CASH_FLOW_STATEMENT
     official_label: 筹资活动产生的现金流量净额
-    official_label_aliases: [筹资活动使用的现金流量净额]
+    official_label_aliases: [筹资活动使用的现金流量净额, 筹资活动产生╱（使用）的现金流量净额]
     provider_fields: {eastmoney-financial: NET_CASH_FINANCING, sina-financial: net_cash_financing, tushare-financial: n_cash_flows_fnc_act}
     unit: TEN_THOUSAND_CNY
     provider_units: {tushare-financial: CNY}

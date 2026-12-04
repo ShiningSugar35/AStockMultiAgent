@@ -19,6 +19,9 @@ allowed_official_publishers:
   - sse-official-web
   - szse-official-web
   - bse-official-web
+  - cypc-issuer-web
+  - hkex-official-web
+  - ths-issuer-web
 official_market_coverage:
   XSHG: AVAILABLE
   XSHE: AVAILABLE

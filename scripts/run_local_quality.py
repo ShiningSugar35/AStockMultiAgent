@@ -17,6 +17,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
+from astock.core.errors import StorageError
 from astock.core.validation_fingerprint import validation_fingerprint
 from astock.research.process_worker import (
     KillableResearchWorker,
@@ -27,8 +28,26 @@ from astock.storage_retention import path_has_redirect, process_identity
 
 if __package__:
     from scripts.validation_inputs import validation_input_closure
+    from scripts.workspace_layout import (
+        LayoutBaseline,
+        LayoutPolicy,
+        ScopeInventory,
+        assess_layout,
+        inventory_layout,
+        load_layout_policy,
+        load_or_create_layout_baseline,
+    )
 else:
     from validation_inputs import validation_input_closure  # pyright: ignore[reportMissingImports]
+    from workspace_layout import (  # pyright: ignore[reportMissingImports]
+        LayoutBaseline,
+        LayoutPolicy,
+        ScopeInventory,
+        assess_layout,
+        inventory_layout,
+        load_layout_policy,
+        load_or_create_layout_baseline,
+    )
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -188,6 +207,18 @@ def _environment(temporary: Path) -> dict[str, str]:
     return environment
 
 
+def _import_linter_arguments(arguments: list[str]) -> list[str]:
+    """Keep the default import cache in the existing quality-cache directory."""
+    if "--no-cache" in arguments or any(
+        arg == "--cache-dir" or arg.startswith("--cache-dir=") for arg in arguments
+    ):
+        return arguments
+    cache = ROOT / ".ai-bridge" / "quality-cache" / "import-linter"
+    if path_has_redirect(ROOT, cache) or not cache.resolve().is_relative_to(ROOT.resolve()):
+        raise ValueError("quality cache paths must remain project-local without redirects")
+    return ["--cache-dir", str(cache), *arguments]
+
+
 def _type_interpreter(tool: str, type_environment: str) -> str:
     if type_environment == "main":
         return sys.executable
@@ -213,6 +244,72 @@ def quality_input_scope(root: Path, selected_tests: list[str], *, repair: bool) 
     if repair or not selected_tests:
         return {"scope": "FULL_WORKSPACE", "files": None}
     return validation_input_closure(root, selected_tests)
+
+
+def _load_layout_baseline(
+    before: dict[str, ScopeInventory],
+) -> tuple[LayoutBaseline | None, str | None]:
+    """Preserve command execution while recording unavailable baseline coverage."""
+    try:
+        return load_or_create_layout_baseline(ROOT, before), None
+    except (OSError, ValueError, StorageError) as exc:
+        return None, type(exc).__name__
+
+
+def _record_layout_result(
+    result: dict[str, Any], policy: LayoutPolicy | None,
+    before: dict[str, ScopeInventory] | None, baseline: LayoutBaseline | None,
+    baseline_error: str | None,
+) -> None:
+    """Attach the final inventory and fail only the quality verdict when unverified."""
+    if policy is None or before is None:
+        return
+    layout = assess_layout(
+        policy, before, inventory_layout(ROOT, policy), baseline=baseline,
+    )
+    if baseline_error:
+        layout["baseline_error"] = baseline_error
+        if layout["status"] != "FAIL":
+            layout["status"] = "UNVERIFIED"
+    result["workspace_layout"] = layout
+    if result["status"] == "COMPLETED" and layout["status"] in {"FAIL", "UNVERIFIED"}:
+        result.update(
+            status="FAILED", returncode=3,
+            failure_reason=(
+                "WORKSPACE_LAYOUT_REGRESSION" if layout["status"] == "FAIL"
+                else "WORKSPACE_LAYOUT_UNVERIFIED"
+            ),
+        )
+
+
+def _quality_command(
+    tool: str, arguments: list[str], temporary: Path, directory: Path,
+    type_interpreter: str,
+) -> list[str]:
+    """Build the owned command without starting processes or creating output paths."""
+    command = [sys.executable, "-B"]
+    if tool == "imports":
+        command = [
+            str(
+                Path(sys.executable).parent
+                / ("lint-imports.exe" if sys.platform == "win32" else "lint-imports")
+            )
+        ]
+    elif tool != "python":
+        command += ["-m", tool]
+    if tool == "pyright":
+        command += ["--pythonpath", type_interpreter]
+    command += arguments
+    if tool == "pytest":
+        command += [
+            "--basetemp",
+            str(temporary / "pytest"),
+            "-p",
+            "no:cacheprovider",
+            "--junitxml",
+            str(directory / "junit.xml"),
+        ]
+    return command
 
 
 def run_quality(
@@ -269,6 +366,8 @@ def run_quality(
                      "--repair-proposal", str(path)]
 
     type_interpreter = _type_interpreter(tool, type_environment)
+    if tool == "imports":
+        arguments = _import_linter_arguments(arguments)
     run_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
     directory = ROOT / ".ai-bridge" / "quality-runs" / run_id
     temporary = ROOT / ".scratchpad" / f"quality-{run_id}"
@@ -277,28 +376,7 @@ def run_quality(
             raise ValueError("quality outputs must remain inside the project without redirects")
     directory.mkdir(parents=True, exist_ok=False)
     temporary.mkdir(parents=True, exist_ok=False)
-    command = [sys.executable, "-B"]
-    if tool == "imports":
-        command = [
-            str(
-                Path(sys.executable).parent
-                / ("lint-imports.exe" if sys.platform == "win32" else "lint-imports")
-            )
-        ]
-    elif tool != "python":
-        command += ["-m", tool]
-    if tool == "pyright":
-        command += ["--pythonpath", type_interpreter]
-    command += arguments
-    if tool == "pytest":
-        command += [
-            "--basetemp",
-            str(temporary / "pytest"),
-            "-p",
-            "no:cacheprovider",
-            "--junitxml",
-            str(directory / "junit.xml"),
-        ]
+    command = _quality_command(tool, arguments, temporary, directory, type_interpreter)
     started_at = datetime.now(UTC)
     started = time.perf_counter()
     owner: dict[str, Any] = {
@@ -334,10 +412,17 @@ def run_quality(
     worker: KillableResearchWorker | None = None
     output_path = directory / "output.log"
     command_result = directory / "command_result.json"
+    layout_policy = None
+    layout_before = None
+    layout_baseline = None
+    layout_baseline_error = None
     try:
         owner["owner_create_time"] = process_identity(os.getpid()).creation_time
         _write_json(temporary / "owner.json", owner)
         _write_json(directory / "owner.json", owner)
+        layout_policy = load_layout_policy(ROOT)
+        layout_before = inventory_layout(ROOT, layout_policy)
+        layout_baseline, layout_baseline_error = _load_layout_baseline(layout_before)
         inputs_before = current_inputs()
         result["input_closure_before"] = inputs_before
         result["source_hash_before"] = current_fingerprint(inputs_before)
@@ -434,6 +519,9 @@ def run_quality(
             junit = directory / "junit.xml"
             if junit.is_file():
                 result["junit_sha256"] = hashlib.sha256(junit.read_bytes()).hexdigest()
+        _record_layout_result(
+            result, layout_policy, layout_before, layout_baseline, layout_baseline_error,
+        )
         result["output_sha256"] = hashlib.sha256(raw_output).hexdigest()
         result["output_bytes_retained"] = len(raw_output)
         result.setdefault("output_bytes_observed", None)
@@ -488,6 +576,21 @@ def _transport_receipt(result: dict[str, Any]) -> dict[str, Any]:
                 f"{name}_count": len(value) for name, value in closure.items()
                 if isinstance(value, (list, dict))
             })
+    layout = result.get("workspace_layout")
+    if isinstance(layout, dict):
+        summary["workspace_layout"] = {
+            "status": layout["status"],
+            "policy_sha256": layout["policy_sha256"],
+            "baseline_sha256": layout["baseline_sha256"],
+            "baseline_error": layout.get("baseline_error"),
+            "legacy_count": layout["legacy_count"],
+            "out_of_band_count": len(layout["out_of_band_findings"]),
+            "new_count": len(layout["new_findings"]),
+            "uncertain_count": len(layout["uncertain_findings"]),
+            "new_findings": layout["new_findings"][:10],
+            "before": {key: value["status"] for key, value in layout["before"].items()},
+            "after": {key: value["status"] for key, value in layout["after"].items()},
+        }
     summary["result_json"] = str(Path(result["evidence_directory"]) / "result.json")
     return summary
 

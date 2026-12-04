@@ -13,6 +13,7 @@ from typer.testing import CliRunner
 from astock.cli import app
 from astock.core.errors import FailureClass, ProviderError
 from astock.core.object_store import ObjectStore
+from astock.core.request_budget import RequestBudgetExhausted
 from astock.core.state import StateStore
 from astock.market_data.reference import (
     MarketReferenceService,
@@ -24,9 +25,14 @@ from astock.providers.dialects import load_provider_dialects
 from astock.providers.sina_financial import _normalize_sina, _sina_report_dates, _sina_rows
 from astock.research.acquisition import (
     CurrentResearchAcquisitionService,
+    _select_financial_period_hints,
     _shanghai_acquisition_dates,
 )
-from astock.research.presentation import audit_investor_answer, investor_view_from_run
+from astock.research.presentation import (
+    audit_investor_answer,
+    investor_view_from_acquisition,
+    investor_view_from_run,
+)
 from astock.schemas import FetchStatus, FinancialPeriodType, SourceSnapshot
 from astock.schemas.reference_data import Market
 from astock.schemas.research_acquisition import (
@@ -76,6 +82,51 @@ def _attempt(
         source_snapshot_ids=[],
         created_at=NOW,
     )
+
+
+def test_acquisition_measures_actual_worker_overlap_and_records(tmp_path: Path) -> None:
+    from threading import Barrier
+
+    from astock.research.resource_meter import (
+        RequestResourceMeter,
+        record_transport_attempt,
+        research_span,
+    )
+    from astock.schemas.agent_observability import ResearchRequestTraceStatus
+
+    paths = _paths(tmp_path)
+    service = CurrentResearchAcquisitionService(
+        paths, StateStore(paths.state_db), ObjectStore(paths.objects),
+    )
+    barrier = Barrier(2, timeout=5)
+    capabilities = (AcquisitionCapability.DAILY_MARKET, AcquisitionCapability.FINANCIAL_ANNUAL)
+
+    def run(capability: AcquisitionCapability) -> AcquisitionAttempt:
+        barrier.wait()
+        record_transport_attempt(retry=False)
+        return _attempt(capability).model_copy(update={"record_count": 7})
+
+    meter = RequestResourceMeter()
+    with meter.bind(), research_span("company acquisition", stage="DEEP_RESEARCH"):
+        results = service._run_parallel(
+            {cap: lambda cap=cap: run(cap) for cap in capabilities},
+            max_workers=2, company_id="600519",
+        )
+    trace = meter.finish(
+        request_id="measured-acquisition", status=ResearchRequestTraceStatus.COMPLETED,
+        useful_output=True, workers_complete=True,
+    )
+    assert len(results) == 2
+    assert all(x.status is AcquisitionAttemptStatus.SUCCEEDED for x in results)
+    parent, *children = trace.spans
+    assert trace.usage is not None and trace.usage.max_concurrency == 2
+    assert len(children) == 2
+    assert {span.name for span in children} == {f"acquisition.{cap.value}" for cap in capabilities}
+    assert all(span.parent_span_id == parent.span_id and span.candidate_id == "600519"
+               and span.input_count == 1 and span.output_count == 7
+               and span.provider_calls == 1 and span.retries == 0
+               and span.parsed_pages is None for span in children)
+    assert parent.provider_calls is None
 
 
 def test_eastmoney_current_master_accepts_numeric_key_dict_shape() -> None:
@@ -611,58 +662,112 @@ def test_sina_report_period_index_discovers_early_disclosed_half_year() -> None:
     ]
 
 
+@pytest.mark.parametrize("case", ["complete", "stale", "empty", "failure", "offline", "budget"])
 def test_current_period_discovery_uses_actual_disclosed_period_not_month_guess(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    case: str,
 ) -> None:
     paths = _paths(tmp_path)
     paths.ensure_directories()
     state = StateStore(paths.state_db, PROJECT_ROOT / "migrations")
     state.migrate()
-    service = CurrentResearchAcquisitionService(paths, state, ObjectStore(paths.objects))
+    objects = ObjectStore(paths.objects)
+    service = CurrentResearchAcquisitionService(paths, state, objects)
+    annual = date(2025, 12, 31)
+    interim = date(2026, 6, 30)
+    current = date(2026, 9, 13) if case == "stale" else date(2026, 8, 13)
+    paid_dates = {
+        "complete": [annual, interim],
+        "stale": [date(2024, 12, 31), date(2026, 3, 31)],
+        "empty": [], "failure": [], "offline": [], "budget": [],
+    }[case]
+    calls: list[str] = []
+    captured: dict[str, SourceSnapshot] = {}
+    deferred: list[str] = []
 
-    class PeriodProvider:
-        provider_id = "period-index-provider"
-
-        def __init__(self, *_args: object, **_kwargs: object) -> None:
-            pass
-
-        def discover_report_periods(self, *_args: object, **_kwargs: object):
-            return (
-                [date(2026, 6, 30), date(2026, 3, 31), date(2025, 12, 31)],
-                SimpleNamespace(snapshot_id="period-index"),
+    def provider(provider_id: str, dates: list[date]):
+        def discover(*_args, **_kwargs):
+            calls.append(provider_id)
+            if provider_id == "tushare-financial" and case == "budget":
+                raise RequestBudgetExhausted("controlled local budget")
+            if provider_id == "tushare-financial" and case == "failure":
+                raise ProviderError("controlled timeout", failure_class=FailureClass.TIMEOUT)
+            ref = objects.put_json({"provider": provider_id, "dates": [str(day) for day in dates]})
+            snapshot = SourceSnapshot(
+                snapshot_id=f"{provider_id}:{ref.sha256}", source_id=provider_id,
+                object_sha256=ref.sha256, fetched_at=NOW, available_to_system_at=NOW,
+                source_url="https://example.com/report-dates", mime="application/json",
+                byte_size=ref.byte_size,
             )
+            state.register_snapshot(snapshot)
+            captured[provider_id] = snapshot
+            return dates, snapshot
+        return SimpleNamespace(discover_report_periods=discover)
 
-    class PeriodFactory:
-        def definitions_for_capability(self, capability: str):
-            assert capability == "financial.report_period_index"
-            return [SimpleNamespace(provider_id="period-index-provider")]
-
-        def create(self, provider_id: str):
-            assert provider_id == "period-index-provider"
-            return PeriodProvider()
-
+    factory = SimpleNamespace(
+        definitions_for_capability=lambda _cap: [
+            SimpleNamespace(provider_id="sina-financial"),
+            SimpleNamespace(provider_id="tushare-financial"),
+        ],
+        claim_capability_attempt=lambda *_a, **_k: True,
+        record_capability_success=lambda *_a, **_k: None,
+        record_capability_failure=lambda *_a, **_k: None,
+        defer_capability_attempt=lambda provider_id, *_a, **_k: deferred.append(provider_id),
+    )
     fake_financial = SimpleNamespace(
-        provider_factory=PeriodFactory(),
-        providers={"period-index-provider": PeriodProvider()},
+        provider_factory=factory,
+        config=SimpleNamespace(provider_order=("tushare-financial", "sina-financial")),
+        providers={
+            "tushare-financial": provider("tushare-financial", paid_dates),
+            "sina-financial": provider("sina-financial", [annual, interim]),
+        },
     )
     monkeypatch.setattr(service, "_financial_service", lambda: fake_financial)
-
-    specs, reasons = service._discover_financial_periods("600989", Market.XSHG, date(2026, 8, 13))
-
-    assert reasons == ["REPORT_PERIOD_INDEX_USED:period-index-provider"]
-    assert specs == [
-        (
-            AcquisitionCapability.FINANCIAL_ANNUAL,
-            date(2025, 12, 31),
-            FinancialPeriodType.ANNUAL,
-        ),
-        (
-            AcquisitionCapability.FINANCIAL_LATEST_INTERIM,
-            date(2026, 6, 30),
-            FinancialPeriodType.SEMIANNUAL,
-        ),
+    specs, reasons, snapshots = service._discover_financial_periods(
+        "600989", Market.XSHG, current, allow_network=case != "offline",
+    )
+    if case == "offline":
+        assert calls == [] and snapshots == []
+        assert reasons == ["LOCAL_ONLY_REPORT_CALENDAR"]
+        assert specs[1][1] == date(2026, 3, 31)
+        return
+    if case == "budget":
+        assert calls == deferred == ["tushare-financial"]
+        assert snapshots == []
+        assert "REPORT_PERIOD_INDEX_BUDGET_EXHAUSTED" in reasons
+        assert specs[0][1] == annual
+        assert specs[1][1] == date(2026, 3, 31)
+        return
+    assert deferred == []
+    expected_calls = ["tushare-financial"] if case == "complete" else [
+        "tushare-financial", "sina-financial",
     ]
+    assert calls == expected_calls
+    assert [item.snapshot_id for item in snapshots] == [
+        captured[key].snapshot_id for key in expected_calls if key in captured
+    ]
+    assert f"REPORT_PERIOD_INDEX_USED:{expected_calls[-1]}" in reasons
+    assert specs == [
+        (AcquisitionCapability.FINANCIAL_ANNUAL, annual, FinancialPeriodType.ANNUAL),
+        (AcquisitionCapability.FINANCIAL_LATEST_INTERIM, interim,
+         FinancialPeriodType.SEMIANNUAL),
+    ]
+
+
+def test_stale_report_index_keeps_due_periods_as_recovery_targets() -> None:
+    specs, reasons = _select_financial_period_hints(
+        date(2026, 11, 15), {date(2024, 12, 31), date(2026, 6, 30)},
+    )
+    assert [item[1] for item in specs] == [date(2025, 12, 31), date(2026, 9, 30)]
+    assert reasons == [
+        "CONSERVATIVE_ANNUAL_CALENDAR_FALLBACK", "CONSERVATIVE_INTERIM_CALENDAR_FALLBACK",
+    ]
+    specs, reasons = _select_financial_period_hints(
+        date(2026, 2, 15), {date(2024, 12, 31), date(2025, 9, 30)},
+    )
+    assert [item[1] for item in specs] == [date(2024, 12, 31), date(2025, 9, 30)]
+    assert reasons == []
 
 
 def test_current_acquisition_uses_shanghai_date_and_last_closed_daily_bound() -> None:
@@ -697,6 +802,14 @@ def test_current_acquisition_freezes_decision_time_after_acquisition_and_keeps_m
     objects = ObjectStore(paths.objects)
     times = iter([NOW, NOW + timedelta(seconds=2)])
     service = CurrentResearchAcquisitionService(paths, state, objects, clock=lambda: next(times))
+    index_ref = objects.put_json({"disclosed": ["2025-12-31", "2026-06-30"]})
+    index_snapshot = SourceSnapshot(
+        snapshot_id=f"tushare-structured:{index_ref.sha256}", source_id="tushare-structured",
+        object_sha256=index_ref.sha256, fetched_at=NOW, available_to_system_at=NOW,
+        source_url="https://api.tushare.pro", mime="application/json",
+        byte_size=index_ref.byte_size,
+    )
+    state.register_snapshot(index_snapshot)
     monkeypatch.setattr(
         service,
         "_discover_financial_periods",
@@ -714,6 +827,7 @@ def test_current_acquisition_freezes_decision_time_after_acquisition_and_keeps_m
                 ),
             ],
             [],
+            [index_snapshot],
         ),
     )
 
@@ -748,6 +862,9 @@ def test_current_acquisition_freezes_decision_time_after_acquisition_and_keeps_m
     assert report.parallel_acquisition_used is True
     assert report.external_research_needs == []
     assert report.manual_actions == []
+    assert report.period_discovery_snapshot_ids == [index_snapshot.snapshot_id]
+    artifact = state.artifact_record(report.report_id)
+    assert artifact is not None and index_ref.sha256 in artifact["input_hashes"]
 
 
 def test_same_request_reuse_reruns_only_failed_capability_and_preserves_lineage(
@@ -789,6 +906,7 @@ def test_same_request_reuse_reruns_only_failed_capability_and_preserves_lineage(
                     FinancialPeriodType.SEMIANNUAL,
                 ),
             ],
+            [],
             [],
         ),
     )
@@ -902,6 +1020,7 @@ def test_same_request_reuse_waits_for_recovered_dependency_before_reusing_downst
     ) -> tuple[
         list[tuple[AcquisitionCapability, date, FinancialPeriodType]],
         list[str],
+        list[SourceSnapshot],
     ]:
         nonlocal discovery_calls
         discovery_calls += 1
@@ -918,6 +1037,7 @@ def test_same_request_reuse_waits_for_recovered_dependency_before_reusing_downst
                     FinancialPeriodType.SEMIANNUAL,
                 ),
             ],
+            [],
             [],
         )
 
@@ -996,6 +1116,64 @@ def test_same_request_reuse_waits_for_recovered_dependency_before_reusing_downst
     assert AcquisitionCapability.DAILY_MARKET in reused_capabilities
     assert AcquisitionCapability.FINANCIAL_ANNUAL in reused_capabilities
     assert AcquisitionCapability.FINANCIAL_LATEST_INTERIM in reused_capabilities
+
+
+def test_verified_financial_version_with_unchecked_revision_does_not_stop_research(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = _paths(tmp_path)
+    paths.ensure_directories()
+    state = StateStore(paths.state_db, PROJECT_ROOT / "migrations")
+    state.migrate()
+    service = CurrentResearchAcquisitionService(
+        paths, state, ObjectStore(paths.objects), clock=lambda: NOW,
+    )
+    monkeypatch.setattr(
+        service, "_discover_financial_periods",
+        lambda *_a, **_k: ([
+            (AcquisitionCapability.FINANCIAL_ANNUAL, date(2025, 12, 31),
+             FinancialPeriodType.ANNUAL),
+            (AcquisitionCapability.FINANCIAL_LATEST_INTERIM, date(2026, 6, 30),
+             FinancialPeriodType.SEMIANNUAL),
+        ], [], []),
+    )
+    called: list[AcquisitionCapability] = []
+
+    def task(capability: AcquisitionCapability, *_a: object, **_k: object):
+        def run() -> AcquisitionAttempt:
+            called.append(capability)
+            attempt = _attempt(capability)
+            if capability is AcquisitionCapability.FINANCIAL_ANNUAL:
+                return attempt.model_copy(update={
+                    "internal_reason_codes": ["OFFICIAL_REVISION_CHECK_INCOMPLETE"],
+                })
+            return attempt
+        return run
+
+    monkeypatch.setattr(service, "_task_for_capability", task)
+    report = service.acquire("600938", Market.XSHG)
+    assert len(called) == 5
+    assert report.status is CurrentResearchAcquisitionStatus.DEGRADED
+    assert report.external_research_needs == []
+    view = investor_view_from_acquisition(report)
+    assert view.state.value == "EVIDENCE_READY"
+    assert any("最新修订" in gap for gap in view.plain_language_gaps)
+
+    # The revision advisory cannot hide an actual missing financial period.
+    def missing_task(capability: AcquisitionCapability, *_a: object, **_k: object):
+        if capability is AcquisitionCapability.FINANCIAL_LATEST_INTERIM:
+            return lambda: _attempt(capability, AcquisitionAttemptStatus.FAILED)
+        return task(capability)
+
+    monkeypatch.setattr(service, "_task_for_capability", missing_task)
+    monkeypatch.setattr(service, "clock", lambda: NOW + timedelta(seconds=1))
+    missing = service.acquire("600938", Market.XSHG)
+    assert missing.status is CurrentResearchAcquisitionStatus.NEEDS_EXTERNAL_RESEARCH
+    assert [need.capability for need in missing.external_research_needs] == [
+        AcquisitionCapability.FINANCIAL_LATEST_INTERIM,
+    ]
+    missing_view = investor_view_from_acquisition(missing)
+    assert any("最新修订" in gap for gap in missing_view.plain_language_gaps)
 
 
 def test_same_request_reuse_rejects_tampered_snapshot(tmp_path: Path) -> None:
@@ -1265,7 +1443,7 @@ def test_acquisition_blocks_only_waiting_capabilities_and_reuses_completed_ident
              date(2025, 12, 31), FinancialPeriodType.ANNUAL),
             (AcquisitionCapability.FINANCIAL_LATEST_INTERIM,
              date(2026, 6, 30), FinancialPeriodType.SEMIANNUAL),
-        ], []
+        ], [], []
     monkeypatch.setattr(service, "_discover_financial_periods", periods)
     modes = {}
     def financial(capability, *args, allow_network=True, **kwargs):

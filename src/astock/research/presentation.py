@@ -563,12 +563,19 @@ def investor_view_from_run(
 def investor_view_from_acquisition(
     report: CurrentResearchAcquisitionReport,
 ) -> InvestorResearchView:
+    revision_gap = any(
+        "OFFICIAL_REVISION_CHECK_INCOMPLETE" in item.internal_reason_codes
+        for item in report.attempts
+    )
+    revision_note = "已有经核实的财报版本可以继续分析，但最新修订情况尚未全部核实。"
     if report.status in {
         CurrentResearchAcquisitionStatus.READY,
         CurrentResearchAcquisitionStatus.DEGRADED,
     }:
         gaps = []
-        if report.status is CurrentResearchAcquisitionStatus.DEGRADED:
+        if revision_gap:
+            gaps.append(revision_note)
+        elif report.status is CurrentResearchAcquisitionStatus.DEGRADED:
             gaps.append("核心资料已经够用，但还有少量辅助信息值得继续核实。")
         return InvestorResearchView(
             company_id=report.company_id,
@@ -579,6 +586,8 @@ def investor_view_from_acquisition(
             created_at=report.decision_as_of,
         )
     gaps = [item.research_question for item in report.external_research_needs]
+    if revision_gap:
+        gaps.append(revision_note)
     if report.manual_actions:
         gaps.extend(item.instruction for item in report.manual_actions)
     return InvestorResearchView(

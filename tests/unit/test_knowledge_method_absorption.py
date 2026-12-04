@@ -38,6 +38,16 @@ def _write(tmp_path, value):
     return path
 
 
+def _row_counts(result: dict[str, object]) -> dict[str, int]:
+    counts = result["row_counts"]
+    assert isinstance(counts, dict)
+    checked: dict[str, int] = {}
+    for table, count in counts.items():
+        assert isinstance(table, str) and isinstance(count, int)
+        checked[table] = count
+    return checked
+
+
 def test_active_method_survives_without_raw_lineage(state, object_store, tmp_path):
     service = KnowledgeMethodAbsorptionService(state, object_store)
     review = _write(tmp_path, _batch())
@@ -204,9 +214,11 @@ def test_retirement_deletes_raw_objects_but_keeps_active_methods_and_research_pa
 
     monkeypatch.setattr(service.lifecycle, "audit", count_audit)
     result = service.retire(confirm=True)
-    assert result["row_counts"]["private_retirement_fixture"] == 1
-    assert result["gc"]["deleted_file_count"] == 1
-    assert audited_plans == [result["gc"]["plan_id"]]
+    assert _row_counts(result)["private_retirement_fixture"] == 1
+    gc = result["gc"]
+    assert isinstance(gc, dict)
+    assert gc["deleted_file_count"] == 1
+    assert audited_plans == [gc["plan_id"]]
     assert not object_store.verify(retired.sha256)
     assert object_store.verify(parent.sha256)
     assert object_store.verify(child.sha256)
@@ -216,8 +228,10 @@ def test_retirement_deletes_raw_objects_but_keeps_active_methods_and_research_pa
             "SELECT COUNT(*) FROM private_retirement_fixture"
         ).fetchone()[0] == 2
     provider = service.methods.provider
+    active_run_id = provider.default_run_id()
+    assert active_run_id is not None
     selected = provider.select(
-        provider.default_run_id(), KnowledgeSkillQuery(query="政策权责资金"),
+        active_run_id, KnowledgeSkillQuery(query="政策权责资金"),
     )
     assert selected.selected_count == 1
     assert selected.skills[0].reasoning_steps == _batch()["methods"][0]["reasoning_steps"]
@@ -236,11 +250,11 @@ def test_retired_legacy_inputs_need_no_second_semantic_review(state, object_stor
             (raw.sha256,),
         )
     result = service.retire(confirm=True)
-    assert result["row_counts"]["private_retired_pipeline_fixture"] == 1
+    assert _row_counts(result)["private_retired_pipeline_fixture"] == 1
     assert not object_store.verify(raw.sha256)
-    assert service.methods.provider.status(
-        service.methods.provider.default_run_id(),
-    ).status.value == "READY"
+    active_run_id = service.methods.provider.default_run_id()
+    assert active_run_id is not None
+    assert service.methods.provider.status(active_run_id).status.value == "READY"
 
 
 def test_retirement_requires_registered_intact_disposal_manifest(
@@ -299,7 +313,7 @@ def test_retirement_never_expands_ownership_by_equal_bytes(state, object_store, 
             (shared.sha256,),
         )
     result = service.retire(confirm=True)
-    assert result["row_counts"]["source_snapshot_index"] == 0
+    assert _row_counts(result)["source_snapshot_index"] == 0
     with state.connect() as connection:
         assert connection.execute(
             "SELECT snapshot_id FROM source_snapshot_index WHERE snapshot_id='official-kept'"
@@ -350,13 +364,13 @@ def test_private_family_selection_requires_identity_even_when_bytes_match(
             conn.execute(
                 "INSERT INTO document_snapshot VALUES(?,?,'2026-01-01')", (name, name),
             )
-    assert service.retire()["row_counts"]["source_snapshot_index"] == 0
+    assert _row_counts(service.retire())["source_snapshot_index"] == 0
     for unsupported in ("public", "nonexistent"):
         with pytest.raises(ValueError, match="unknown or non-private"):
             service.retire(source_ids=(unsupported,))
     result = service.retire(confirm=True, source_ids=("chosen",))
-    assert result["row_counts"]["source_document"] == 1
-    assert result["row_counts"]["source_snapshot_index"] == 1
+    assert _row_counts(result)["source_document"] == 1
+    assert _row_counts(result)["source_snapshot_index"] == 1
     with state.connect() as conn:
         assert {row[0] for row in conn.execute("SELECT snapshot_id FROM document_snapshot")} == {
             "unrelated", "public",
@@ -376,7 +390,7 @@ def test_retirement_preserves_unrelated_private_document(state, object_store, tm
             "'PRIVATE_INTERNAL','2026-01-01')"
         )
     result = service.retire(confirm=True)
-    assert result["row_counts"]["source_document"] == 0
+    assert _row_counts(result)["source_document"] == 0
     with state.connect() as connection:
         assert connection.execute(
             "SELECT 1 FROM source_document WHERE document_id='unrelated'"
@@ -415,7 +429,7 @@ def test_shared_headers_keep_only_explicitly_referenced_source_identity(
             object_hash=research.sha256, input_hashes=[headers.sha256],
         )
     result = service.retire(confirm=True)
-    assert result["row_counts"]["private_identity_fixture"] == 1
+    assert _row_counts(result)["private_identity_fixture"] == 1
     with state.connect() as connection:
         assert [row[0] for row in connection.execute(
             "SELECT source_item_id FROM private_identity_fixture"
@@ -465,7 +479,7 @@ def test_legacy_method_source_locator_and_retired_cursor_do_not_pin_raw(
                 (scope, scope),
             )
     result = service.retire(confirm=True)
-    assert result["row_counts"]["checkpoint"] == 3
+    assert _row_counts(result)["checkpoint"] == 3
     with state.connect() as connection:
         assert [r[0] for r in connection.execute(
             "SELECT source_id FROM private_test_locator"
@@ -513,7 +527,7 @@ def test_self_contained_method_provenance_is_not_a_raw_dependency(
             object_hash=envelope.sha256, input_hashes=[],
         )
     result = service.retire(confirm=True)
-    assert result["row_counts"]["private_lineage_fixture"] == expected_deleted
+    assert _row_counts(result)["private_lineage_fixture"] == expected_deleted
     assert object_store.verify(originals["required-source"].sha256)
     assert object_store.verify(originals["old-namespace"].sha256) == (expected_deleted == 0)
     assert object_store.verify(originals["prior-release"].sha256) == (expected_deleted == 0)
@@ -560,19 +574,21 @@ def test_finalized_sources_retire_after_migration_without_error_tombstones(tmp_p
     service = _retirement_service(tmp_path, state, object_store)
     plan = service.retire()
     assert plan["deleted_row_count"] == 0
-    assert plan["row_counts"]["knowledge_direct_final_source_ref"] == 2
+    assert _row_counts(plan)["knowledge_direct_final_source_ref"] == 2
     result = service.retire(confirm=True)
-    assert result["row_counts"] == plan["row_counts"]
+    assert _row_counts(result) == _row_counts(plan)
     for table in ("knowledge_direct_final_source_ref", "knowledge_direct_final_skill",
                   "knowledge_direct_review_decision", "knowledge_direct_shadow_bundle",
                   "knowledge_skill_registry_member", "knowledge_skill_registry_release"):
-        assert result["row_counts"][table] > 0
+        assert _row_counts(result)[table] > 0
     with state.connect() as connection:
         assert not connection.execute("PRAGMA foreign_key_check").fetchall()
         assert not connection.execute("SELECT 1 FROM knowledge_retired_skill_tombstone").fetchone()
         assert not connection.execute("SELECT 1 FROM knowledge_direct_final_source_ref").fetchone()
     provider = service.methods.provider
-    assert provider.status(provider.default_run_id()).status.value == "READY"
+    active_run_id = provider.default_run_id()
+    assert active_run_id is not None
+    assert provider.status(active_run_id).status.value == "READY"
 
 
 def test_visual_pack_retirement_requires_exact_ownership_and_preserves_live_inputs(
@@ -605,7 +621,7 @@ def test_visual_pack_retirement_requires_exact_ownership_and_preserves_live_inpu
             connection.execute("INSERT INTO private_arguments VALUES(?)", (argument_id,))
         connection.execute("INSERT INTO research_visual_evidence VALUES(?)", (prefix + "current",))
     result = service.retire(confirm=True)
-    assert result["row_counts"]["private_arguments"] == 1
+    assert _row_counts(result)["private_arguments"] == 1
     with state.connect() as connection:
         remaining = {row[0] for row in connection.execute(
             "SELECT artifact_id FROM artifact_registry"
@@ -691,7 +707,7 @@ def test_old_research_reads_frozen_method_without_training_rows(state, object_st
             _register_artifact(c, artifact_id=identity, artifact_type=kind, schema_version=schema,
                                object_hash=obj.sha256, input_hashes=inputs)
     result = service.retire(confirm=True)
-    assert result["row_counts"]["private_training_fixture"] == 1
+    assert _row_counts(result)["private_training_fixture"] == 1
     assert not object_store.verify(source.sha256)
     assert all(object_store.verify(x.sha256) for x in (direct, skill, release, research))
     with state.connect() as c:
@@ -839,8 +855,8 @@ def test_retry_retires_only_owner_authorized_private_ingestion_metadata(
         )
     result = service.retire(confirm=True, source_ids=sources)
     assert not object_store.verify(report.sha256)
-    assert result["row_counts"]["point_in_time_metadata"] == 2
-    assert result["row_counts"]["source_snapshot_index"] == 2
+    assert _row_counts(result)["point_in_time_metadata"] == 2
+    assert _row_counts(result)["source_snapshot_index"] == 2
     assert object_store.verify(pdf_a.sha256)
     assert object_store.verify(external.sha256)
     assert not object_store.verify(pdf_b.sha256)
@@ -848,11 +864,11 @@ def test_retry_retires_only_owner_authorized_private_ingestion_metadata(
     with state.transaction() as c:
         c.execute("DELETE FROM research_pit_consumer")
     final = service.retire(confirm=True, source_ids=sources)
-    assert final["row_counts"]["point_in_time_metadata"] == 1
+    assert _row_counts(final)["point_in_time_metadata"] == 1
     assert not object_store.verify(pdf_a.sha256)
     repeated = service.retire(source_ids=sources)
     assert repeated["candidate_object_count"] == 0
-    assert sum(repeated["row_counts"].values()) == 0
+    assert sum(_row_counts(repeated).values()) == 0
     with state.connect() as c:
         assert [x[0] for x in c.execute("SELECT snapshot_id FROM source_snapshot_index")] == [
             "financial:capture",

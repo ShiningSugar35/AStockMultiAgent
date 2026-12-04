@@ -21,13 +21,14 @@ from astock.reports.manifest_repository import ReportManifestRepository
 from astock.reports.paths import ReportPathResolver, safe_report_file_name
 from astock.reports.policy import ReportPolicy, load_report_policy
 from astock.reports.preferences import PresentationPreferencesRepository
-from astock.reports.validation import validate_docx, validate_pdf, visual_qa_summary
+from astock.reports.validation import DocxBodyBlock, validate_docx, validate_pdf, visual_qa_summary
 from astock.research.presentation import audit_public_answer, public_research_narrative
 from astock.research.process_worker import run_owned_command
 from astock.schemas.presentation import (
     InvestorPresentationModel,
     PublicReportReference,
     ResearchNarrativeBundle,
+    ResearchReportTable,
 )
 from astock.schemas.reports import (
     AssetManifest,
@@ -92,32 +93,52 @@ class ReportService:
             pdf_preference=PdfPreference.AUTO,
         )
 
+    def _recommendation_report(
+        self, request: ReportRequest, receipt_ids: list[str], existing: ReportManifest | None,
+    ) -> tuple[ReportRequest, str]:
+        template_version = self.policy.template_version
+        from astock.investor_orchestration.answer_projection import narrative_from_receipt
+        from astock.investor_orchestration.full_research import (
+            FullResearchRecommendationService,
+        )
+        from astock.investor_orchestration.portfolio_presentation import portfolio_report_tables
+        from astock.investor_orchestration.store import InvestorOrchestrationStore
+
+        if len(receipt_ids) != 1:
+            raise ValueError("a recommendation report must bind one sealed research receipt")
+        service = FullResearchRecommendationService(
+            InvestorOrchestrationStore(self.state.path), objects=self.objects,
+        )
+        receipt, _ = service.load_and_replay(receipt_ids[0])
+        if not receipt.publication.formal_recommendation_allowed:
+            raise ValueError("report input has no formal publication authority")
+        bundle = receipt.public_research_narrative
+        # Re-open the original version under its own idempotency key. A new report
+        # key can project the same authenticated research with the current layout.
+        legacy = bool(existing and existing.template_version == template_version and bundle
+                      and bundle.schema_version == "research-narrative-bundle-v1")
+        if not legacy:
+            template_version += "+portfolio-v2"
+        if bundle is None or (
+            not legacy and bundle.schema_version == "research-narrative-bundle-v1"
+        ):
+            bundle = narrative_from_receipt(receipt, state=self.state, objects=self.objects)
+        elif not legacy and bundle.portfolio_tables != portfolio_report_tables(receipt):
+            raise ValueError("report tables differ from the verified portfolio or risk windows")
+        request = request.model_copy(update={
+            "title": f"{bundle.subject}报告", "output_name_hint": None,
+            "narrative": public_research_narrative(bundle), "presentation": None,
+            "citations": request.citations.model_copy(update={"citations": []}),
+        })
+        return request, template_version
+
     def publish(self, request: ReportRequest) -> ReportPublishResult:
+        existing = self.manifests.get(request.report_key)
+        template_version = self.policy.template_version
         receipt_ids = [identifier for identifier in request.input_artifact_ids
                        if identifier.startswith("RecommendationResearchReceipt:")]
         if receipt_ids:
-            from astock.investor_orchestration.answer_projection import narrative_from_receipt
-            from astock.investor_orchestration.full_research import (
-                FullResearchRecommendationService,
-            )
-            from astock.investor_orchestration.store import InvestorOrchestrationStore
-
-            if len(receipt_ids) != 1:
-                raise ValueError("a recommendation report must bind one sealed research receipt")
-            service = FullResearchRecommendationService(
-                InvestorOrchestrationStore(self.state.path), objects=self.objects,
-            )
-            receipt, _ = service.load_and_replay(receipt_ids[0])
-            if not receipt.publication.formal_recommendation_allowed:
-                raise ValueError("report input has no formal publication authority")
-            bundle = receipt.public_research_narrative or narrative_from_receipt(
-                receipt, state=self.state, objects=self.objects,
-            )
-            request = request.model_copy(update={
-                "title": f"{bundle.subject}报告", "output_name_hint": None,
-                "narrative": public_research_narrative(bundle), "presentation": None,
-                "citations": request.citations.model_copy(update={"citations": []}),
-            })
+            request, template_version = self._recommendation_report(request, receipt_ids, existing)
         preferences = self._effective_preferences(request.preferences)
         privacy = (
             request.privacy_level
@@ -145,10 +166,9 @@ class ReportService:
             citation_level=citation_level,
             requested_format=requested_format,
             directory_policy=requested_directory_policy,
-            template_version=self.policy.template_version,
+            template_version=template_version,
         )
 
-        existing = self.manifests.get(request.report_key)
         if existing is not None:
             if existing.request_hash != request_hash:
                 return self._conflict_result(
@@ -205,6 +225,10 @@ class ReportService:
                 citation_level=citation_level,
                 assets=assets,
             )
+            if not text_for_audit.strip():
+                raise ReportPublishError(
+                    "Markdown output is empty", failure_class=FailureClass.DATA_QUALITY,
+                )
             frozen = request.narrative if receipt_ids else None
             self._audit_privacy(text_for_audit, privacy, frozen=frozen)
             self._audit_receipt_captions(assets, frozen, privacy)
@@ -224,9 +248,15 @@ class ReportService:
                 citation_level=citation_level,
                 assets=assets,
                 asset_payloads=asset_payloads,
+                audited_markdown=text_for_audit,
+                frozen=frozen,
             )
-            self._validate_output(stage_path, output_format)
             output_bytes = stage_path.read_bytes()
+            if output_format is ReportFormat.MD and output_bytes != text_for_audit.encode("utf-8"):
+                raise ReportPublishError(
+                    "Markdown output differs from the audited content",
+                    failure_class=FailureClass.DATA_QUALITY,
+                )
             output_hash = sha256_bytes(output_bytes)
             output_name = safe_report_file_name(
                 f"{safe_base}-{request.report_key[:12]}.{output_format.value.lower()}"
@@ -237,7 +267,7 @@ class ReportService:
                 request_hash=request_hash,
                 input_artifact_ids=request.input_artifact_ids,
                 input_artifact_hashes=input_hashes,
-                template_version=self.policy.template_version,
+                template_version=template_version,
                 renderer=renderer,
                 renderer_version=renderer_version,
                 converter=converter,
@@ -536,6 +566,8 @@ class ReportService:
         citation_level: CitationLevel,
         assets: AssetManifest,
         asset_payloads: dict[str, bytes],
+        audited_markdown: str,
+        frozen: ResearchNarrativeBundle | None,
     ) -> tuple[
         Path,
         ReportFormat,
@@ -546,15 +578,7 @@ class ReportService:
     ]:
         if requested_format is ReportFormat.MD:
             path = stage_dir / f"{safe_base}.md"
-            atomic_write_bytes(
-                path,
-                self._render_markdown_text(
-                    request,
-                    privacy=privacy,
-                    citation_level=citation_level,
-                    assets=assets,
-                ).encode("utf-8"),
-            )
+            atomic_write_bytes(path, audited_markdown.encode("utf-8"))
             return (
                 path,
                 ReportFormat.MD,
@@ -574,17 +598,18 @@ class ReportService:
                 asset_payloads=asset_payloads,
             )
             atomic_write_bytes(docx_path, docx_bytes)
-            validate_docx(docx_path)
+            expected_body = (
+                _expected_docx_body(request, frozen, privacy, citation_level, assets)
+                if frozen is not None else None
+            )
+            validate_docx(docx_path, expected_body=expected_body)
         except Exception as exc:
             if isinstance(exc, (PolicyError, ReportPublishError)):
                 raise
             return self._markdown_fallback(
-                request,
                 stage_dir=stage_dir,
                 safe_base=safe_base,
-                privacy=privacy,
-                citation_level=citation_level,
-                assets=assets,
+                audited_markdown=audited_markdown,
                 reason=f"DOCX_RENDER_FAILED:{type(exc).__name__}",
             )
 
@@ -633,13 +658,10 @@ class ReportService:
 
     def _markdown_fallback(
         self,
-        request: ReportRequest,
         *,
         stage_dir: Path,
         safe_base: str,
-        privacy: PrivacyLevel,
-        citation_level: CitationLevel,
-        assets: AssetManifest,
+        audited_markdown: str,
         reason: str,
     ) -> tuple[
         Path,
@@ -650,15 +672,7 @@ class ReportService:
         str | None,
     ]:
         path = stage_dir / f"{safe_base}.md"
-        atomic_write_bytes(
-            path,
-            self._render_markdown_text(
-                request,
-                privacy=privacy,
-                citation_level=citation_level,
-                assets=assets,
-            ).encode("utf-8"),
-        )
+        atomic_write_bytes(path, audited_markdown.encode("utf-8"))
         return path, ReportFormat.MD, ReportRenderer.MARKDOWN, "markdown-renderer-v1", None, reason
 
     def _render_markdown_text(
@@ -681,10 +695,7 @@ class ReportService:
         if narrative.conclusion_strength is not None:
             lines.append(f"结论强度：{narrative.conclusion_strength}")
         lines.append("")
-        _append_markdown_list(lines, "估值与赔率", narrative.valuation_or_odds)
-        _append_markdown_list(lines, "决定性理由", narrative.reasons)
-        _append_markdown_list(lines, "主要风险", narrative.risks)
-        _append_markdown_list(lines, "改变判断的条件", narrative.change_conditions)
+        _append_research_body(lines, narrative)
         if narrative.data_as_of is not None:
             lines.extend(["## 数据截至", narrative.data_as_of.isoformat(), ""])
         if citation_level is not CitationLevel.NONE:
@@ -737,10 +748,19 @@ class ReportService:
         document.add_paragraph(narrative.headline)
         if narrative.conclusion_strength is not None:
             document.add_paragraph(f"结论强度：{narrative.conclusion_strength}")
-        _docx_list(document, "估值与赔率", narrative.valuation_or_odds)
-        _docx_list(document, "决定性理由", narrative.reasons)
-        _docx_list(document, "主要风险", narrative.risks)
-        _docx_list(document, "改变判断的条件", narrative.change_conditions)
+        for table in narrative.portfolio_tables:
+            document.add_heading(table.heading, level=1)
+            rendered = document.add_table(rows=1, cols=len(table.columns))
+            rendered.style = "Table Grid"
+            for cell, label in zip(rendered.rows[0].cells, table.columns, strict=True):
+                cell.text = label
+            for row in table.rows:
+                for cell, value in zip(rendered.add_row().cells, row, strict=True):
+                    cell.text = value
+            for note in table.notes:
+                document.add_paragraph(note)
+        for heading, values in _research_sections(narrative):
+            _docx_list(document, heading, values)
         if narrative.data_as_of is not None:
             document.add_heading("数据截至", level=1)
             document.add_paragraph(narrative.data_as_of.isoformat())
@@ -911,11 +931,7 @@ class ReportService:
             approved = [frozen.headline]
             if frozen.conclusion_strength is not None:
                 approved.append(f"结论强度：{frozen.conclusion_strength}")
-            for heading, values in (
-                ("估值与赔率", frozen.valuation_or_odds), ("决定性理由", frozen.reasons),
-                ("主要风险", frozen.risks), ("改变判断的条件", frozen.change_conditions),
-            ):
-                _append_markdown_list(approved, heading, values)
+            _append_research_body(approved, frozen)
             expected_body = "\n".join(approved).replace("\n\n", "\n").strip()
             if body.replace("\n\n", "\n").strip() != expected_body:
                 raise ValueError("report changed the sealed research statements")
@@ -1190,6 +1206,72 @@ def _coerce_narrative(request: ReportRequest) -> ResearchNarrativeBundle:
             citations=presentation.citations,
         )
     return ResearchNarrativeBundle(subject="研究工件", headline="详见已注册研究工件。")
+
+
+def _append_report_table(lines: list[str], table: ResearchReportTable) -> None:
+    def row(cells: tuple[str, ...]) -> str:
+        escaped = [cell.replace("|", "\\|").replace("\n", " ") for cell in cells]
+        return "| " + " | ".join(escaped) + " |"
+
+    lines.extend([f"## {table.heading}", "", row(table.columns),
+                  row(("---",) * len(table.columns))])
+    lines.extend(row(cells) for cells in table.rows)
+    lines.extend(["", *table.notes, ""])
+
+
+def _append_research_body(lines: list[str], narrative: ResearchNarrativeBundle) -> None:
+    for table in narrative.portfolio_tables:
+        _append_report_table(lines, table)
+    for heading, values in _research_sections(narrative):
+        _append_markdown_list(lines, heading, values)
+
+
+def _research_sections(narrative: ResearchNarrativeBundle) -> tuple[tuple[str, list[str]], ...]:
+    return (
+        ("估值与赔率", narrative.valuation_or_odds), ("决定性理由", narrative.reasons),
+        ("主要风险", narrative.risks), ("改变判断的条件", narrative.change_conditions),
+    )
+
+
+def _expected_docx_body(
+    request: ReportRequest, narrative: ResearchNarrativeBundle, privacy: PrivacyLevel,
+    citation_level: CitationLevel, assets: AssetManifest,
+) -> tuple[DocxBodyBlock, ...]:
+    """Project sealed text/table facts; do not constrain pagination, styling or blank lines."""
+    blocks: list[DocxBodyBlock] = [
+        request.title, f"主体：{narrative.subject}", f"隐私等级：{privacy.value}",
+        "结论", narrative.headline,
+    ]
+    if narrative.conclusion_strength is not None:
+        blocks.append(f"结论强度：{narrative.conclusion_strength}")
+    for table in narrative.portfolio_tables:
+        blocks.extend([table.heading, (table.columns, *table.rows), *table.notes])
+    for heading, values in _research_sections(narrative):
+        if values:
+            blocks.extend([heading, *values])
+    if narrative.data_as_of is not None:
+        blocks.extend(["数据截至", narrative.data_as_of.isoformat()])
+    if citation_level is not CitationLevel.NONE:
+        blocks.extend(["引用清单", *narrative.citations])
+        if not request.citations.citations and not narrative.citations:
+            blocks.append("本报告未附加可公开展开的引用条目。")
+        for citation in request.citations.citations:
+            label = f"[{citation.citation_id}] {citation.label}"
+            blocks.append(f"{label} — {citation.url}" if citation.url else label)
+    blocks.append("资产与图片权利")
+    if not assets.assets:
+        blocks.append("未嵌入图片资产。")
+    for asset in assets.assets:
+        suffix = f"；已排除：{asset.exclusion_reason}" if asset.excluded else "；允许嵌入"
+        blocks.append(f"{asset.asset_id}：{asset.rights.value}{suffix}")
+        if not asset.excluded and asset.caption:
+            blocks.append(asset.caption)
+    return tuple(
+        block.replace("\r", "\n") if isinstance(block, str) else tuple(
+            tuple(cell.replace("\r", "\n") for cell in row) for row in block
+        )
+        for block in blocks if not isinstance(block, str) or block.strip()
+    )
 
 
 def _append_markdown_list(lines: list[str], heading: str, values: list[str]) -> None:

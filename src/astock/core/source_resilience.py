@@ -215,6 +215,16 @@ class SourceCircuitBreaker:
             )
             return True
 
+    def defer_attempt(self, source_id: str, capability: str) -> None:
+        """Release a half-open claim without inventing success or extending cooldown."""
+        with self.state.transaction() as connection:
+            connection.execute(
+                "UPDATE source_circuit_breaker SET half_open_probe_in_flight=0 "
+                "WHERE source_id=? AND capability=? AND state=? "
+                "AND half_open_probe_in_flight=1",
+                (source_id, capability, CircuitState.HALF_OPEN.value),
+            )
+
     def record_success(
         self,
         source_id: str,

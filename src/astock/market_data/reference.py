@@ -20,11 +20,11 @@ from pydantic import ValidationError
 
 from astock.core.credentials import credential_is_configured
 from astock.core.dataset_contracts import DatasetStatus, assess_daily_coverage
-from astock.core.errors import AStockError, StorageError
+from astock.core.errors import AStockError, LocalSourceDeferred, StorageError
 from astock.core.hashing import canonical_json_bytes, content_hash
 from astock.core.object_store import ObjectStore
 from astock.core.project_root import resolve_project_root
-from astock.core.request_budget import RequestBudgetExhausted
+from astock.core.request_budget import RequestBudgetExhausted, is_request_budget_exhausted
 from astock.core.source_resilience import (
     SourceCircuitBreaker,
     SourceFailureClass,
@@ -54,6 +54,7 @@ from astock.providers.exchange_official_reference import (
     SseOfficialReferenceProvider,
     SzseOfficialReferenceProvider,
 )
+from astock.providers.http_resilience import retrying_transport
 from astock.providers.runtime import ProviderFactory, load_transport_profiles
 from astock.providers.sina_reference import SinaReferenceProvider
 from astock.providers.symbols import market_from_baostock_code
@@ -220,7 +221,8 @@ class MarketReferenceService:
             key=lambda step: (
                 route_stage[id(step)],
                 0 if step.provider_id == "tushare-reference" and capability in {
-                    "instrument.identity", "market.daily_unadjusted"
+                    "instrument.identity", "market.daily_unadjusted", "market.calendar",
+                    "corporate_actions.structured_hint",
                 } else 1,
                 rank_by_provider.get(step.provider_id, len(rank_by_provider)),
                 configured_position[id(step)],
@@ -272,7 +274,14 @@ class MarketReferenceService:
         live: bool,
         breaker_scope: str | None = None,
     ) -> None:
-        if not live or isinstance(error, (RequestBudgetExhausted, StorageError)):
+        if not live or isinstance(error, StorageError):
+            return
+        if isinstance(error, LocalSourceDeferred) or (
+            isinstance(error, BaseException) and is_request_budget_exhausted(error)
+        ):
+            self.source_breaker.defer_attempt(
+                provider_id, scoped_source_capability(capability, breaker_scope),
+            )
             return
         failure_class = (
             error if isinstance(error, SourceFailureClass) else classify_source_error(error)
@@ -300,7 +309,8 @@ class MarketReferenceService:
         last_error: AStockError | None = None
         for attempt in range(attempts):
             try:
-                return action()
+                with retrying_transport(attempt > 0):
+                    return action()
             except AStockError as exc:
                 last_error = exc
                 if not live or not exc.retryable or attempt + 1 >= attempts:
@@ -1077,6 +1087,13 @@ class MarketReferenceService:
         live: bool,
     ) -> tuple[list[TradingSession], list[str], datetime, list[str], bool]:
         provider = self._route_provider(step, "market.calendar", live=live)
+        if step.operation == "tushare-calendar" and isinstance(provider, TushareReferenceProvider):
+            records, snapshot = provider.fetch_calendar(exchange, start, end, live=live)
+            complete = len(records) == (end - start).days + 1
+            reasons = [] if complete else ["CALENDAR_RANGE_INCOMPLETE"]
+            return (
+                records, [snapshot.snapshot_id], snapshot.available_to_system_at, reasons, complete,
+            )
         if step.operation != "baostock-calendar" or not isinstance(
             provider, BaoStockReferenceProvider
         ):
@@ -1736,6 +1753,58 @@ class MarketReferenceService:
             suspended_sessions=suspended_sessions,
         )
 
+    def _preferred_action_hints(
+        self, symbol: str, market: Market, start: date, end: date, *, live: bool,
+    ) -> tuple[list[CorporateActionObservation], list[SourceSnapshot], list[str], bool, str]:
+        capability = "corporate_actions.structured_hint"
+        route = self._capability_route(capability, live=live, market=market)
+        snapshots: list[SourceSnapshot] = []
+        reasons: list[str] = []
+        any_success = False
+        provider_id = route[0].provider_id
+        for index, step in enumerate(route):
+            provider_id = step.provider_id
+            if step.operation == "tushare-corporate-hint":
+                records, snapshot, gaps, failed = self._tushare_action_hints(
+                    step, symbol, market, start, end, live=live,
+                )
+            else:
+                records, snapshot, gaps, failed = self._structured_action_hints(
+                    step, symbol, market, start, end, live=live,
+                )
+            if snapshot is not None:
+                snapshots.append(snapshot)
+            reasons.extend(gaps)
+            any_success |= not failed
+            if records:
+                if index:
+                    reasons.append(f"{provider_id.upper().replace('-', '_')}_FALLBACK_USED")
+                return records, snapshots, reasons, failed, provider_id
+        return [], snapshots, reasons, not any_success, provider_id
+
+    def _tushare_action_hints(
+        self, step: ReferenceRouteStep, symbol: str, market: Market,
+        start: date, end: date, *, live: bool,
+    ) -> tuple[list[CorporateActionObservation], SourceSnapshot | None, list[str], bool]:
+        capability = "corporate_actions.structured_hint"
+        blocked = self._source_attempt_block_reason(step.provider_id, capability, live=live)
+        if blocked:
+            return [], None, [blocked], True
+        try:
+            provider = self._route_provider(step, capability, live=live)
+            if not isinstance(provider, TushareReferenceProvider):
+                raise ValueError("Unsupported Tushare dividend route")
+            records, snapshot = provider.fetch_corporate_action_hints(
+                symbol, market, start, end, live=live,
+            )
+        except (AStockError, ValueError, KeyError) as exc:
+            if isinstance(exc, (RequestBudgetExhausted, StorageError)):
+                raise
+            self._source_failure(step.provider_id, capability, exc, live=live)
+            return [], None, ["TUSHARE_CORPORATE_HINT_FAILED"], True
+        self._source_success(step.provider_id, capability, live=live)
+        return records, snapshot, [] if records else ["TUSHARE_NO_IN_WINDOW_HINTS"], False
+
     def _structured_action_hints(
         self,
         hint_step: ReferenceRouteStep,
@@ -1877,13 +1946,13 @@ class MarketReferenceService:
                 official_action_review_snapshot_id=receipt.snapshot_id,
                 reasons=["OFFICIAL_ENUMERATION_AND_IMPLEMENTATION_TERMS_REVIEWED"],
             )
-        hint_step = self.config.route("corporate_actions.structured_hint")[0]
-        records, hint_snapshot, reasons, bao_failed = self._structured_action_hints(
-            hint_step, symbol, market, start, end, live=live,
+        records, hint_snapshots, reasons, hints_failed, hint_provider_id = (
+            self._preferred_action_hints(symbol, market, start, end, live=live)
         )
-        snapshot_ids = [hint_snapshot.snapshot_id] if hint_snapshot is not None else []
-        available_at = (
-            hint_snapshot.available_to_system_at if hint_snapshot is not None else datetime.now(UTC)
+        snapshot_ids = [snapshot.snapshot_id for snapshot in hint_snapshots]
+        available_at = max(
+            (snapshot.available_to_system_at for snapshot in hint_snapshots),
+            default=datetime.now(UTC),
         )
         official_lookup_succeeded = False
         official_candidates: list[_OfficialActionCandidate] = []
@@ -1961,7 +2030,7 @@ class MarketReferenceService:
                 else official_step.provider_id
             )
         else:
-            provider_id = hint_step.provider_id
+            provider_id = hint_provider_id
         return self._release(
             command="sync-corporate-actions",
             dataset_kind=ReferenceDatasetKind.CORPORATE_ACTION,
@@ -1974,7 +2043,7 @@ class MarketReferenceService:
             available_at=available_at,
             complete=False,
             reasons=list(dict.fromkeys(reasons)),
-            failed=not records and bao_failed and not official_lookup_succeeded,
+            failed=not records and hints_failed and not official_lookup_succeeded,
         )
 
     def _official_actions_captured(

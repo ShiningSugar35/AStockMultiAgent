@@ -20,10 +20,23 @@ def register_operations_commands(
         return StorageLifecycleService(paths, state, objects)
 
     @app.command("storage-lifecycle-plan")
-    def storage_lifecycle_plan() -> None:
+    def storage_lifecycle_plan(
+        continue_from: Annotated[
+            str | None,
+            typer.Option("--continue-from", help="Resume pending file scans in a saved plan."),
+        ] = None,
+    ) -> None:
         """Scan eligible cleanup candidates without deleting anything."""
         service = lifecycle_service()
-        plan = service.plan()
+        previous = service.load_plan(continue_from) if continue_from is not None else None
+        if continue_from is not None and previous is None:
+            emit({"status": "PLAN_NOT_FOUND", "plan_id": continue_from})
+            raise typer.Exit(code=2)
+        try:
+            plan = service.plan(continue_from=previous)
+        except ValueError as exc:
+            emit({"status": "REJECTED", "error": str(exc)})
+            raise typer.Exit(code=3) from exc
         service.persist_plan(plan)
         emit(
             {
@@ -35,6 +48,10 @@ def register_operations_commands(
                 "eligible_bytes": plan.eligible_bytes,
                 "referenced_object_count": plan.referenced_object_count,
                 "scan_truncated": plan.scan_truncated,
+                "file_scan_progress": (
+                    plan.file_scan_progress.model_dump(mode="json")
+                    if plan.file_scan_progress is not None else None
+                ),
                 "runtime_bytes": plan.runtime_bytes,
                 "object_store_bytes": plan.object_store_bytes,
                 "temp_bytes": plan.temp_bytes,

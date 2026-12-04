@@ -20,7 +20,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from astock.core.credentials import CredentialSource, resolve_credential
-from astock.core.errors import FailureClass, ProviderError
+from astock.core.errors import FailureClass, LocalSourceDeferred, ProviderError
 from astock.core.hashing import canonical_json_bytes, content_hash, sha256_bytes
 from astock.core.object_store import ObjectStore
 from astock.core.project_root import resolve_project_root
@@ -31,7 +31,8 @@ from astock.schemas import SourceSnapshot
 
 Endpoint = Literal[
     "stock_basic", "daily", "weekly", "monthly", "daily_basic", "index_basic", "index_daily",
-    "income", "balancesheet", "cashflow", "cn_gdp", "cn_cpi",
+    "income", "balancesheet", "cashflow", "cn_gdp", "cn_cpi", "trade_cal", "dividend",
+    "disclosure_date",
 ]
 FINANCIAL = frozenset({"income", "balancesheet", "cashflow"})
 MARKET = frozenset({"daily", "weekly", "monthly", "daily_basic"})
@@ -42,6 +43,9 @@ HTTP_ENDPOINT = "https://api.tushare.pro"
 FIELD_NAME = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 TS_CODE = re.compile(r"^[0-9]{6}\.(?:SH|SZ|BJ)$")
 PARAMETERS: dict[str, frozenset[str]] = {
+    "trade_cal": frozenset({"exchange", "start_date", "end_date"}),
+    "dividend": frozenset({"ts_code"}),
+    "disclosure_date": frozenset({"ts_code"}),
     "index_basic": frozenset({"symbol", "market", "ts_code"}),
     "index_daily": frozenset({"ts_code", "trade_date", "start_date", "end_date"}),
     "stock_basic": frozenset({"ts_code", "name", "market", "list_status", "exchange", "is_hs"}),
@@ -55,6 +59,9 @@ PARAMETERS: dict[str, frozenset[str]] = {
 }
 PARAMETERS["income"] = PARAMETERS["income"] | {"f_ann_date"}
 IDENTITY_FIELDS: dict[str, tuple[str, ...]] = {
+    "trade_cal": ("exchange", "cal_date", "is_open"),
+    "dividend": ("ts_code", "end_date", "ann_date", "div_proc"),
+    "disclosure_date": ("ts_code", "end_date", "actual_date"),
     "index_basic": ("ts_code", "market", "name"),
     "index_daily": ("ts_code", "trade_date"),
     "stock_basic": ("ts_code", "symbol", "name", "list_status", "list_date", "delist_date"),
@@ -65,6 +72,13 @@ IDENTITY_FIELDS: dict[str, tuple[str, ...]] = {
     "cn_cpi": ("month",),
 }
 DEFAULT_FIELDS: dict[str, tuple[str, ...]] = {
+    "trade_cal": (*IDENTITY_FIELDS["trade_cal"], "pretrade_date"),
+    "disclosure_date": (*IDENTITY_FIELDS["disclosure_date"], "ann_date", "pre_date"),
+    "dividend": (
+        *IDENTITY_FIELDS["dividend"], "stk_div", "stk_bo_rate", "stk_co_rate",
+        "cash_div", "cash_div_tax", "record_date", "ex_date", "pay_date",
+        "div_listdate", "imp_ann_date", "base_date", "base_share",
+    ),
     "index_basic": ("ts_code", "name", "market", "publisher"),
     "index_daily": ("ts_code", "trade_date", "close"),
     "stock_basic": (
@@ -183,6 +197,13 @@ class TushareQueryRequest(BaseModel):
                 raise ValueError("Unknown listing status")
             if self.params.get("exchange", "") not in {"", "SSE", "SZSE", "BSE"}:
                 raise ValueError("Unknown exchange")
+        if self.endpoint == "trade_cal" and not (
+            self.params.get("exchange") in {"SSE", "SZSE"}
+            and self.params.get("start_date") and self.params.get("end_date")
+        ):
+            raise ValueError("Trading calendar requires an exchange and bounded date range")
+        if self.endpoint in {"dividend", "disclosure_date"} and not code:
+            raise ValueError("Reference discovery requires one exchange-qualified security")
         if self.endpoint in {"cn_gdp", "cn_cpi"}:
             token = "q" if self.endpoint == "cn_gdp" else "m"
             _validate_macro_window(self.params, token)
@@ -267,7 +288,9 @@ class TushareQuota:
                 (request_key, now.isoformat()),
             ).fetchone()
             if duplicate is not None:
-                raise _error("Equivalent Tushare query is in flight", FailureClass.CONFLICT)
+                raise LocalSourceDeferred(
+                    "Equivalent Tushare query is in flight", failure_class=FailureClass.CONFLICT,
+                )
             for index in range(self.config.max_concurrency):
                 candidate = f"tushare:concurrency:{index}"
                 occupied = connection.execute(
@@ -278,7 +301,10 @@ class TushareQuota:
                     slot_key = candidate
                     break
             if not slot_key:
-                raise _error("Tushare concurrency budget exhausted", FailureClass.RATE_LIMITED)
+                raise LocalSourceDeferred(
+                    "Tushare concurrency budget exhausted",
+                    failure_class=FailureClass.RATE_LIMITED,
+                )
             row = connection.execute(
                 "SELECT value_json FROM cursor_state WHERE provider_id='tushare' AND scope='quota'",
             ).fetchone()
@@ -298,9 +324,9 @@ class TushareQuota:
                     >= self.config.financial_requests_per_minute
                 )
             ):
-                raise _error(
-                    "Tushare shared quota exhausted", FailureClass.RATE_LIMITED,
-                    retry_after_seconds=60, source_id="tushare",
+                raise LocalSourceDeferred(
+                    "Tushare shared quota exhausted", failure_class=FailureClass.RATE_LIMITED,
+                    details={"retry_after_seconds": 60, "source_id": "tushare"},
                 )
             recent.append([epoch, endpoint])
             counts[endpoint] = int(counts.get(endpoint, 0)) + 1
@@ -496,6 +522,9 @@ class TushareStructuredProvider:
                 )
                 result["artifact_id"] = artifact_id
                 return result
+        except LocalSourceDeferred:
+            # Admission did not reach the upstream endpoint; keep its last observation.
+            raise
         except ProviderError as exc:
             if snapshot_id is not None:
                 exc.details["snapshot_id"] = snapshot_id
@@ -723,8 +752,48 @@ def _validate_financial_row(row: dict[str, Any], request: TushareQueryRequest) -
     # Preserve every update/report type: never collapse restatements to one end_date.
 
 
+def _validate_calendar_row(row: dict[str, Any], request: TushareQueryRequest) -> None:
+    day = _date(row["cal_date"])
+    params = request.params
+    if row["exchange"] != params["exchange"] or not (
+        _date(params["start_date"]) <= day <= _date(params["end_date"])
+    ):
+        raise ValueError("calendar exchange or date window")
+    if str(row["is_open"]) not in {"0", "1"}:
+        raise ValueError("calendar session status")
+    if row.get("pretrade_date") and _date(row["pretrade_date"]) >= day:
+        raise ValueError("calendar prior session")
+
+
+def _validate_dividend_row(row: dict[str, Any]) -> None:
+    dates = {
+        "end_date", "ann_date", "record_date", "ex_date", "pay_date",
+        "div_listdate", "imp_ann_date", "base_date",
+    }
+    for name in dates:
+        if row.get(name) not in (None, ""):
+            _date(row[name])
+    if not isinstance(row["div_proc"], str) or not row["div_proc"].strip():
+        raise ValueError("dividend progress")
+    _finite_cells(row, dates | {"ts_code", "div_proc"})
+
+
+def _validate_disclosure_date_row(row: dict[str, Any]) -> None:
+    end = _date(row["end_date"])
+    if (end.month, end.day) not in {(3, 31), (6, 30), (9, 30), (12, 31)}:
+        raise ValueError("disclosure period is not a quarter end")
+    for field in ("ann_date", "pre_date", "actual_date"):
+        if row.get(field) not in (None, ""):
+            day = _date(row[field])
+            if field == "actual_date" and day < end:
+                raise ValueError("actual disclosure precedes report period")
+
+
 def _validate_row(row: dict[str, Any], request: TushareQueryRequest) -> None:
     params = request.params
+    if request.endpoint == "trade_cal":
+        _validate_calendar_row(row, request)
+        return
     if request.endpoint not in {"cn_gdp", "cn_cpi"}:
         code = row["ts_code"]
         code_pattern = INDEX_CODE if request.endpoint in INDEX_ENDPOINTS else TS_CODE
@@ -752,6 +821,10 @@ def _validate_row(row: dict[str, Any], request: TushareQueryRequest) -> None:
         _validate_market_row(row, request)
     elif request.endpoint in FINANCIAL:
         _validate_financial_row(row, request)
+    elif request.endpoint == "dividend":
+        _validate_dividend_row(row)
+    elif request.endpoint == "disclosure_date":
+        _validate_disclosure_date_row(row)
     else:
         key, token = ("quarter", "q") if request.endpoint == "cn_gdp" else ("month", "m")
         period = str(row[key])
@@ -822,6 +895,22 @@ def _semantics(endpoint: str) -> dict[str, Any]:
     elif endpoint == "stock_basic":
         common.update(
             temporal_scope="CURRENT_SNAPSHOT; NOT_A_HISTORICAL_SURVIVORSHIP_FREE_UNIVERSE",
+        )
+    elif endpoint == "disclosure_date":
+        common.update(
+            temporal_scope="SINGLE_SECURITY_DISCOVERY_ONLY",
+            publication="ACTUAL_DATE_ONLY; PRE_DATE_IS_PLAN",
+            historical_point_in_time_verified=False,
+        )
+    elif endpoint == "trade_cal":
+        common.update(scope="EXACT_EXCHANGE_DATE_WINDOW", is_open="0_OR_1")
+    elif endpoint == "dividend":
+        common.update(
+            cash_div="CNY_PER_SHARE_AFTER_TAX", cash_div_tax="CNY_PER_SHARE_BEFORE_TAX",
+            stk_div="SHARES_PER_SHARE", stk_bo_rate="SHARES_PER_SHARE",
+            stk_co_rate="SHARES_PER_SHARE", base_share="TEN_THOUSAND_SHARES",
+            temporal_scope="BOUNDED_SECURITY_HINTS; NOT_EXHAUSTIVE",
+            ledger_eligible=False,
         )
     elif endpoint == "cn_gdp":
         common.update(

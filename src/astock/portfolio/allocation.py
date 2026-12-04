@@ -5,6 +5,7 @@ consume cash once. This module cannot submit orders or write an account ledger.
 """
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass, replace
 from math import fsum, isfinite, sqrt
 from typing import Literal
@@ -225,7 +226,7 @@ def project_scores(
         )
     # A bounded linear projection with 3n variables: weights, |change| and
     # |distance from score target|. No second portfolio engine or ledger.
-    from scipy.optimize import linprog
+    from scipy.optimize import OptimizeWarning, linprog
 
     n = len(vector)
     vector = np.maximum(vector, 0)
@@ -262,13 +263,20 @@ def project_scores(
         row[n:2*n] = 1
         rows.append(row)
         rhs.append(context.max_turnover)
-    result = linprog(
-        objective, A_ub=np.array(rows), b_ub=np.array(rhs),
-        bounds=[*zip(lower, upper, strict=True), *[(0, None)]*(2*n)],
-        method="highs-ds",
-        options={"time_limit": 2.0, "maxiter": 2000, "dual_feasibility_tolerance": 1e-8,
-                 "primal_feasibility_tolerance": 1e-8},
-    )
+    with warnings.catch_warnings():
+        # Match the discrete solver: HiGHS reuses its scheduler in this thread.
+        warnings.filterwarnings(
+            "ignore",
+            message="Unrecognized options detected: .*threads.*passed to HiGHS verbatim.*",
+            category=OptimizeWarning,
+        )
+        result = linprog(
+            objective, A_ub=np.array(rows), b_ub=np.array(rhs),
+            bounds=[*zip(lower, upper, strict=True), *[(0, None)]*(2*n)],
+            method="highs-ds",
+            options={"time_limit": 2.0, "maxiter": 2000, "dual_feasibility_tolerance": 1e-8,
+                     "primal_feasibility_tolerance": 1e-8, "threads": 1},
+        )
     if not result.success:
         return AllocationResult(
             method=method, status="INFEASIBLE" if result.status == 2 else "UNAVAILABLE",

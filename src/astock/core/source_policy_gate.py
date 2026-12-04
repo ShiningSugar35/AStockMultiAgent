@@ -26,6 +26,7 @@ class AuthoritySource:
     formal_capabilities: frozenset[str]
     exhaustive_capabilities: frozenset[str]
     independence_group: str
+    issuer_company_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +58,12 @@ def load_authority_domain_registry(path: Path) -> AuthorityDomainRegistry:
         formal = frozenset(str(value) for value in item.get("formal_capabilities", []))
         exhaustive = frozenset(str(value) for value in item.get("exhaustive_capabilities", []))
         independence_group = str(item.get("independence_group") or "").strip()
+        issuer = item.get("issuer_company_id")
+        if issuer is not None and (
+            not isinstance(issuer, str) or len(issuer) != 6 or not issuer.isascii()
+            or not issuer.isdigit() or exhaustive
+        ):
+            raise ValueError("Issuer authority requires a six-digit company and exact-item scope")
         if not source_id or source_id in seen_ids or not domains or not capabilities:
             raise ValueError("Authority source identity/capability contract is invalid")
         if source_class is not SourceClass.PRIMARY_OFFICIAL_WEB:
@@ -79,6 +86,7 @@ def load_authority_domain_registry(path: Path) -> AuthorityDomainRegistry:
                 formal_capabilities=formal,
                 exhaustive_capabilities=exhaustive,
                 independence_group=independence_group,
+                issuer_company_id=issuer,
             )
         )
     return AuthorityDomainRegistry(schema_version="authority-domains-v1", sources=tuple(sources))
@@ -93,7 +101,9 @@ class SourcePolicyGate:
             root / "configs" / "authority_domains.yaml"
         )
 
-    def validate(self, proposal: AgentSourceProposal) -> SourcePolicyDecision:
+    def validate(
+        self, proposal: AgentSourceProposal, *, company_ids: list[str] | None = None,
+    ) -> SourcePolicyDecision:
         if proposal.require_complete and (
             proposal.candidate_url is None
             or proposal.preferred_source_class is SourceClass.REPUTABLE_WEB_SEARCH
@@ -159,6 +169,13 @@ class SourcePolicyGate:
                 reason_codes=["UNREGISTERED_SOURCE_DISCOVERY_ONLY"],
             )
 
+        if company_ids is not None and not self.issuer_scope_matches(
+            authority.source_id, company_ids,
+        ):
+            return self._reject(
+                proposal, "ISSUER_SOURCE_COMPANY_MISMATCH", source_id=authority.source_id,
+                domain=domain, source_class=authority.source_class,
+            )
         if proposal.requested_capability not in authority.capabilities:
             return self._reject(
                 proposal,
@@ -211,6 +228,15 @@ class SourcePolicyGate:
                 "SNAPSHOT_AND_PROVENANCE_REQUIRED_BEFORE_EVIDENCE_ADMISSION",
             ],
         )
+
+    def issuer_scope_matches(self, source_id: str, company_ids: list[str]) -> bool:
+        """An issuer can attest only its own company, never other issuers or a universe."""
+        authority = next(
+            (item for item in self.registry.sources if item.source_id == source_id), None,
+        )
+        if authority is None or authority.issuer_company_id is None:
+            return True
+        return set(company_ids) == {authority.issuer_company_id}
 
     def _authority_for(self, domain: str) -> AuthoritySource | None:
         matches: list[tuple[int, str, AuthoritySource]] = []

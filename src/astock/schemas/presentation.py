@@ -135,6 +135,21 @@ class NarrativeFactBinding(_PresentationModel):
         return self
 
 
+class ResearchReportTable(_PresentationModel):
+    """A single, source-derived table shared by the Markdown and Word renderers."""
+
+    heading: str = Field(min_length=1)
+    columns: tuple[str, ...] = Field(min_length=1)
+    rows: tuple[tuple[str, ...], ...] = Field(min_length=1)
+    notes: tuple[str, ...] = ()
+
+    @model_validator(mode="after")
+    def validate_cells(self) -> ResearchReportTable:
+        if any(len(row) != len(self.columns) for row in self.rows):
+            raise ValueError("report table row width differs from the headers")
+        return self
+
+
 class ResearchNarrativeBundle(_PresentationModel):
     """Read-only projection of existing frozen research facts for presentation."""
 
@@ -153,6 +168,9 @@ class ResearchNarrativeBundle(_PresentationModel):
     change_conditions: list[str] = Field(default_factory=list)
     data_as_of: AwareDatetime | None = None
     citations: list[str] = Field(default_factory=list)
+    portfolio_tables: tuple[ResearchReportTable, ...] = Field(
+        default=(), exclude_if=lambda value: not value,
+    )
     # Sealing checks the registered judgments once; both output channels reuse these statements.
     reviewed_claims_hash: str | None = Field(
         default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda value: value is None,

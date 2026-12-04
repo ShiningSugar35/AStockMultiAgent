@@ -319,6 +319,7 @@ def test_enriched_market_members_reorder_and_complete_with_verified_lineage(sour
         MarketContextPack,
         ResearchRoleOutput,
         ResearchRoleResult,
+        ResearchTeamTaskState,
     )
     from astock.technical.registered import attach_market_context, load_daily_release
     from tests.unit.test_research_team import NOW, _complete_task, _register_acquisition_report
@@ -387,7 +388,8 @@ def test_enriched_market_members_reorder_and_complete_with_verified_lineage(sour
     for artifact_id, object_hash in original_hashes.items():
         assert state.artifact_record(artifact_id)["object_hash"] == object_hash
     result = team.register_role_result(ResearchRoleResult(
-        plan_id=plan.plan_id, task_id="company-market-context", state="COMPLETE",
+        plan_id=plan.plan_id, task_id="company-market-context",
+        state=ResearchTeamTaskState.COMPLETE,
         independent_context_id="market-sort-regression",
         output_artifact_ids=[str(registered["artifact_id"])], created_at=NOW,
     ))

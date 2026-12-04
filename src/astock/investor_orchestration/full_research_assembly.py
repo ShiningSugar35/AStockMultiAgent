@@ -28,6 +28,7 @@ from astock.investor_orchestration.models import (
     InvestorSessionPreflightReceipt,
 )
 from astock.investor_orchestration.output_validation import RegisteredOutputVerifier
+from astock.investor_orchestration.portfolio_presentation import economic_event_labels
 from astock.investor_orchestration.store import InvestorOrchestrationStore
 from astock.investor_orchestration.utils import content_hash, utc_now
 from astock.research.lifecycle_repository import LifecycleRepository
@@ -128,6 +129,20 @@ _GOVERNANCE_CHECKS = (
     "auditor_changes",
     "material_litigation",
 )
+
+
+def _cycle_observations(roadmap: str) -> tuple[str, str | None]:
+    """Separate intraday breadth from evidence about operating supply and demand."""
+    if "盘中" not in roadmap or not any(term in roadmap for term in ("横截面", "上涨占比", "广度")):
+        return roadmap, None
+    parts = [part.strip(" 。") for part in roadmap.replace("；", "。").split("。") if part.strip()]
+    breadth = next((part for part in parts if "盘中" in part), "")
+    # Keep adjacent quantified breadth clauses together, without assigning them a cycle.
+    breadth = "；".join(dict.fromkeys([breadth, *(part for part in parts
+                                if "横截面" in part or "上涨占比" in part)]))
+    cycle = next((part for part in parts if part.startswith(("供需周期阶段：", "经营周期阶段："))),
+                 "供需周期阶段尚待订单、价格或库存证据验证")
+    return cycle, breadth
 
 
 class FullResearchReceiptAssembler:
@@ -1109,6 +1124,7 @@ class FullResearchReceiptAssembler:
         evidence_ids = tuple(profile.evidence_ids)
         if not evidence_ids:
             raise ValueError("industry profile has no Evidence lineage")
+        phase, breadth = _cycle_observations(self._statement(draft.cycle_technology_roadmap))
         dimensions: dict[str, str | Decimal] = {
             "demand": self._statement(draft.supply_capacity_demand),
             "supply_capacity": self._statement(draft.supply_capacity_demand),
@@ -1118,16 +1134,18 @@ class FullResearchReceiptAssembler:
             "competition": self._statement(draft.competitive_dynamics),
             "policy": self._statement(draft.regulation_external_drivers),
             "technology": self._statement(draft.cycle_technology_roadmap),
-            "cycle_position": self._statement(draft.cycle_technology_roadmap),
+            "cycle_position": phase,
             "value_chain_bargaining_power": self._statement(draft.industry_profitability),
             "valuation_percentile": Decimal("0.5"),
         }
+        if breadth:
+            dimensions["intraday_market_breadth"] = breadth
         return IndustryResearchOutcome(
             industry_id=draft.industry_id,
             industry_score=Decimal("100")
             if profile.status is InstitutionalArtifactStatus.READY
             else Decimal("0"),
-            cycle_phase=self._statement(draft.cycle_technology_roadmap),
+            cycle_phase=phase,
             competitive_intensity=self._statement(draft.competitive_dynamics),
             dimensions=dimensions,
             industry_catalysts=(self._statement(draft.market_size_growth),),
@@ -1641,16 +1659,21 @@ class FullResearchReceiptAssembler:
                     )
                 )
             )
-            catalysts = tuple(item.summary for item in event_pack.events) or (
-                "三窗口事件研究未发现改变当前结论的重大催化或风险事件",
-            )
+            price_reasoning = (committee.price_reasoning
+                               if isinstance(committee, DecisionPack) else None)
+            catalysts = economic_event_labels(
+                event_pack.events, valuation=valuation,
+                issuer_id=f"{seed.market.value}:{seed.company_id}" if seed else None,
+                investment_thesis=company_context.draft.investment_thesis.statement,
+                why_now=company_context.draft.variant_perception.statement,
+                challenger=challenger, price_reasoning=price_reasoning,
+            ) or ("本轮研究论证未引用会改变价格或经营判断的新增公告。",)
             narratives.append(
                 CandidateDecisionNarrative(
                     instrument_id=company_id,
                     investment_thesis=company_context.draft.investment_thesis.statement,
                     why_now=company_context.draft.variant_perception.statement,
-                    price_reasoning=(committee.price_reasoning
-                                     if isinstance(committee, DecisionPack) else None),
+                    price_reasoning=price_reasoning,
                     thesis_catalysts=company_context.draft.thesis_catalysts,
                     catalysts=catalysts,
                     primary_risks=tuple(

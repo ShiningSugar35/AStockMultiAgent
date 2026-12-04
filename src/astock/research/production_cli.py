@@ -14,7 +14,11 @@ from astock.diagnostics import DiagnosticError, inspect_report
 from astock.research.config import load_research_skill_registry
 from astock.research.observability import AgentObservabilityService
 from astock.research.production import ResearchProductionService
-from astock.schemas.agent_observability import AgentTaskObservationRequest, ResearchRequestTrace
+from astock.schemas.agent_observability import (
+    AgentTaskObservationRequest,
+    ResearchRequestPerformanceSummary,
+    ResearchRequestTrace,
+)
 from astock.schemas.research_production import (
     CatalystMonitorRequest,
     CatalystRecordRequest,
@@ -22,6 +26,18 @@ from astock.schemas.research_production import (
     ResearchProductionRouteNeedsInfo,
     SkillUsageEvent,
 )
+
+
+def _read_request_performance_report(
+    service: AgentObservabilityService,
+    *,
+    request_id: str | None,
+    lookback_days: int,
+) -> dict[str, Any] | ResearchRequestPerformanceSummary:
+    """Read one request diagnostic or the aggregate performance window."""
+    if request_id is not None:
+        return service.request_diagnostics(request_id)
+    return service.request_performance(lookback_days=lookback_days)
 
 
 def register_research_production_commands(
@@ -119,9 +135,10 @@ def register_research_production_commands(
     @app.command("research-request-performance-report")
     def research_request_performance_report(
         lookback_days: Annotated[int, typer.Option("--lookback-days", min=0)] = 30,
+        request_id: Annotated[str | None, typer.Option("--request-id")] = None,
     ) -> None:
-        emit(inspect(lambda: observability(read_only=True).request_performance(
-            lookback_days=lookback_days,
+        emit(inspect(lambda: _read_request_performance_report(
+            observability(read_only=True), request_id=request_id, lookback_days=lookback_days,
         )))
 
     @app.command("research-evaluation-report")

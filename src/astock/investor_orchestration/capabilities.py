@@ -26,6 +26,20 @@ from astock.investor_orchestration.models import (
 from astock.investor_orchestration.output_validation import RegisteredOutputVerifier
 from astock.investor_orchestration.store import InvestorOrchestrationStore
 from astock.investor_orchestration.utils import content_hash, utc_now
+from astock.research.resource_meter import research_span
+
+
+def _resource_stage(capability_id: str) -> str:
+    if capability_id == "RESPONSE_GATEWAY":
+        return "PRESENTATION"
+    if capability_id in {"PORTFOLIO", "FULL_RESEARCH_GATE"}:
+        return "PORTFOLIO"
+    if capability_id in {
+        "REQUEST_TIME", "ENTITY_IDENTITY", "SESSION_PREFLIGHT",
+        "MARKET_REGIME", "SUBJECT_REGISTRY", "FULL_MARKET",
+    }:
+        return "BREADTH"
+    return "DEEP_RESEARCH"
 
 
 @dataclass(frozen=True)
@@ -759,19 +773,21 @@ class CapabilityExecutor:
                     raise ValueError("capability requires an unauthorized economic side effect")
                 if any(dependency not in status_by_id for dependency in node.dependencies):
                     raise ValueError("capability dependency was not executed")
-                if isinstance(handler, DependencyAwareCapabilityHandler):
-                    dependency_context = CapabilityDependencyContext(
-                        capability_id=node.capability_id,
-                        plan_id=plan.plan_id,
-                        dependency_artifacts={
-                            dependency: artifacts_by_id.get(dependency, ())
-                            for dependency in node.dependencies
-                        },
-                        completed_artifacts=dict(artifacts_by_id),
-                    )
-                    raw_result = handler.callback(request, preflight, dependency_context)
-                else:
-                    raw_result = handler(request, preflight)
+                stage = _resource_stage(node.capability_id)
+                with research_span(f"capability.{node.capability_id}.handler", stage=stage):
+                    if isinstance(handler, DependencyAwareCapabilityHandler):
+                        dependency_context = CapabilityDependencyContext(
+                            capability_id=node.capability_id,
+                            plan_id=plan.plan_id,
+                            dependency_artifacts={
+                                dependency: artifacts_by_id.get(dependency, ())
+                                for dependency in node.dependencies
+                            },
+                            completed_artifacts=dict(artifacts_by_id),
+                        )
+                        raw_result = handler.callback(request, preflight, dependency_context)
+                    else:
+                        raw_result = handler(request, preflight)
                 if not isinstance(raw_result, CapabilityExecutionResult):
                     raise ValueError("handler must return its typed execution result")
                 result = raw_result
@@ -783,7 +799,8 @@ class CapabilityExecutor:
                 if not reason and has_typed_output:
                     if self.verifier is None:
                         raise ValueError("registered output verification is unavailable")
-                    self.verifier.verify(node, result.artifact_ids, request, preflight)
+                    with research_span(f"capability.{node.capability_id}.verify", stage=stage):
+                        self.verifier.verify(node, result.artifact_ids, request, preflight)
                 if reason:
                     status = CapabilityRunStatus.DEGRADED
                 elif not has_typed_output:

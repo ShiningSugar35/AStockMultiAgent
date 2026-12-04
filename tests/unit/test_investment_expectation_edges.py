@@ -184,6 +184,7 @@ def test_goal_projection_uses_notional_net_of_costs_and_does_not_compare_unknown
     result = objective_projection(assumptions, (position,), {valuation.instrument_id: valuation})
     assert result["annual_profit_target"] == 100000
     assert result["target_horizon_months"] is None
+    assert valuation.expected_return_mean is not None
     assert result["expected_research_profit"] == 10000 * valuation.expected_return_mean - 20
     assert result["objective_status"] == "HORIZON_NOT_COMPARABLE"
     assert result["return_objective_gap"] is None

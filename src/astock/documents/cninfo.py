@@ -12,9 +12,10 @@ from urllib.parse import urlparse
 
 import httpx
 
-from astock.core.errors import FailureClass, ProviderError
+from astock.core.errors import FailureClass, LocalSourceDeferred, ProviderError
 from astock.core.hashing import content_hash
 from astock.core.object_store import ObjectStore
+from astock.core.request_budget import is_request_budget_exhausted
 from astock.core.source_resilience import SourceCircuitBreaker, classify_source_error
 from astock.core.state import StateStore
 from astock.documents.identity import OfficialIdentityResolver
@@ -402,6 +403,9 @@ class CninfoDisclosureProvider:
         return DownloadedDocument(document=document, snapshot=snapshot)
 
     def _record_source_failure(self, capability: str, error: BaseException) -> None:
+        if isinstance(error, LocalSourceDeferred) or is_request_budget_exhausted(error):
+            self.source_breaker.defer_attempt(self.provider_id, capability)
+            return
         retry_after_seconds: int | None = None
         if isinstance(error, ProviderError):
             raw_retry_after = error.details.get("retry_after_seconds")

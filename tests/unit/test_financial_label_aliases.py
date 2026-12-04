@@ -187,6 +187,20 @@ def test_existing_production_mappings_remain_strict_until_aliases_are_reviewed()
             ("投资活动产生/(使用)的现金流量净额 6,503 (13,245)", Decimal("6503")),
         (FinancialFieldCode.NET_CASH_FINANCING, "筹资活动使用的现金流量净额"):
             ("筹资活动使用的现金流量净额 (281,209) (80,581)", Decimal("-281209")),
+        # Shanghai Pharma 2025, HKEX 2026042800519_c, physical pages 118–119.
+        # These are the reviewed simplified equivalents of the native row labels.
+        (FinancialFieldCode.CASH_ENDING, "年末现金及现金等价物余额"):
+            ("年末现金及现金等价物余额 28,398,360,540.82 31,881,272,794.87",
+             Decimal("28398360540.82")),
+        (FinancialFieldCode.NET_CASH_OPERATING, "经营活动产生╱（使用）的现金流量净额"):
+            ("经营活动产生╱（使用）的现金流量净额 6,154,201,379.37 5,827,257,731.33",
+             Decimal("6154201379.37")),
+        (FinancialFieldCode.NET_CASH_INVESTING, "投资活动产生╱（使用）的现金流量净额"):
+            ("投资活动产生╱（使用）的现金流量净额 (3,982,229,655.70) 415,979,699.69",
+             Decimal("-3982229655.70")),
+        (FinancialFieldCode.NET_CASH_FINANCING, "筹资活动产生╱（使用）的现金流量净额"):
+            ("筹资活动产生╱（使用）的现金流量净额 (5,651,768,378.58) (1,863,930,378.66)",
+             Decimal("-5651768378.58")),
     }
     mappings = load_financial_field_mappings(ROOT / "configs" / "financial_field_mappings.yaml")
     configured = {

@@ -9,9 +9,11 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
-from astock.core.errors import AStockError
+from astock.core.errors import AStockError, FailureClass, ProviderError
 from astock.core.hashing import canonical_json_bytes, content_hash
 from astock.core.object_store import ObjectStore
+from astock.core.request_budget import RequestBudgetExhausted
+from astock.core.source_policy_gate import SourcePolicyGate
 from astock.core.state import StateStore
 from astock.documents import (
     DisclosureEnumerationProvider,
@@ -47,6 +49,7 @@ class OfficialFinancialReport:
     snapshot: SourceSnapshot
     pages: list[DocumentPage]
     supersedes_document_id: str | None
+    refresh_gaps: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,6 +61,20 @@ class _OfficialFinancialCandidate:
     lineage_snapshots: tuple[SourceSnapshot, ...]
     exhaustive_proof_allowed: bool
     declared_supersedes: str | None
+
+
+def official_source_unavailable(error: ProviderError) -> bool:
+    """Source access failure is recoverable; integrity and policy failures are not."""
+    return error.failure_class in {
+        FailureClass.NETWORK,
+        FailureClass.TIMEOUT,
+        FailureClass.RATE_LIMITED,
+        FailureClass.AUTH_REQUIRED,
+        FailureClass.ACCESS_RESTRICTED,
+        FailureClass.INVALID_RESPONSE,
+        FailureClass.PAGINATION_CYCLE,
+        FailureClass.CAPABILITY_UNAVAILABLE,
+    }
 
 
 class OfficialFinancialReportService:
@@ -90,6 +107,7 @@ class OfficialFinancialReportService:
     ) -> OfficialFinancialReport | None:
         if visible_captures_only and allow_network:
             raise ValueError("historical capture selection requires the offline capture lane")
+        refresh_gaps: tuple[str, ...] = ()
         if not allow_network:
             candidates = self._captured_candidates(
                 company_id, period_end, period_type, defer_pdf_check=visible_captures_only,
@@ -110,9 +128,27 @@ class OfficialFinancialReportService:
                     period_end,
                     period_type,
                 )
-            except (AStockError, OSError, RuntimeError, ValueError):
+            except RequestBudgetExhausted:
                 if not local_candidates:
                     raise
+                refresh_gaps = (
+                    "OFFICIAL_REVISION_CHECK_INCOMPLETE", "OFFICIAL_REPORT_BUDGET_EXHAUSTED",
+                )
+                remote_candidates = []
+            except ProviderError as exc:
+                if not local_candidates or not official_source_unavailable(exc):
+                    raise
+                refresh_gaps = (
+                    "OFFICIAL_REVISION_CHECK_INCOMPLETE",
+                    f"OFFICIAL_REPORT_ACQUISITION_FAILED:{exc.failure_class.value}",
+                )
+                remote_candidates = []
+            except (OSError, RuntimeError, ValueError):
+                # Preserve compatibility with legacy adapters that do not expose
+                # typed transport errors, but do not present this as a fresh check.
+                if not local_candidates:
+                    raise
+                refresh_gaps = ("OFFICIAL_REVISION_CHECK_INCOMPLETE",)
                 remote_candidates = []
             candidates = _deduplicate_candidates([*local_candidates, *remote_candidates])
         else:
@@ -157,6 +193,7 @@ class OfficialFinancialReportService:
                     snapshot=snapshot,
                     pages=[page for page in pages if page is not None],
                     supersedes_document_id=supersedes,
+                    refresh_gaps=refresh_gaps,
                 )
             )
             previous_source = document.document_id
@@ -183,6 +220,7 @@ class OfficialFinancialReportService:
                 (_document_type(period_type).value, company_id),
             ).fetchall()
         result: list[_OfficialFinancialCandidate] = []
+        gate = SourcePolicyGate()
         for row in rows:
             object_hash = str(row["object_hash"])
             if not self.objects.verify(object_hash):
@@ -214,6 +252,7 @@ class OfficialFinancialReportService:
                 continue
             document = self.documents.get_model(capture.document_id)
             if (document is None or company_id not in document.company_ids
+                    or not gate.issuer_scope_matches(capture.source_id, document.company_ids)
                     or document.document_type is not _document_type(period_type)
                     or not _exact_report_title(document.title, period_end, period_type)):
                 continue

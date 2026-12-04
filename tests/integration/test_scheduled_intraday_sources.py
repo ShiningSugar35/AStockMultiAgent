@@ -431,5 +431,7 @@ def test_hourly_context_survives_primary_failure_but_cannot_replace_daily(
         assert check.technicals["60m"]["source"] == Sina5mProvider.provider_id
     hourly = check.technicals["60m"]
     assert hourly["bar_count"] == 4 and hourly["return_over_window"] == 0
-    assert float(hourly["support"]) == 9.99 and float(hourly["resistance"]) == 10.01
+    support, resistance = hourly["support"], hourly["resistance"]
+    assert isinstance(support, str) and isinstance(resistance, str)
+    assert float(support) == 9.99 and float(resistance) == 10.01
     assert hourly["volume_ratio"] == 1 and hourly["return_volatility_per_bar"] == 0

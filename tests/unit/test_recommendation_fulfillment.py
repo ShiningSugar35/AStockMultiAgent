@@ -307,6 +307,53 @@ def test_three_actionable_names_still_require_a_formal_full_market_universe(
     assert conditional.near_term_conditional_instruments == ("600001.XSHG",)
 
 
+@pytest.mark.parametrize("scope_kind", ["exact", "missing", "wrong_market"])
+def test_explicit_scope_does_not_expand_to_affordable_outside_seeds(
+    monkeypatch, scope_kind: str,
+) -> None:
+    from astock.schemas import Market
+
+    request = _request("只在指定证券内选择至多4个标的", request_id="scoped-fulfillment")
+    entities = {
+        "exact": ("600001", "600002"),
+        "missing": ("600001", "600002", "600003"),
+        "wrong_market": ("600001.XSHE", "600002"),
+    }[scope_kind]
+    request = type(request).model_validate({
+        **request.model_dump(), "entity_ids": entities,
+        "recommendation_count": 4, "recommendation_minimum_count": 0,
+    })
+    receipt = _build_receipt(FullResearchRecommendationService(), request, candidate_count=2)
+    coverage = _coverage(request, _plan(request))
+    coverage = coverage.model_copy(update={"records": tuple(
+        item.model_copy(update={
+            "status": CapabilityRunStatus.COMPLETED,
+            "artifact_ids": ("RecommendationResearchReceipt:scoped-test",),
+        }) if item.capability_id == "FULL_RESEARCH_GATE" else item
+        for item in coverage.records
+    )})
+    service = RecommendationFulfillmentService(cast(Any, None), cast(Any, None))
+    monkeypatch.setattr(service, "_receipt", lambda *_: receipt)
+    seeds = tuple(SimpleNamespace(
+        company_id=code, market=Market.XSHG, seed_id=code, current_price=Decimal("0.01"),
+        research_priority_score=0.9,
+    ) for code in ("600001", "600002", "600003", "600099"))
+    monkeypatch.setattr(service, "_seed_reports", lambda *_: (SimpleNamespace(
+        report_id="broad-origin", formal_full_market_coverage_allowed=True,
+        screening_denominator_complete=True, excluded_company_ids=("600099",),
+        remaining_market_candidate_count=100, seeds=seeds,
+    ),))
+    result = service.assess(request, coverage, at=NOW)
+    assert result is not None
+    if scope_kind == "exact":
+        assert result.satisfied and result.next_candidate_ids == ()
+        assert result.state is RecommendationFulfillmentState.SATISFIED
+        assert len(result.research_allocation_instruments) == 2
+    else:
+        assert not result.satisfied
+        assert result.state is RecommendationFulfillmentState.REFRESH_CURRENT_RESEARCH
+
+
 def test_semantic_quantity_bounds_preserve_legacy_range_and_reject_conflicts() -> None:
     request = _request("最后挑出不超过4个标的，合计8万本金的投资组合")
     assert "recommendation_minimum_count" not in request.model_dump()
@@ -365,7 +412,8 @@ def test_at_most_four_preserves_full_budget_without_requiring_four_names(
     assert receipt.portfolio.capital == Decimal("80000")
     assert len(receipt.portfolio.positions) == 2
     assert receipt.portfolio.allocation_audit["selected_index"] is not None
-    assert all(p.sizing and p.sizing.budget_before_rounding == p.target_amount
+    target_budget = receipt.portfolio.capital * Decimal(total_cap) / 2
+    assert all(p.sizing and p.sizing.budget_before_rounding == target_budget
                for p in receipt.portfolio.positions)
     assert receipt.portfolio.cash > 0
     if total_cap == "0.5":

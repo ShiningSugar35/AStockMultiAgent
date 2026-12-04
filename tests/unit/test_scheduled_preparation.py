@@ -330,11 +330,13 @@ def test_host_nonprice_review_has_zero_market_calls_and_reuses_bucket(
         store, monkeypatch, start=request.requested_at + timedelta(seconds=10),
     )
     families = tuple(f for f in ScheduledInputFamily if f is not ScheduledInputFamily.MARKET)
+    result = None
     for _ in range(2):
         result = service.prepare_pending(
             request.binding_id, request.schedule_bucket, live=True, families=families,
             industry_terms=("同业公司", "上游供应商"),
         )
+    assert result is not None
     assert market == [] and result.logical_external_call_budget == 0
     assert len(news.calls) == 2 and disclosures.calls == 1 and macro.calls == 2
     assert "上游供应商" in news.calls[1]["names"]
@@ -445,6 +447,5 @@ def test_daily_preparation_survives_missing_or_unbudgeted_hourly_context(
     assert calls == ([Frequency.D1, Frequency.H1] if optional_budget else [Frequency.D1])
     assert all(item.market_references == ("daily:XSHG:600519",) for item in captured)
     assert result.request.source_coverage_artifact_ids
-    assert store.get_scheduled_checkpoint(
-        request.binding_id, request.schedule_bucket,
-    )["status"] == "READY"
+    checkpoint = store.get_scheduled_checkpoint(request.binding_id, request.schedule_bucket)
+    assert checkpoint is not None and checkpoint["status"] == "READY"

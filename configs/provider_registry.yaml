@@ -253,13 +253,14 @@ providers:
     recorded_fixture: tests/fixtures/providers/tencent-reference-success.json
   - provider_id: tushare-financial
     adapter_class: astock.providers.tushare_financial:TushareFinancialProvider
-    capabilities: [financial.balance_sheet.secondary, financial.income_statement.secondary, financial.cash_flow_statement.secondary, financial.statement_values]
+    capabilities: [financial.balance_sheet.secondary, financial.income_statement.secondary, financial.cash_flow_statement.secondary, financial.report_period_index, financial.statement_values]
     source_class: SECONDARY_STRUCTURED
     formal_capabilities: []
     completeness_semantics:
       financial.balance_sheet.secondary: EXACT_ITEM
       financial.income_statement.secondary: EXACT_ITEM
       financial.cash_flow_statement.secondary: EXACT_ITEM
+      financial.report_period_index: DISCOVERY_ONLY
       financial.statement_values: EXACT_ITEM
     independence_group: TUSHARE
     cache_ttl_seconds: 86400
@@ -439,13 +440,15 @@ providers:
     transport_profile: eastmoney-browser-v1
   - provider_id: tushare-reference
     adapter_class: astock.providers.tushare_reference:TushareReferenceProvider
-    capabilities: [instrument.identity, instrument.master, market.daily_unadjusted]
+    capabilities: [instrument.identity, instrument.master, market.daily_unadjusted, market.calendar, corporate_actions.structured_hint]
     source_class: SECONDARY_STRUCTURED
-    formal_capabilities: [instrument.identity, instrument.master, market.daily_unadjusted]
+    formal_capabilities: [instrument.identity, instrument.master, market.daily_unadjusted, market.calendar]
     completeness_semantics:
       instrument.identity: EXACT_ITEM
       instrument.master: FULL_UNIVERSE
       market.daily_unadjusted: CONTINUOUS_SERIES
+      market.calendar: WINDOW_EXHAUSTIVE
+      corporate_actions.structured_hint: DISCOVERY_ONLY
     independence_group: TUSHARE
     cache_ttl_seconds: 3600
     cost_class: LOW

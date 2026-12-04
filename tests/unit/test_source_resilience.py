@@ -149,6 +149,28 @@ def test_rate_limit_opens_provider_capability_breaker_and_half_open_is_single_pr
     assert status["failure_count"] == 0
 
 
+def test_local_deferral_preserves_breaker_history_and_releases_half_open_probe(state) -> None:
+    breaker = SourceCircuitBreaker(state)
+    source, capability = "tushare-financial", "financial.report_period_index"
+    breaker.defer_attempt(source, capability)
+    assert breaker.is_available(source, capability, at=NOW)
+    breaker.record_failure(source, capability, SourceFailureClass.RATE_LIMITED, at=NOW)
+    original = breaker.status(source, capability)
+    breaker.defer_attempt(source, capability)
+    assert breaker.status(source, capability) == original
+    later = NOW + timedelta(seconds=301)
+    assert breaker.claim_attempt(source, capability, at=later)
+    assert not breaker.claim_attempt(source, capability, at=later)
+    breaker.defer_attempt(source, capability)
+    deferred = breaker.status(source, capability)
+    assert deferred["state"] == CircuitState.HALF_OPEN.value
+    assert deferred["failure_count"] == original["failure_count"]
+    assert deferred["retry_after_at"] == original["retry_after_at"]
+    assert breaker.claim_attempt(source, capability, at=later)
+    breaker.record_failure(source, capability, SourceFailureClass.RATE_LIMITED, at=later)
+    assert not breaker.is_available(source, capability, at=later)
+
+
 def test_stale_half_open_probe_claim_is_recoverable_after_cooldown(state) -> None:
     breaker = SourceCircuitBreaker(state)
     breaker.record_failure(

@@ -1027,7 +1027,8 @@ class FullResearchRecommendationService:
                         Decimal(1),
                     ),
                     annualized_volatility=vol, max_abs_pair_correlation=rho,
-                    budget_before_rounding=_full_investment_position_budget(audit, total_amount),
+                    budget_basis="PRE_ROUNDING_CASH_TARGET",
+                    budget_before_rounding=audit["selected_target_budgets"][instrument],
                     research_lot=step, created_at=as_of,
                 ),
             ))
@@ -2426,6 +2427,7 @@ class FullResearchRecommendationService:
         self, receipt: RecommendationResearchReceipt, *, require_current: bool = False,
     ) -> tuple[SelectionAsset, ...]:
         from astock.portfolio.selection import (
+            SELECTION_VERSION,
             SelectionAsset,
             validate_frozen_comparisons,
             validate_frozen_selection,
@@ -2437,11 +2439,14 @@ class FullResearchRecommendationService:
         # Historical receipts retain their frozen allocator semantics. Arithmetic,
         # fees, declarations, provenance and receipt hashes are checked by the caller.
         if not audit:
-            if require_current:
+            if require_current or any(p.sizing and p.sizing.budget_basis for p in positions):
                 raise ValueError("new recommendation requires a frozen selection audit")
             return ()
-        if audit.get("schema_version") != "full-investment-discrete-selection-v1":
+        version = audit.get("schema_version")
+        if version not in {"full-investment-discrete-selection-v1", SELECTION_VERSION}:
             raise ValueError("unknown frozen allocation method")
+        if require_current and version != SELECTION_VERSION:
+            raise ValueError("new selections require the current frozen position budget basis")
         if any(not p.sizing or p.sizing.allocation_mode != "FULL_INVESTMENT" for p in positions):
             raise ValueError("full-investment allocation cannot mix allocation modes")
         valuations = {item.instrument_id: item for item in receipt.valuations}
@@ -2451,6 +2456,9 @@ class FullResearchRecommendationService:
             key = str(item["instrument_id"])
             if key not in candidates or not candidates[key].eligible:
                 raise ValueError("selection roster contains an economically ineligible company")
+            if (version == SELECTION_VERSION
+                    and str(item["industry_id"]) != candidates[key].industry_id):
+                raise ValueError("selection industry differs from the frozen candidate")
             if key not in valuations or (
                 Decimal(str(item["price"])) != valuations[key].current_price
             ):
@@ -2466,6 +2474,8 @@ class FullResearchRecommendationService:
         self._verify_allocation_policy(receipt, assets, require_current=require_current)
         self._verify_frozen_correlations(receipt)
         if not positions:
+            if version == SELECTION_VERSION and audit.get("selected_target_budgets") != {}:
+                raise ValueError("empty portfolio conflicts with frozen position budgets")
             validate_frozen_comparisons(assets, audit, [])
             if audit["selected_index"] is not None:
                 raise ValueError("empty portfolio conflicts with selected allocation")
@@ -2500,6 +2510,8 @@ class FullResearchRecommendationService:
             raise ValueError("selection cash differs from frozen quantities and costs")
         for position in positions:
             key = position.instrument_id
+            if version == SELECTION_VERSION and position.industry_id != candidates[key].industry_id:
+                raise ValueError("position industry differs from the frozen candidate")
             if (
                 position.estimated_cost != frozen.fees[key]
                 or position.estimated_slippage != frozen.slippage[key]
@@ -2518,8 +2530,40 @@ class FullResearchRecommendationService:
     def _verify_full_investment_budgets(
         self, receipt: RecommendationResearchReceipt, *, require_current: bool,
     ) -> None:
+        from astock.portfolio.selection import SELECTION_VERSION, continuous_cash_targets
+
+        audit = receipt.portfolio.allocation_audit
+        if audit["schema_version"] == SELECTION_VERSION:
+            industries = {pos.instrument_id: pos.industry_id for pos in receipt.portfolio.positions}
+            expected_targets = continuous_cash_targets(
+                industries, capital=receipt.portfolio.capital,
+                max_total=Decimal(str(audit["max_total"])),
+                max_single=Decimal(str(audit["max_single"])),
+                max_industry=Decimal(str(audit["max_industry"])),
+            )
+            recorded = audit.get("selected_target_budgets")
+            if not isinstance(recorded, Mapping) or set(recorded) != set(expected_targets):
+                raise ValueError("missing or extra frozen position budget targets")
+            for position in receipt.portfolio.positions:
+                expected = expected_targets[position.instrument_id]
+                try:
+                    recorded_budget = Decimal(str(recorded[position.instrument_id]))
+                except InvalidOperation as exc:
+                    raise ValueError("invalid frozen position budget") from exc
+                if (
+                    position.sizing is None
+                    or position.sizing.budget_basis != "PRE_ROUNDING_CASH_TARGET"
+                    or position.sizing.budget_before_rounding != expected
+                    or recorded_budget != expected
+                ):
+                    raise ValueError(
+                        "full-investment allocation differs from its frozen position budget"
+                    )
+            return
         for position in receipt.portfolio.positions:
             assert position.sizing is not None
+            if position.sizing.budget_basis is not None:
+                raise ValueError("historical allocation cannot certify a new target budget basis")
             budget = position.sizing.budget_before_rounding
             expected = _full_investment_position_budget(
                 receipt.portfolio.allocation_audit, position.target_amount,

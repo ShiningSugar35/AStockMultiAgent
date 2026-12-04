@@ -51,6 +51,10 @@ class ProviderError(AStockError):
     """External provider request or contract error."""
 
 
+class LocalSourceDeferred(ProviderError):
+    """Local pre-dispatch admission deferred; no new upstream health observation."""
+
+
 class DataQualityError(AStockError):
     """Data failed a hard quality gate."""
 
@@ -285,6 +289,7 @@ __all__ = [
     "AStockError",
     "DataQualityError",
     "FailureClass",
+    "LocalSourceDeferred",
     "PolicyError",
     "ProviderError",
     "PublicErrorMapper",

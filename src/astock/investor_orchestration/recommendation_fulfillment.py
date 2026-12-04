@@ -97,6 +97,37 @@ def _seed_pages_exhausted(reports: tuple[ResearchSeedReport, ...]) -> bool:
     return True
 
 
+def _scope_matches(
+    request: InvestorRequestEnvelope,
+    receipt: RecommendationResearchReceipt,
+    reports: tuple[ResearchSeedReport, ...],
+) -> bool:
+    """Use the same security identity contract as scoped domain verification."""
+    from astock.investor_orchestration.domain_contracts import _seed_identity
+
+    markets: dict[str, set[str]] = {}
+    for report in reports:
+        for seed in report.seeds:
+            markets.setdefault(seed.company_id, set()).add(seed.market.value)
+    try:
+        expected = {_seed_identity(item, markets) for item in request.entity_ids}
+        actual = {_seed_identity(item, markets) for item in receipt.candidate_universe}
+        ranked = {
+            _seed_identity(item.instrument_id, markets) for item in receipt.candidate_rankings
+        }
+        funded = {
+            _seed_identity(item.instrument_id, markets) for item in receipt.portfolio.positions
+        }
+    except ValueError:
+        return False
+    return (
+        len(expected) == len(request.entity_ids)
+        and len(actual) == len(receipt.candidate_universe) and actual == expected
+        and len(ranked) == len(receipt.candidate_rankings) and ranked == expected
+        and funded <= expected
+    )
+
+
 class RecommendationFulfillmentService:
     """Inspect exact same-request sealed outputs; never create recommendation authority."""
 
@@ -215,9 +246,15 @@ class RecommendationFulfillmentService:
             if seed_reports
             else None
         )
+        scoped = bool(request.entity_ids and is_current_allocation_research(request))
+        if scoped and not _scope_matches(request, receipt, seed_reports):
+            return RecommendationFulfillmentAssessment(
+                **base, state=RecommendationFulfillmentState.REFRESH_CURRENT_RESEARCH,
+                satisfied=False, next_action="REBUILD_CURRENT_RECOMMENDATION_RECEIPT",
+            )
         remaining = [
             seed for report in seed_reports for seed in report.seeds
-            if seed.company_id not in researched_company_ids
+            if not scoped and seed.company_id not in researched_company_ids
         ]
         affordability = mandate.priced_seed_affordability(
             receipt.request_contract, remaining,
@@ -235,7 +272,7 @@ class RecommendationFulfillmentService:
         settled = researched_company_ids | priced_out
         prior_unresolved = sorted({
             code for report in seed_reports for code in report.excluded_company_ids
-            if code not in settled
+            if not scoped and code not in settled
         })
         next_candidates = tuple(dict.fromkeys([
             *(seed.company_id for seed in ranked_seeds), *prior_unresolved,
@@ -257,13 +294,15 @@ class RecommendationFulfillmentService:
             any(marker in reason for marker in ("INCOMPLETE", "UNAVAILABLE", "MISSING"))
             for candidate in receipt.candidate_rankings for reason in candidate.rejection_reasons
         )
-        more_pages = not _seed_pages_exhausted(seed_reports)
+        more_pages = not scoped and not _seed_pages_exhausted(seed_reports)
         screening_complete = bool(seed_reports) and all(
             report.screening_denominator_complete for report in seed_reports
         )
         independent_work = bool(next_candidates) or more_pages
         formal = receipt.publication.formal_recommendation_allowed
-        if (not formal and not (missing_research and independent_work)) or (
+        if (scoped and missing_research) or (not formal and not (
+            missing_research and independent_work
+        )) or (
             missing_research and not independent_work and screening_complete
             and (not actionable or (unused_slots and investable_cash > 0))
         ):
@@ -277,8 +316,8 @@ class RecommendationFulfillmentService:
         )
         if supplied and unused_slots and investable_cash > 0 and not deployed:
             supplied = not next_candidates and not more_pages and screening_complete
-        exhausted = not independent_work and screening_complete and all(
-            set(report.excluded_company_ids) <= settled for report in seed_reports
+        exhausted = not independent_work and screening_complete and (
+            scoped or all(set(report.excluded_company_ids) <= settled for report in seed_reports)
         )
         if formal and universe_formal is True and screening_complete and (supplied or exhausted):
             return RecommendationFulfillmentAssessment(

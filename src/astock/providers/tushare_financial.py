@@ -11,6 +11,7 @@ import httpx
 from astock.core.errors import ProviderError
 from astock.core.hashing import content_hash, sha256_bytes
 from astock.core.object_store import ObjectStore
+from astock.core.request_budget import RequestBudgetExhausted
 from astock.core.state import StateStore
 from astock.providers.financial_base import (
     FinancialProviderBase,
@@ -18,6 +19,7 @@ from astock.providers.financial_base import (
     FinancialRawCaptureError,
 )
 from astock.providers.tushare_structured import (
+    SHANGHAI,
     Endpoint,
     TushareQueryRequest,
     TushareStructuredProvider,
@@ -57,6 +59,35 @@ class TushareFinancialProvider(FinancialProviderBase):
 
     def close(self) -> None:
         self.structured.close()
+
+    def discover_report_periods(
+        self, company_id: str, market: Market, *, live: bool = False,
+    ) -> tuple[list[date], SourceSnapshot]:
+        """Use actual disclosure dates, not planned dates, as secondary period hints."""
+        if not live:
+            raise FinancialRawCaptureError("FINANCIAL_RECORDED_UNAVAILABLE", [])
+        suffix = {Market.XSHG: "SH", Market.XSHE: "SZ", Market.BJSE: "BJ"}.get(market)
+        if suffix is None:
+            raise ValueError("Financial period discovery requires a stock exchange")
+        request = TushareQueryRequest(
+            endpoint="disclosure_date", params={"ts_code": f"{company_id}.{suffix}"},
+        )
+        result = self.structured.query(request)
+        snapshot = self.state.get_snapshot(result["source_snapshot_id"])
+        if (
+            result["request"] != request.identity() or snapshot is None
+            or result["source_object_hash"] != snapshot.object_sha256
+            or not self.objects.verify(snapshot.object_sha256)
+        ):
+            raise ValueError("Tushare disclosure-date capture identity or provenance mismatch")
+        visible_date = snapshot.available_to_system_at.astimezone(SHANGHAI).date()
+        periods = {
+            datetime.strptime(row["end_date"], "%Y%m%d").date()
+            for row in result["rows"]
+            if row.get("actual_date") and
+            datetime.strptime(row["actual_date"], "%Y%m%d").date() <= visible_date
+        }
+        return sorted(periods, reverse=True), snapshot
 
     def fetch(
         self, company_id: str, market: Market, period_end: date, *, live: bool = False,
@@ -104,6 +135,10 @@ class TushareFinancialProvider(FinancialProviderBase):
                     raw_snapshot_id=upstream.snapshot_id,
                 )
                 snapshots[statement] = snapshot
+            except RequestBudgetExhausted as exc:
+                raise FinancialRawCaptureError(
+                    "FINANCIAL_REQUEST_BUDGET_EXHAUSTED", captured,
+                ) from exc
             except ProviderError as exc:
                 exc.details["financial_snapshot_ids"] = [
                     item.snapshot_id for item in captured

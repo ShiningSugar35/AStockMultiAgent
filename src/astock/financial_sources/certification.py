@@ -53,7 +53,7 @@ _STATEMENT_NUMBER_PREFIX = (
     r"(?:(?:\d+\s*[、.．]|[（(]\s*[一二三四五六七八九十百零〇\d]+\s*[）)])\s*)?"
 )
 _TABLE_HEADING_RE = re.compile(
-    rf"(?m)^[ \t]*{_STATEMENT_NUMBER_PREFIX}(?P<title>(?:合并|母公司|公司)?"
+    rf"(?m)^[ \t]*{_STATEMENT_NUMBER_PREFIX}(?P<title>(?:合并及公司|合并|母公司|公司)?"
     r"(?:年\s*初\s*到\s*报\s*告\s*期\s*末)?"
     r"(?:资产负债表|利润表|现金流量表))[ \t]*$"
 )
@@ -73,6 +73,12 @@ _CURRENT_PRIOR_AMOUNT_RE = re.compile(
     r"本\s*期\s*金\s*额[\s\S]{0,120}?上\s*期\s*金\s*额"
 )
 _NEXT_SUPPLEMENT_SUBSECTION_RE = re.compile(r"(?m)^[ \t]*[（(]\s*2\s*[）)]")
+_RECONCILIATION_START_RE = re.compile(
+    r"1\s*[．.、]\s*将\s*净\s*利\s*润\s*调\s*节\s*为\s*"
+    r"经\s*营\s*活\s*动\s*现\s*金\s*流\s*量\s*[:：]"
+    r"\s*(?:\d+\s*/\s*\d+\s*)?$"
+)
+_PAGE_COUNTER_RE = re.compile(r"\s*\d+\s*/\s*\d+\s*")
 _GENERIC_PERIOD_TOKEN_RE = re.compile(
     r"\d{4}\s*年\s*(?:"
     r"\d{1,2}\s*月\s*\d{1,2}\s*日|"
@@ -108,6 +114,36 @@ def _unmatched_value_code(mapping: FinancialFieldMapping, match_count: int) -> s
     )
 
 
+class _NativeReportView:
+    """Verified text and statement locations scoped to one extraction/verification call."""
+
+    def __init__(self, report: OfficialFinancialReport, objects: ObjectStore) -> None:
+        self.report = report
+        self.objects = objects
+        self._texts: dict[str, str] = {}
+        self._normalized: dict[str, str] = {}
+        self._segments: dict[
+            str, tuple[list[tuple[str, str, int, int]], str, int] | None
+        ] = {}
+
+    def text(self, page: DocumentPage, *, normalized: bool = False) -> str:
+        key = page.text_object_sha256
+        if key not in self._texts:
+            self._texts[key] = self.objects.get_bytes(key).decode("utf-8")
+        if not normalized:
+            return self._texts[key]
+        if key not in self._normalized:
+            self._normalized[key] = self._texts[key].translate(_FINANCIAL_GLYPHS)
+        return self._normalized[key]
+
+    def statement_segments(
+        self, heading: str,
+    ) -> tuple[list[tuple[str, str, int, int]], str, int] | None:
+        if heading not in self._segments:
+            self._segments[heading] = _statement_segments(self, heading)
+        return self._segments[heading]
+
+
 class FinancialPdfCertifier:
     def __init__(self, state: StateStore, objects: ObjectStore) -> None:
         self.objects = objects
@@ -132,8 +168,9 @@ class FinancialPdfCertifier:
 
         values: list[tuple[FinancialFieldMapping, Decimal, FinancialUnit]] = []
         reasons: list[str] = []
+        view = _NativeReportView(report, self.objects)
         for mapping in mappings:
-            matches = self._exact_matches(report, mapping, period_end, period_type)
+            matches = self._match_view(view, mapping, period_end, period_type)
             if not matches and mapping.optional:
                 continue
             if len(matches) != 1:
@@ -174,13 +211,14 @@ class FinancialPdfCertifier:
                 )
             if item.reported_value is not None:
                 observed.setdefault((item.statement_type, item.field_code), item)
+        view = _NativeReportView(report, self.objects)
         for mapping in mappings:
             key = (mapping.statement_type, mapping.field_code)
             hint = observed.get(key)
             if hint is None and not allow_official_only_recovery and not mapping.optional:
                 reasons.append(f"SECONDARY_FIELD_MISSING:{mapping.field_code.value}")
                 continue
-            matches = self._exact_matches(report, mapping, basis.period_end, basis.period_type)
+            matches = self._match_view(view, mapping, basis.period_end, basis.period_type)
             if not matches and mapping.optional:
                 continue
             if len(matches) != 1:
@@ -270,14 +308,48 @@ class FinancialPdfCertifier:
         *,
         row_only: bool = False,
     ) -> list[tuple[str, int, int, Decimal, FinancialUnit]]:
-        """Match canonical rows; certification keeps the statement header in its evidence."""
-        statement = _statement_segments(
-            report,
-            self.objects,
-            _HEADINGS[mapping.statement_type],
+        """Resolve one field independently (also used by presentation validation)."""
+        return self._match_view(
+            _NativeReportView(report, self.objects), mapping, period_end, period_type,
+            row_only=row_only,
         )
+
+    def _match_view(
+        self, view: _NativeReportView, mapping: FinancialFieldMapping,
+        period_end: date, period_type: FinancialPeriodType, *, row_only: bool = False,
+    ) -> list[tuple[str, int, int, Decimal, FinancialUnit]]:
+        """Resolve a statement row first, then the existing official-note evidence path."""
+        matches = self._statement_exact_matches(
+            view, mapping, period_end, period_type, row_only=row_only,
+        )
+        if matches:
+            return matches
+        if mapping.field_code is FinancialFieldCode.SHARES_OUTSTANDING:
+            return _period_end_share_matches(view, period_end)
+        return []
+
+    def _statement_exact_matches(
+        self,
+        view: _NativeReportView,
+        mapping: FinancialFieldMapping,
+        period_end: date,
+        period_type: FinancialPeriodType,
+        *,
+        row_only: bool,
+    ) -> list[tuple[str, int, int, Decimal, FinancialUnit]]:
+        """Match canonical rows; certification keeps the statement header in its evidence."""
+        report = view.report
+        statement = view.statement_segments(_HEADINGS[mapping.statement_type])
         if statement is None:
-            return []
+            matches = _mixed_scope_matches(
+                view, mapping, period_end, period_type, row_only=row_only,
+            )
+            if not matches and mapping.field_code is FinancialFieldCode.NET_PROFIT_CASH_FLOW:
+                return _cash_flow_supplement_matches(
+                    view, mapping, period_end, period_type,
+                    row_only=row_only, allow_relative_period=False,
+                )
+            return matches
         segments, heading_page_id, heading_start = statement
         # Some exchange PDFs split a consolidated heading and its unit across pages.
         # Stay inside the same bounded statement segment, never an adjacent table.
@@ -351,34 +423,449 @@ class FinancialPdfCertifier:
                 )
         if not matches and mapping.field_code is FinancialFieldCode.NET_PROFIT_CASH_FLOW:
             return _cash_flow_supplement_matches(
-                report,
-                self.objects,
-                mapping,
-                period_end,
-                period_type,
-                row_only=row_only,
+                view, mapping, period_end, period_type, row_only=row_only,
             )
         return matches
 
 
-def _cash_flow_supplement_matches(
-    report: OfficialFinancialReport,
-    objects: ObjectStore,
+# Match only equivalent financial glyphs, preserving offsets into immutable PDF text.
+_FINANCIAL_GLYPHS = str.maketrans(
+    "併資產負債潤現額幣為註應賬帳貨預項東權計營業淨經動籌匯變對價餘減終歸屬總萬億適單響"
+    "財務報專續將調節補於發內國數",
+    "并资产负债润现额币为注应账账货预项东权计营业净经动筹汇变对价余减终归属总万亿适单响"
+    "财务报专续将调节补于发内国数",
+)
+_MIXED_SCOPE_COLUMN_RE = re.compile(
+    r"(\d{4}\s*年\s*(?:\d{1,2}\s*月\s*\d{1,2}\s*日|度))\s*(合并|公司)"
+)
+_MIXED_SCOPE_UNIT_RE = re.compile(r"金额单位为人民币\s*(百万元|万元|千元|亿元|元)")
+_NOTE_PREFIX_RE = re.compile(
+    r"^(?:[（(][一二三四五六七八九十]+[）)]\s*\d+(?:[（(]\d+[）)])?\s*、?\s*)+"
+)
+_ROW_PREFIX_RE = re.compile(
+    r"^\s*(?:(?:[一二三四五六七八九十]+|\d+)[、.．]\s*|加\s*[:：]\s*|减\s*[:：]\s*)?"
+)
+
+
+def _mixed_scope_column(
+    header: str, period_end: date, statement_type: FinancialStatementType,
+) -> tuple[FinancialUnit, int] | None:
+    """Bind the consolidated current year column from explicit, complete scope/date labels."""
+    units = list(_MIXED_SCOPE_UNIT_RE.finditer(header))
+    if len(units) != 1:
+        return None
+    current = (
+        f"{period_end.year}年12月31日"
+        if statement_type is FinancialStatementType.BALANCE_SHEET
+        else f"{period_end.year}年度"
+    )
+    prior = current.replace(str(period_end.year), str(period_end.year - 1), 1)
+    expected = {(period, scope) for period in (current, prior) for scope in ("合并", "公司")}
+    columns = [
+        [(re.sub(r"\s+", "", match[1]), match[2]) for match in matches]
+        for line in header.splitlines()
+        if (matches := list(_MIXED_SCOPE_COLUMN_RE.finditer(line)))
+    ]
+    if len(columns) != 1 or len(columns[0]) != 4 or set(columns[0]) != expected:
+        return None
+    return _UNITS[units[0][1]], columns[0].index((current, "合并"))
+
+
+def _mixed_scope_rows(
+    text: str, mapping: FinancialFieldMapping, column: int,
+) -> list[tuple[int, int, Decimal]]:
+    labels = [mapping.official_label, *mapping.official_label_aliases]
+    result: list[tuple[int, int, Decimal]] = []
+    for line in re.finditer(r"(?m)^.*$", text):
+        prefix = _ROW_PREFIX_RE.match(line.group())
+        if prefix is None:
+            continue
+        row = line.group()[prefix.end():]
+        label = next(
+            (label for label in labels if re.match(re.escape(label) + r"[ \t]", row)), None,
+        )
+        if label is None:
+            continue
+        amounts = _NOTE_PREFIX_RE.sub("", row[len(label):].strip()).split()
+        if len(amounts) != 4 or any(
+            not _NUMBER_TOKEN_RE.fullmatch(token) and token not in {"–", "—", "-", "不适用"}
+            for token in amounts
+        ):
+            continue
+        value = _parse_decimal(amounts[column])
+        if value is None:
+            continue
+        # A signed deduction row explicitly represents expense magnitude.
+        if mapping.field_code is FinancialFieldCode.OPERATING_COST and "减" in prefix.group():
+            value = abs(value)
+        if mapping.field_code is FinancialFieldCode.CASH_DIVIDENDS_PAID and value < 0:
+            continue
+        result.append((line.start(), line.end(), value))
+    return result
+
+
+def _mixed_scope_matches(
+    view: _NativeReportView,
     mapping: FinancialFieldMapping,
     period_end: date,
     period_type: FinancialPeriodType,
     *,
     row_only: bool,
 ) -> list[tuple[str, int, int, Decimal, FinancialUnit]]:
-    del period_end, period_type
+    """Read annual consolidated-and-parent tables with explicit scope per amount column."""
+    if (
+        period_type is not FinancialPeriodType.ANNUAL
+        or (period_end.month, period_end.day) != (12, 31)
+    ):
+        return []
+    if mapping.unit is FinancialUnit.SHARES:
+        return []
+    heading = _HEADINGS[mapping.statement_type].replace("合并", "合并及公司", 1)
+    heading_re = re.compile(rf"(?m)^[ \t]*{heading}[ \t]*$")
+    matches: list[tuple[str, int, int, Decimal, FinancialUnit]] = []
+    previous_page: int | None = None
+    for page in sorted(view.report.pages, key=lambda item: item.page_number):
+        if page.extraction_method is not PageExtractionMethod.NATIVE_TEXT or page.ocr_applied:
+            continue
+        text = view.text(page, normalized=True)
+        headings = list(heading_re.finditer(text))
+        if not headings:
+            continue
+        if len(headings) != 1 or (
+            previous_page is not None and page.page_number != previous_page + 1
+        ):
+            return []
+        previous_page = page.page_number
+        start = headings[0].start()
+        following = _TABLE_HEADING_RE.search(text, headings[0].end())
+        end = following.start() if following else len(text)
+        segment = text[start:end]
+        parsed = _mixed_scope_column(segment[:900], period_end, mapping.statement_type)
+        if parsed is None:
+            return []
+        unit, column = parsed
+        for row_start, row_end, value in _mixed_scope_rows(segment, mapping, column):
+            matches.append((
+                page.page_id, start + row_start if row_only else start,
+                start + row_end, value, unit,
+            ))
+    return matches
+
+
+def _annual_share_period_is_explicit(view: _NativeReportView, period_end: date) -> bool:
+    definition = re.compile(
+        r"(?m)^[ \t]*报告期、本报告期、本年度[ \t]+指[ \t]+(?P<period>[^\n]+)$",
+    )
+    periods = [
+        re.sub(r"\s+", "", match["period"])
+        for page in view.report.pages
+        if page.extraction_method is PageExtractionMethod.NATIVE_TEXT and not page.ocr_applied
+        for match in definition.finditer(view.text(page, normalized=True))
+    ]
+    expected = f"{period_end.year}年1月1日至{period_end.year}年12月31日"
+    return periods == [expected]
+
+
+def _annual_share_structure_matches(
+    view: _NativeReportView, period_end: date,
+) -> list[tuple[str, int, int, Decimal, FinancialUnit]]:
+    """Read an explicitly share-denominated closing column tied to the report glossary."""
+    if (
+        (period_end.month, period_end.day) != (12, 31)
+        or not _annual_share_period_is_explicit(view, period_end)
+    ):
+        return []
+    section = re.compile(
+        r"(?m)^[ \t]*第[一二三四五六七八九十]+节[ \t]+股份变动及股东情况[ \t]*\n"
+        r"\s*一、[ \t]*普通股股本情况[ \t]*\n"
+        r"\s*[（(]一[）)][ \t]*普通股股本结构[ \t]*$",
+    )
+    columns = re.compile(
+        r"(?m)^[ \t]*期初[ \t]+期末[ \t]*\n\s*"
+        r"股份性质[ \t]+本期变动[ \t]*\n\s*"
+        r"数量[ \t]+比例%[ \t]+数量[ \t]+比例%[ \t]*$",
+    )
+    integer = r"(?:\d{1,3}(?:,\d{3})+|\d+)"
+    total_re = re.compile(
+        rf"(?m)^[ \t]*总股本[ \t]+(?P<opening>{integer})[ \t]+-[ \t]+"
+        rf"(?P<change>-?{integer})[ \t]+(?P<closing>{integer})[ \t]+-[ \t]*$",
+    )
+    matches = []
+    for page in view.report.pages:
+        if page.extraction_method is not PageExtractionMethod.NATIVE_TEXT or page.ocr_applied:
+            continue
+        text = view.text(page, normalized=True)
+        for heading in section.finditer(text):
+            end = text.find("股本结构变动情况", heading.end())
+            if end < 0:
+                continue
+            body = text[heading.end():end]
+            units = re.findall(r"(?m)^[ \t]*单位[ \t]*[:：][ \t]*([^\n]+)$", body)
+            headers = list(columns.finditer(body))
+            totals = list(total_re.finditer(body))
+            if [unit.strip() for unit in units] != ["股"] or len(headers) != 1 or len(totals) != 1:
+                continue
+            total = totals[0]
+            if headers[0].end() > total.start():
+                continue
+            opening, change, closing = (
+                Decimal(total[key].replace(",", "")) for key in ("opening", "change", "closing")
+            )
+            if min(opening, closing) <= 0 or opening + change != closing:
+                continue
+            matches.append((
+                page.page_id, heading.start(), heading.end() + total.end(),
+                closing, FinancialUnit.SHARES,
+            ))
+    return matches
+
+
+def _period_end_share_matches(
+    view: _NativeReportView, period_end: date,
+) -> list[tuple[str, int, int, Decimal, FinancialUnit]]:
+    """Use a dated issuer disclosure in shares, not its adjacent monetary share capital.
+
+    Dual-listed issuers can identify the total and reconcile A/H components.
+    Annual distribution disclosures can independently state the exact year-end
+    total in shares; never derive it from a dividend or share-capital amount.
+    """
+    period = (
+        rf"{period_end.year}\s*年\s*0?{period_end.month}\s*月\s*0?{period_end.day}\s*日"
+    )
+    integer = r"(?:\d{1,3}(?:,\d{3})+|\d+)"
+    pattern = re.compile(
+        rf"(?:截至|于)\s*{period}\s*[,，]\s*本公司"
+        rf"(?:股本为[\d,.]+\s*元\s*[,，]\s*)?"
+        rf"累计发行股本总数为\s*(?P<total>{integer})\s*股\s*[,，]\s*其中\s*[:：]\s*"
+        rf"境内上\s*市人民币普通股\s*(?P<a>{integer})\s*股\s*[（(]A股[）)]"
+        rf"\s*[,，]\s*以及境外上市外资股\s*(?P<h>{integer})\s*股\s*[（(]H股[）)]"
+    )
+    distribution_pattern = re.compile(
+        rf"(?m)(?:^[ \t]*|[,，]\s*)(?:本公司|公司)?"
+        rf"(?P<quote>以\s*(?:本公司|公司)?\s*"
+        rf"(?:{period_end.year}\s*年\s*末|{period}\s*的?)\s*总股本\s*"
+        rf"(?P<total>{integer})\s*股\s*为基数)\s*[,，]?\s*"
+        rf"(?:向全体股东\s*)?每\s*10\s*股派发现金(?:股利|红利|\s*\d+(?:\.\d+)?\s*元)"
+    )
+    matches: dict[Decimal, tuple[str, int, int, Decimal, FinancialUnit]] = {
+        match[3]: match for match in _annual_share_structure_matches(view, period_end)
+    }
+    for page in view.report.pages:
+        if page.extraction_method is not PageExtractionMethod.NATIVE_TEXT or page.ocr_applied:
+            continue
+        text = view.text(page, normalized=True)
+        for match in pattern.finditer(text):
+            total = Decimal(match["total"].replace(",", ""))
+            a_shares = Decimal(match["a"].replace(",", ""))
+            h_shares = Decimal(match["h"].replace(",", ""))
+            if total <= 0 or total != a_shares + h_shares:
+                return []
+            matches.setdefault(total, (
+                page.page_id, match.start(), match.end(), total, FinancialUnit.SHARES,
+            ))
+        if (period_end.month, period_end.day) == (12, 31):
+            for match in distribution_pattern.finditer(text):
+                total = Decimal(match["total"].replace(",", ""))
+                if total > 0:
+                    matches.setdefault(total, (
+                        page.page_id, match.start("quote"), match.end("quote"),
+                        total, FinancialUnit.SHARES,
+                    ))
+    # Repeated assertions of the same fact are corroboration; conflicting exact
+    # totals remain distinct so the existing unique-value consumer rejects them.
+    return list(matches.values())
+
+
+def _dated_consolidated_reconciliation(
+    text: str, period_end: date, period_type: FinancialPeriodType,
+) -> list[tuple[int, int, int, Decimal, FinancialUnit]]:
+    """Recognize an explicitly consolidated annual reconciliation with year-labelled columns."""
+    if period_type is not FinancialPeriodType.ANNUAL:
+        return []
+    text = text.translate(_FINANCIAL_GLYPHS)
+    # Bind the note to a page's own period and currency, not a neighbouring page.
+    period = rf"{period_end.year}\s*年\s*12\s*月\s*31\s*日止年度"
+    period_match = re.search(period, text[:_HEADER_SCAN_CHARS])
+    if period_match is None:
+        return []
+    units = list(_MIXED_SCOPE_UNIT_RE.finditer(text[:_HEADER_SCAN_CHARS]))
+    if len(units) != 1:
+        return []
+    unit = _UNITS[units[0][1]]
+    scope = re.compile(
+        r"(?m)^[ \t]*[（(][一二三四五六七八九十]+[）)]\s*"
+        r"合并财务报表(?:专案|项目)?附注(?:[（(]续[）)])?[ \t]*$"
+    )
+    # The first numeric row after the exact reconciliation heading must be net
+    # profit; never borrow numbers from a different subsection or a later row.
+    reconciliation = re.compile(
+        r"(?m)^[ \t]*将净利润调节为经营活动现金流量\s*[:：]?[ \t]*\n"
+        r"[ \t\n]*(?P<y1>\d{4})年度[ \t]+(?P<y2>\d{4})年度[ \t]*\n"
+        r"[ \t\n]*(?P<row>净利润[ \t]+(?P<cells>[^\n]+))[ \t]*$"
+    )
+    matches: list[tuple[int, int, int, Decimal, FinancialUnit]] = []
+    for match in reconciliation.finditer(text):
+        prefix = text[:match.start()]
+        scopes = list(scope.finditer(prefix))
+        if not scopes:
+            continue
+        scope_match = scopes[-1]
+        if max(period_match.end(), units[0].end()) > scope_match.start():
+            continue
+        heading = _CASH_FLOW_SUPPLEMENT_HEADING_RE.search(prefix, scope_match.end())
+        if heading is None or re.fullmatch(
+            r"\s*(?:\d+[、.．]\s*)?", prefix[scope_match.end():heading.start()],
+        ) is None:
+            continue
+        # Restrict the intervening text to the identified note's repeated heading.
+        if re.fullmatch(
+            r"(?:[ \t\n]|[（(]1[）)]|现金流量表补充资料)*",
+            prefix[heading.end():],
+        ) is None:
+            continue
+        years = (int(match["y1"]), int(match["y2"]))
+        if set(years) != {period_end.year, period_end.year - 1}:
+            continue
+        amounts = match["cells"].split()
+        if len(amounts) != 2 or not all(_NUMBER_TOKEN_RE.fullmatch(a) for a in amounts):
+            continue
+        values = [_parse_decimal(a) for a in amounts]
+        value = values[years.index(period_end.year)]
+        if value is not None and all(v is not None for v in values):
+            evidence_start = min(period_match.start(), units[0].start())
+            matches.append((evidence_start, match.start("row"), match.end("row"), value, unit))
+    return matches
+
+
+def _consolidated_note_spans(
+    view: _NativeReportView,
+) -> list[tuple[str, str, int, int]]:
+    """Keep note scope inside consecutive native pages and same-level section bounds."""
+    section_re = re.compile(
+        r"(?m)^[ \t]*[一二三四五六七八九十]+[、.．][ \t]*(?P<title>[^\n]+)$",
+    )
+    table_component_re = re.compile(
+        r"[ \t]*(?:一、账面原值|二、累计折旧|二、累计摊销|"
+        r"三、减值准备|四、账面价值|三、股份总数)[ \t]*[:：]?"
+        rf"(?:[ \t]+{_NUMBER_TOKEN_RE.pattern})*[ \t]*",
+    )
+    spans: list[tuple[str, str, int, int]] = []
+    active = False
+    previous_page: int | None = None
+    for page in sorted(view.report.pages, key=lambda item: item.page_number):
+        if previous_page is not None and page.page_number != previous_page + 1:
+            active = False
+        previous_page = page.page_number
+        if page.extraction_method is not PageExtractionMethod.NATIVE_TEXT or page.ocr_applied:
+            active = False
+            continue
+        text = view.text(page, normalized=True)
+        start = 0
+        for section in section_re.finditer(text):
+            # These exact numbered rows are financial table components, not new chapters.
+            if table_component_re.fullmatch(section.group()):
+                continue
+            if active:
+                spans.append((page.page_id, text, start, section.start()))
+            active = re.sub(r"\s+", "", section["title"]) == "合并财务报表主要项目注释"
+            start = section.end()
+        if active:
+            spans.append((page.page_id, text, start, len(text)))
+    return spans
+
+
+def _conflicting_note_declarations(text: str, unit: FinancialUnit) -> bool:
+    """An explicit override cannot inherit the note masthead's default monetary unit."""
+    declarations = re.findall(r"单位[ \t]*[:：][ \t]*([^\s，,；;]+)", text)
+    if any(_UNITS.get(value.removeprefix("人民币")) is not unit for value in declarations):
+        return True
+    return any(
+        not _is_rmb_currency_declaration(match["currency"])
+        for match in _CURRENCY_DECLARATION_RE.finditer(text)
+    )
+
+
+def _scoped_annual_reconciliation_matches(
+    view: _NativeReportView, period_end: date, period_type: FinancialPeriodType,
+    *, row_only: bool,
+) -> list[tuple[str, int, int, Decimal, FinancialUnit]]:
+    """Read the first comparative net-profit row under a dated consolidated note."""
+    if (
+        period_type is not FinancialPeriodType.ANNUAL
+        or (period_end.month, period_end.day) != (12, 31)
+    ):
+        return []
+    year = period_end.year
+    date_re = re.compile(
+        rf"(?m)^[ \t]*{year}\s*年\s*1\s*月\s*1\s*日至"
+        rf"{year}\s*年\s*12\s*月\s*31\s*日[ \t]*$",
+    )
+    unit_re = re.compile(
+        r"[（(]本财务报表附注除特别注明外，均以人民币"
+        r"(?P<unit>百万元|万元|千元|亿元|元)列示[）)]",
+    )
+    number = _NUMBER_TOKEN_RE.pattern
+    row_re = re.compile(
+        r"(?m)^[ \t]*(?:\d+[.．、][ \t]*)?现金流量(?:表)?补充资料[ \t]*\n"
+        r"\s*(?:[（(]1[）)][ \t]*现金流量(?:表)?补充资料[ \t]*\n\s*)?"
+        r"项[ \t]*目[ \t]+本年金额[ \t]+上年金额[ \t]*\n\s*"
+        r"1[.．、][ \t]*将净利润调节为经营活动现金流量[:：][ \t]*\n\s*"
+        rf"(?P<row>净利润[ \t]+(?P<current>{number})[ \t]+"
+        rf"(?P<prior>{number}))[ \t]*$",
+    )
+    matches: list[tuple[str, int, int, Decimal, FinancialUnit]] = []
+    for page_id, text, start, end in _consolidated_note_spans(view):
+        masthead = text[:min(500, end)]
+        dates = list(date_re.finditer(masthead))
+        units = list(unit_re.finditer(masthead))
+        if len(dates) != 1 or len(units) != 1:
+            continue
+        for row in row_re.finditer(text, start, end):
+            if max(dates[0].end(), units[0].end()) > row.start():
+                continue
+            unit = _UNITS[units[0]["unit"]]
+            start_of_evidence = min(dates[0].start(), units[0].start())
+            if _conflicting_note_declarations(text[start_of_evidence:row.end()], unit):
+                continue
+            value, prior = _parse_decimal(row["current"]), _parse_decimal(row["prior"])
+            if value is None or prior is None:
+                continue
+            evidence_start = row.start("row") if row_only else start_of_evidence
+            matches.append((
+                page_id, evidence_start, row.end("row"), value, unit,
+            ))
+    return matches
+
+
+def _cash_flow_supplement_matches(
+    view: _NativeReportView,
+    mapping: FinancialFieldMapping,
+    period_end: date,
+    period_type: FinancialPeriodType,
+    *,
+    row_only: bool,
+    allow_relative_period: bool = True,
+) -> list[tuple[str, int, int, Decimal, FinancialUnit]]:
     deduplicated: dict[
         tuple[str, int, int, Decimal, FinancialUnit],
         tuple[str, int, int, Decimal, FinancialUnit],
     ] = {}
-    for page in sorted(report.pages, key=lambda item: item.page_number):
-        if page.extraction_method is not PageExtractionMethod.NATIVE_TEXT or page.ocr_applied:
+    native_pages = {
+        page.page_number: page for page in view.report.pages
+        if page.extraction_method is PageExtractionMethod.NATIVE_TEXT and not page.ocr_applied
+    }
+    label_re = _field_label_pattern(mapping)
+    for page_number, page in sorted(native_pages.items()):
+        text = view.text(page)
+        for start, row_start, row_end, value, unit in _dated_consolidated_reconciliation(
+            text, period_end, period_type,
+        ):
+            key = (page.page_id, row_start, row_end, value, unit)
+            deduplicated[key] = key if row_only else (
+                page.page_id, start, row_end, value, unit,
+            )
+        if not allow_relative_period:
             continue
-        text = objects.get_bytes(page.text_object_sha256).decode("utf-8")
         for heading in _CASH_FLOW_SUPPLEMENT_HEADING_RE.finditer(text):
             tail = text[heading.start() :]
             next_subsection = _NEXT_SUPPLEMENT_SUBSECTION_RE.search(tail)
@@ -402,7 +889,7 @@ def _cash_flow_supplement_matches(
             unit = _UNITS[units[0].group(1)]
             for row_start, row_end, value in _logical_row_values(
                 segment_text,
-                _field_label_pattern(mapping),
+                label_re,
                 2,
             ):
                 absolute_start = heading.start() + row_start
@@ -414,21 +901,73 @@ def _cash_flow_supplement_matches(
                 )
                 if existing is None or candidate[1] < existing[1]:
                     deduplicated[key] = candidate
-    return list(deduplicated.values())
+            # A supplement can start at the foot of one page and put its first
+            # row on the next. Require its actual reconciliation heading, the
+            # immediately adjacent native page and the first complete row.
+            next_page = native_pages.get(page_number + 1)
+            if (
+                segment_end == len(text)
+                and _RECONCILIATION_START_RE.search(segment_text)
+                and next_page is not None
+            ):
+                next_text = view.text(next_page)
+                row = _continued_supplement_first_row(text, next_text, label_re)
+                if row is not None:
+                    start, end, value = row
+                    key = (next_page.page_id, start, end, value, unit)
+                    deduplicated[key] = key
+    return [
+        *deduplicated.values(),
+        *_scoped_annual_reconciliation_matches(
+            view, period_end, period_type, row_only=row_only,
+        ),
+    ]
+
+
+def _continued_supplement_first_row(
+    previous_text: str, next_text: str, label_re: re.Pattern[str],
+) -> tuple[int, int, Decimal] | None:
+    """Read only the first row after a repeated page masthead/page counter."""
+    previous_lines = [line.strip() for line in previous_text.splitlines() if line.strip()]
+    lines = [
+        line for line in re.finditer(r"(?m)^.*(?:\n|$)", next_text)
+        if line.group().strip()
+    ]
+    if previous_lines and lines and lines[0].group().strip() == previous_lines[0]:
+        lines = lines[1:]
+    if lines and _PAGE_COUNTER_RE.fullmatch(lines[0].group()):
+        lines = lines[1:]
+    if not lines:
+        return None
+    start = lines[0].start()
+    # Only an exact label followed by the two complete comparative cells.
+    # Do not borrow a number from another row or another statement.
+    for line in lines[:3]:
+        end = line.end()
+        row = next_text[start:end].strip()
+        label = label_re.match(row)
+        if label is None:
+            return None
+        cells = row[label.end():].split()
+        if len(cells) > 2 or any(not _NUMBER_TOKEN_RE.fullmatch(cell) for cell in cells):
+            return None
+        if len(cells) == 2:
+            value = _parse_decimal(cells[0])
+            if value is not None and _parse_decimal(cells[1]) is not None:
+                return start, end, value
+    return None
 
 
 def _statement_segments(
-    report: OfficialFinancialReport,
-    objects: ObjectStore,
-    heading: str,
+    view: _NativeReportView, heading: str,
 ) -> tuple[list[tuple[str, str, int, int]], str, int] | None:
-    pages = sorted(report.pages, key=lambda item: item.page_number)
+    pages = sorted(view.report.pages, key=lambda item: item.page_number)
     native: list[tuple[DocumentPage, str, list[re.Match[str]]]] = []
     targets: list[tuple[int, re.Match[str]]] = []
     for page in pages:
         if page.extraction_method is not PageExtractionMethod.NATIVE_TEXT or page.ocr_applied:
             continue
-        text = objects.get_bytes(page.text_object_sha256).decode("utf-8")
+        text = view.text(page)
         # Management variance tables may wrap the column name “合并资产负债表项目”
         # after “表”. The explicit variance/explanation header distinguishes them
         # from consolidated statements, including when both appear in one report.
@@ -465,6 +1004,40 @@ def _statement_segments(
     return segments, heading_page.page_id, target.start()
 
 
+def _fallback_statement_columns(
+    header_text: str, period_end: date, period_type: FinancialPeriodType,
+    statement_type: FinancialStatementType,
+) -> tuple[int, int] | None:
+    """Bind only explicit relative columns or a complete bare-year annual header."""
+    if statement_type is FinancialStatementType.BALANCE_SHEET:
+        if _GENERIC_PERIOD_TOKEN_RE.search(header_text) is not None:
+            return None
+        return (2, 0) if _BALANCE_RELATIVE_PERIOD_RE.search(header_text) else None
+    if (
+        period_type is FinancialPeriodType.QUARTERLY
+        and _YTD_HEADING_RE.search(header_text[:200])
+        and _YTD_COLUMNS_RE.search(header_text)
+    ):
+        return 2, 0
+    if (
+        period_type is not FinancialPeriodType.ANNUAL
+        or (period_end.month, period_end.day) != (12, 31)
+        or _GENERIC_PERIOD_TOKEN_RE.search(header_text) is not None
+    ):
+        return None
+    columns = list(re.finditer(
+        r"(?m)^[ \t]*项[ \t]*目[ \t]+(?:附[ \t]*注[ \t]+)?"
+        r"(?P<first>\d{4})[ \t]*年[ \t]+(?P<second>\d{4})[ \t]*年[ \t]*$",
+        header_text,
+    ))
+    if len(columns) != 1:
+        return None
+    years = (int(columns[0]["first"]), int(columns[0]["second"]))
+    if set(years) != {period_end.year, period_end.year - 1}:
+        return None
+    return 2, years.index(period_end.year)
+
+
 def _statement_header_identity(
     header_text: str,
     period_end: date,
@@ -489,22 +1062,12 @@ def _statement_header_identity(
             target_matches = found
             break
     if not target_matches:
-        if (
-            statement_type is not FinancialStatementType.BALANCE_SHEET
-            and period_type is FinancialPeriodType.QUARTERLY
-            and _YTD_HEADING_RE.search(header_text[:200])
-            and _YTD_COLUMNS_RE.search(header_text)
-        ):
-            # The exact official Q3 report supplies year/quarter; its consolidated
-            # cumulative table identifies current/prior YTD columns explicitly.
-            return _UNITS[units[0].group(1)], 2, 0
-        if statement_type is not FinancialStatementType.BALANCE_SHEET:
+        fallback = _fallback_statement_columns(
+            header_text, period_end, period_type, statement_type,
+        )
+        if fallback is None:
             return None
-        if _GENERIC_PERIOD_TOKEN_RE.search(header_text) is not None:
-            return None
-        if _BALANCE_RELATIVE_PERIOD_RE.search(header_text) is None:
-            return None
-        return _UNITS[units[0].group(1)], 2, 0
+        return _UNITS[units[0].group(1)], fallback[0], fallback[1]
     period_column_count = (
         2 if statement_type is FinancialStatementType.BALANCE_SHEET
         and _BALANCE_RELATIVE_PERIOD_RE.search(header_text) else 1
@@ -614,6 +1177,9 @@ def _field_label_pattern(mapping: FinancialFieldMapping) -> re.Pattern[str]:
             r"(?:\s*[（(]\s*或\s*股\s*东\s*权"
             r"[\s\d,().（）−\-]*"
             r"益\s*[）)])?"
+            r"(?:[ \t]*\n[ \t]*"
+            rf"{_NUMBER_TOKEN_RE.pattern}[ \t]+{_NUMBER_TOKEN_RE.pattern}"
+            r"[ \t]*\n[ \t]*)?"
             r"\s*合\s*计"
             r"(?![\u4e00-\u9fff])"
         )

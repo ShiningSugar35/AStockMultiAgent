@@ -3,8 +3,10 @@ from __future__ import annotations
 import json
 import shutil
 import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -17,6 +19,55 @@ from astock.schemas import (
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_wal_transition_occurs_only_for_non_wal_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "isolated.sqlite"
+    state = StateStore(path)
+    original_connect = sqlite3.connect
+    statements: list[str] = []
+
+    def traced_connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        connection = original_connect(*args, **kwargs)
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", traced_connect)
+    with closing(state.connect()) as connection:
+        connection.execute("CREATE TABLE example (id INTEGER PRIMARY KEY)")
+        connection.execute("INSERT INTO example VALUES (1)")
+    assert statements.count("PRAGMA journal_mode=WAL") == 1
+    statements.clear()
+    with closing(StateStore(path).connect()) as writer:
+        with closing(StateStore(path, read_only=True).connect()) as reader:
+            assert reader.execute("SELECT id FROM example").fetchone()[0] == 1
+            writer.execute("INSERT INTO example VALUES (2)")
+            assert reader.execute("SELECT COUNT(*) FROM example").fetchone()[0] == 2
+        assert writer.execute("PRAGMA synchronous").fetchone()[0] == 2
+    assert "PRAGMA journal_mode=WAL" not in statements
+    assert state.integrity_check() == "ok"
+
+
+def test_connection_setup_failure_closes_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original_connect = sqlite3.connect
+    opened: list[sqlite3.Connection] = []
+
+    def denied_connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        connection = original_connect(*args, **kwargs)
+        connection.set_authorizer(lambda *_: sqlite3.SQLITE_DENY)
+        opened.append(connection)
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", denied_connect)
+    with pytest.raises(sqlite3.DatabaseError):
+        StateStore(tmp_path / "isolated.sqlite").connect()
+    assert len(opened) == 1
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        opened[0].execute("SELECT 1")
 
 
 def test_migration_is_idempotent_and_configures_sqlite(tmp_path: Path) -> None:

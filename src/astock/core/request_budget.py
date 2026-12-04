@@ -26,6 +26,18 @@ class RequestBudgetExhausted(TimeoutError):
     """No new transport may start; already captured evidence remains usable."""
 
 
+def is_request_budget_exhausted(error: BaseException) -> bool:
+    """Recognize local exhaustion through explicit adapter exception chaining."""
+    current: BaseException | None = error
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        if isinstance(current, RequestBudgetExhausted):
+            return True
+        seen.add(id(current))
+        current = current.__cause__
+    return False
+
+
 class RequestExecutionBudget:
     def __init__(
         self,

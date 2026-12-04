@@ -569,6 +569,45 @@ def test_owned_capacity_scopes_are_atomic_and_terminal_release_preserves_unknown
     assert acquired
 
 
+@pytest.mark.parametrize("case", ["strict", "no_receipt", "missing", "future", "conflict"])
+def test_receipt_recovery_preserves_generation_and_hash_rejections(state, case):
+    repository = WebToolOperationRepository(state)
+    policy = load_web_tool_policy(ROOT)
+    identity = {"schema_version": "owned-web-acquisition-v1", "target": "receipt fencing"}
+    first, acquired = repository.claim_acquisition(
+        identity, provider="fixture", domain="same.example", policy=policy,
+        now=NOW, deadline_at=NOW + timedelta(seconds=30), fresh_after=NOW,
+    )
+    assert acquired
+    repository.finish_acquisition(
+        first["acquisition_id"], first["generation"], status="FAILED",
+        result_hash="a" * 64, now=NOW,
+    )
+    successor, acquired = repository.claim_acquisition(
+        identity, provider="fixture", domain="same.example", policy=policy,
+        now=NOW, deadline_at=NOW + timedelta(seconds=30), fresh_after=NOW,
+    )
+    assert acquired
+    if case == "conflict":
+        repository.finish_acquisition(
+            successor["acquisition_id"], successor["generation"], status="SUCCEEDED",
+            result_hash="b" * 64, now=NOW,
+        )
+    before = repository.acquisition(successor["acquisition_id"], NOW)
+    key = "missing" if case == "missing" else first["acquisition_id"]
+    generation = (
+        successor["generation"] + 1 if case == "future"
+        else successor["generation"] if case == "conflict" else first["generation"]
+    )
+    with pytest.raises(ValueError):
+        repository.finish_acquisition(
+            key, generation, status="FAILED", now=NOW,
+            result_hash=None if case == "no_receipt" else "a" * 64,
+            allow_superseded_receipt=case != "strict",
+        )
+    assert repository.acquisition(successor["acquisition_id"], NOW) == before
+
+
 def test_expired_live_owned_lease_still_counts_but_reused_pid_does_not(state, monkeypatch):
     from astock.storage_retention import ProcessIdentity
 

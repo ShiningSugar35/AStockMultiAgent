@@ -896,7 +896,11 @@ def test_holding_technical_survives_33_unrelated_completed_windows(context, monk
 
     import yaml
 
-    from astock.investor_orchestration.models import ScheduledRunReceipt, ScheduledTaskBinding
+    from astock.investor_orchestration.models import (
+        ScheduledRunOutcome,
+        ScheduledRunReceipt,
+        ScheduledTaskBinding,
+    )
     from astock.investor_orchestration.scheduled import policy_from_config
     from astock.investor_orchestration.scheduled_technicals import latest_holding_technicals
 
@@ -938,7 +942,7 @@ def test_holding_technical_survives_33_unrelated_completed_windows(context, monk
         receipt = ScheduledRunReceipt(
             receipt_id=f"recorded-tech-{index}", run_id=audit_request.run_id,
             binding_id=binding.binding_id, schedule_bucket=audit_request.run_id,
-            outcome="NO_MATERIAL_CHANGE", capability_receipt_id=cap.receipt_id,
+            outcome=ScheduledRunOutcome.NO_MATERIAL_CHANGE, capability_receipt_id=cap.receipt_id,
             source_coverage_artifact_ids=(source,), completed_at=AT + timedelta(seconds=index + 2),
             receipt_hash=f"recorded-hash-{index}",
         )
@@ -981,6 +985,7 @@ def test_daily_decision_uses_last_completed_session_at_midday_despite_broken_hou
     report = audit.verify_registered(audit.register(selected))
     check = report.checks[0]
     assert report.reviewable and check.status == "CHECKED"
+    assert check.checked_through is not None
     assert check.checked_through.date() == AT.date()
     if technical:
         assert check.technicals["60m"]["status"] == "INVALID"

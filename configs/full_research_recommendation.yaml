@@ -99,9 +99,9 @@ factor_dimensions:
 
 portfolio:
   selection:
-    method_source: portfolio-manager/EQUAL_WEIGHT_CONSTRAINED/v1
-    absolute_distance_tolerance: '0.000000000001'
-    # Dimensionless absolute D_full tolerance, numerical equivalence only.
+    method_source: portfolio-manager/EQUAL_WEIGHT_CONSTRAINED/v2
+    absolute_distance_tolerance: '0'
+    # Strict D_full squared, then residual cash, then security-code order.
     subset_budget: 128
     quantity_budget: 4096
     time_limit_seconds: 10

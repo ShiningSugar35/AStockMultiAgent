@@ -10,6 +10,7 @@ import pytest
 
 from astock.portfolio.selection import (
     SelectionAsset,
+    continuous_cash_targets,
     evaluate_frozen_selection,
     select_full_investment,
     validate_frozen_comparisons,
@@ -30,6 +31,15 @@ def asset(key, price, *, minimum=100, step=100, maximum=None, schedule=None):
         source_urls=["https://www.sse.com.cn/"],
     )
     return SelectionAsset(key, key, D(price), rule, schedule)
+
+
+class _CashTerms(TypedDict):
+    capital: Decimal
+    max_total: Decimal
+    max_single: Decimal
+    max_industry: Decimal
+    fee_rate: Decimal
+    slippage_rate: Decimal
 
 
 class _SearchOptions(TypedDict, total=False):
@@ -85,6 +95,69 @@ def test_cash_penalty_and_common_reference_across_all_rosters():
     assert not seven.audit["global_optimality_claim"]
 
 
+def test_exchange_refines_the_three_admitted_names_at_eighty_thousand():
+    assets = [asset("300033", "201.95"), asset("600018", "5.87"), asset("601607", "16.18")]
+    bounds = _CashTerms(
+        capital=D(80000), max_total=D(1), max_single=D(1), max_industry=D(1),
+        fee_rate=D(".0012"), slippage_rate=D(".0008"),
+    )
+
+    def checked(shares: tuple[int, int, int]):
+        quantities = dict(zip((item.instrument_id for item in assets), shares, strict=True))
+        return validate_frozen_selection(assets, quantities, max_count=4, **bounds)
+
+    original = checked((100, 4600, 2000))
+    first = checked((100, 4900, 1900))
+    second = checked((100, 5100, 1800))
+    assert (original.cash, first.cash, second.cash) == (D("283.886"), D("140.6"), D("585.488"))
+    assert sum(first.notional.values()) > sum(original.notional.values())
+    assert second.distance < first.distance < original.distance
+    result = select_full_investment(assets, max_count=4, epsilon_d=D("1e-12"), **bounds)
+    assert result.selected is not None and result.audit["reference_count"] == 3
+    assert result.selected.distance_squared <= second.distance_squared
+    assert result.audit["absolute_distance_tolerance"] == D(0)
+    assert set(result.audit["selected_target_budgets"].values()) == {D(80000) / 3}
+    assert result.audit["quantity_vectors_checked"] <= 4096
+    assert not result.audit["global_optimality_claim"]
+
+
+def test_strict_distance_and_cash_break_ties_without_deployment_override():
+    from dataclasses import replace
+
+    from astock.portfolio.selection import _winner
+
+    result = select([asset("A", 10)], 10000, 1)
+    assert result.selected is not None
+    best = result.selected
+    worse = replace(best, distance_squared=best.distance_squared + D("1e-24"), cash=D(0))
+    assert _winner([worse, best]) == best
+    cash_heavier = replace(best, cash=best.cash + D(1))
+    assert _winner([cash_heavier, best]) == best
+
+
+def test_exchange_refills_all_held_names():
+    from time import monotonic
+
+    from astock.portfolio.selection import _exchange_seeds, _Search
+
+    roster = {a.instrument_id: a for a in [asset("A", 20), asset("B", 14), asset("C", 6)]}
+    search = _Search(roster, D(10000), D(10000), D(10000), D(10000), 3,
+                     D(0), D(0), None, 4096, monotonic() + 10)
+    start = search.evaluate({"A": 400, "B": 100, "C": 100})
+    assert start is not None
+    assert {"A": 300, "B": 200, "C": 200} in list(
+        _exchange_seeds(search, start, dict.fromkeys(roster, 100))
+    )
+
+
+def test_continuous_targets_share_industry_cap_and_redistribute_remaining_budget():
+    result = continuous_cash_targets(
+        {"A": "x", "B": "x", "C": "y"}, capital=D(100000), max_total=D(".8"),
+        max_single=D(".5"), max_industry=D(".4"),
+    )
+    assert result == {"A": D(20000), "B": D(20000), "C": D(40000)}
+
+
 def test_split_tickets_charge_each_rounded_fee_and_reconcile_capital():
     schedule = ReplayFeeSchedule(
         rule_version="recorded", effective_from=date(2024, 1, 1), applicable_markets=[Market.XSHG],
@@ -109,7 +182,8 @@ def test_joint_increases_obey_signed_constraints_and_budget_proof():
     assert limited.selected and limited.selected.cash == 0
     assert limited.audit["quantity_vectors_checked"] == 1
     assert not limited.audit["global_optimality_claim"]
-    # Only one vector may be inspected. The predicate rejects that first balanced seed.
+    # The one-candidate budget is separate from bounded projection feasibility probes.
+    # The predicate rejects that first balanced seed.
     excluded_first = select(assets, 10000, 2, quantity_budget=1,
                             feasible=lambda w: w.get("A", 0) != w.get("B", 0))
     assert excluded_first.selected is None
@@ -167,3 +241,28 @@ def test_frozen_comparison_indices_bind_the_attributed_alternatives():
     validate_frozen_comparisons([], empty, [])
     with pytest.raises(ValueError, match="index"):
         validate_frozen_comparisons([], empty | {"highest_nominal_deployment_index": 0}, [])
+
+
+@pytest.mark.parametrize("with_constraint", [False, True])
+def test_search_and_projection_counters_reconcile_all_feasibility_checks(
+    monkeypatch, with_constraint,
+):
+    from astock.portfolio import selection
+
+    observed = 0
+    original = selection._Search.evaluate
+
+    def measured(search, shares):
+        nonlocal observed
+        observed += 1
+        return original(search, shares)
+
+    monkeypatch.setattr(selection._Search, "evaluate", measured)
+    options: _SearchOptions = {}
+    if with_constraint:
+        options["feasible"] = lambda weights: weights.get("A", D(0)) <= D(".6")
+    result = select([asset("A", 10), asset("B", 17)], 100000, 2, **options)
+    assert result.selected is not None
+    assert observed == (result.audit["quantity_vectors_checked"]
+                        + result.audit["projection_feasibility_checks"])
+    assert (result.audit["projection_feasibility_checks"] > 0) == with_constraint

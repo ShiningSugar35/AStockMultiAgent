@@ -3,10 +3,11 @@ from datetime import timedelta
 from decimal import Decimal
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 
 from astock.investor_orchestration.models import LaneSnapshot, PortfolioLane, PositionView
-from astock.portfolio.allocation import revalidate_implementation
+from astock.portfolio.allocation import project_scores, revalidate_implementation
 from astock.schemas.portfolio import (
     PortfolioAllocationConstraints,
     PortfolioAnalysisReport,
@@ -15,6 +16,7 @@ from astock.schemas.portfolio import (
     PortfolioConstructionRequest,
 )
 from astock.schemas.portfolio_decision import PortfolioImplementationCostInput
+from tests.unit.test_allocation_context import context as allocation_context
 from tests.unit.test_portfolio_decision import (
     AS_OF,
     _register_model,
@@ -138,6 +140,11 @@ def test_transition_calls_shared_exit_after_existing_lot_and_band_projection(tmp
 
 
 def test_milp_compares_admitted_band_against_feasible_heuristic(tmp_path, monkeypatch):
+    # A real projection initializes the same native scheduler used by MILP below.
+    ctx = allocation_context(target_exposure=1, min_cash=.2, one_way_costs=(.01,) * 3)
+    projection = project_scores(ctx, np.ones(3), method="equal")
+    assert projection.status == "PROJECTED_HEURISTIC"
+    assert sum(projection.weights) == pytest.approx(.8 / 1.01, abs=1e-8)
     service, request = inputs(tmp_path, monkeypatch, nav_fen=20_000_000)
     report = service.transition(request.model_copy(update={"compare_milp": True}))
     assessment = report.implementation_assessment

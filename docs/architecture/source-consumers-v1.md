@@ -1,6 +1,6 @@
 # 数据消费者与原文续跑合同 v1
 
-本文是 WP-72、WP-73、WP-55、WP-87 的现役实现说明；使用既有 SQLite、ObjectStore、Parquet、provider registry 与 continuation，不建立第二套事实库、费用账本或任务调度器。版本日期：2026-11-28。
+本文是 WP-72、WP-73、WP-55、WP-87 的现役实现说明；使用既有 SQLite、ObjectStore、Parquet、provider registry 与 continuation，不建立第二套事实库、费用账本或任务调度器。版本日期：2026-12-05。
 
 ## 1. Tushare 结构化数据进入现有消费者
 
@@ -9,16 +9,31 @@
 | 股票身份 | `TushareReferenceProvider.fetch_instruments` → 既有 MarketReferenceService 精确身份路线 | 显式市场、六位代码、CNY、上市状态校验；保留实际抓取可用时间。当前列表不能证明历史某日上市状态。 |
 | 股票名录 | 同一 provider → 既有 master 路线 | 可供补充，缺少权威分母时保留 `TUSHARE_MASTER_COVERAGE_UNPROVEN`，不因返回若干条而宣称完整市场。 |
 | 原价日线 | `fetch_daily_records` → 既有 canonical reference Parquet / DatasetRelease | 原始 vol（手）乘 100 为股；amount（千元）乘 1000 为 CNY。校验身份、重复交易日、OHLC、负值，使用既有官方日历判断覆盖。 |
+| 沪深交易日历 | `trade_cal` → 既有日历路由 | 官方日历本地复用、既有官方查询政策不变；API 回退时优先 Tushare，按交易所及日期校验，不冒充北交所覆盖。 |
+| 分红送转线索 | `dividend` → 既有公司行动线索路由 | 单股、有界查询，已实施且处于时间窗口内的记录作为线索；保留原始响应、税前税后字段及版本，不视为可直接入账或穷尽的公司行动证据。 |
 | 周线 / 月线 | `tushare-query` → 既有 `TushareStructuredProvider` 原始捕获 | 目前为直接查询和冻结 raw 的入口；尚未进入独立 canonical 周/月自动消费者，不宣称具有该额外消费链。 |
+| 财报期间发现 | `disclosure_date` → `TushareFinancialProvider.discover_report_periods` → 既有当前研究编排 | 单证券、实际披露日期与预约日期分开，只采用当前可得的实际披露期间；原始快照绑定采集回执。旧或部分索引按缺口走原回退，日历推定只作查询目标，不证明已披露或认证。 |
 | 财务三表 | 既有 Tushare 三表适配器 → `FinancialSourceService` → 官方原件认证 | live 采集在现路由判定可用的来源内落实配置首选；供应商成功仍不能代替官方字段认证。 |
 | 估值与股本指标 | `valuation_metrics` → 注册 `TushareMetricCapture` → `discovery features --supplemental-file` 实际消费 | total/float/free shares 与 mv 从万单位转换；PE/PB/PS 为倍数、换手率/股息率为百分数。亏损等空值保留空值。指标是二级供应商观察，不转成官方财务事实。 |
 | GDP / CPI | `macro_metrics` → 同类型观察 → `OfficialMacroCaptureService.compare_tushare` | GDP 总量为年初累计、单位亿元转 CNY；gdp_yoy 为当季同比，不能与累计同比混用。CPI 同比/环比使用百分数。与已有 NBS 同系列、同期间、同单位观察比较，保留两方原文 hash；不覆盖官方版本。 |
 
-正式 reference 路线继续使用现役 provider qualification、health、breaker 与数据质量检查。有 token 的 live 身份/日线优先使用 Tushare；录制模式或没有凭证时跳过该路线。配置登记能力不等于本机 live 资格晋升。
+正式 reference 路线继续使用现役 provider qualification、health、breaker 与数据质量检查。有凭证的 live 身份/日线、沪深日历 API 回退及分红送转线索优先使用 Tushare；录制模式或没有凭证时跳过该路线。缺口或失败走既有回退，成功不再重复调用低优先级来源。配置登记能力不等于本机 live 资格晋升。
 
-财务三表在既有路由完成健康、凭证、熔断与能力筛选后，稳定提升配置的首选 provider；当前首选为 Tushare。其余 fallback 保留原排名，不会重新加入已排除来源。这样可避免健康评分较高的二级源先成功后，让配置首选始终没有实际尝试。官方认证仍走同一原件与字段检查，不改变来源权威。
+财务三表在既有路由完成健康、凭证、熔断与能力筛选后，稳定提升配置的首选 provider；当前首选为 Tushare。其余 fallback 保留原排名，不会重新加入已排除来源。这样可避免健康评分较高的二级源先成功后，让配置首选始终没有实际尝试。官方认证仍走同一原件与字段检查，不改变来源权威。已解析的单证券/单期间三表覆盖不足只登记本请求缺口，保留原始快照并尝试备用源；通过 ProviderFactory 复用现有半开探针释放，不新增能力级失败、不伪造恢复或延长冷却。实际适配器异常、上游限流/鉴权/格式故障仍按原分类熔断，证据身份与认证约束不变。
 
-查询共用 `TushareStructuredProvider` 已有 endpoint 白名单、积分/频率限制、缓存和原始响应。绑定请求预算时，一次物理请求只记一次 attempt；预算耗尽在发送前退出。不会向日志输出 token，也不会将带 token 的 MCP 地址存入来源。
+查询共用 `TushareStructuredProvider` 已有 endpoint 白名单、积分/频率限制、缓存和原始响应。绑定请求预算时，一次物理请求只记一次 attempt；预算耗尽在发送前退出。本地并发/配额占用及同请求在途归类为 `LocalSourceDeferred`，不更新上游权限观测或新增熔断失败；保留原配额约束并释放已领半开探针，允许后续按实际资源与既有策略再次采集。不会向日志输出 token，也不会将带 token 的 MCP 地址存入来源。
+
+请求本身的 `RequestBudgetExhausted`（含适配器显式异常链）不是供应商健康故障。报告期发现、财务三表及公告/行情的现有失败记账入口复用半开探针延期，不改变失败历史或冷却。三表采集中途用尽预算时，适配器保留已经注册的原始快照，财务服务不再启动备用网络请求，继续读取已有正式原件或精确期间已认证版本；未完成的修订核验如实标记，不将缺口提升为事实认证或全局研究停机。无原件时保留原始线索和本请求缺口。仍执行既有物理请求预算、实际供应商故障分类、原件与字段认证；不新增来源、状态库或门控。
+
+### 单发行人官方原件恢复
+
+来源注册表可用 `issuer_company_id` 声明仅属于单一证券的官方发布域，仅授予显式能力且不得声明穷尽性。URL预检不等于正式原件准入；`SourcePolicyGate` 在原件捕获及正式读取时使用文档公司ID核对作用域，金融原件候选同样复用该校验。已核实的首个条目为 `cypc-issuer-web`（600900、www.cypc.com.cn、financial.official_document）：域名见巨潮2025年报第6页，发行人网站原PDF于2026-12-04真实下载、正式注册并由既有财务认证器读取；不授予其他公司或其他能力权限。非作用域来源保持原合同不变，未核发行人域/港股报告/商业镜像均不自动成为A股正式证据。获取时间保留实际观察时点，不回填历史可见性；字段不全仍按原字段级认证和缺口处理。财务认证在明确的合并报表分段内绑定期间、列顺序和金额单位。年度利润表及现金流量表可识别完整的“项目［附注］当年年／上年年”裸年度双列，仅用于目标年末的年报，且不得存在其他显式期间标签；半年度、月份区间、时点日期、缺比较列及错年不据此认证。总权益的“标签—完整双金额行—合计”三行版式仍受同一合并报表边界限制，不借用归母权益或后续母公司表金额。
+
+现金流量补充资料沿用已验证主表支持的本期／上期及紧邻原生页面首完整双列合同。独立年度附注另须核对连续原生页上的明确合并附注范围、候选页自身完整年度和人民币金额单位，以及明确本年／上年列下调节表的第一条完整净利润行。母公司或其他同级章节、缺页及OCR页面停止范围继承；只有已识别的固定编号与表组件标签组合、可选冒号及完整数值单元保持原范围，未知编号或附加文字不享受例外。候选证据段中的显式单位、币种覆盖必须与默认声明一致；冲突或未知声明拒绝认证。
+
+精确股数可来自日期明确且分项与总数相符的发行人A/H股数披露，或明确披露目标年末总股本（股）的分红说明。年度普通股结构表还可通过同一原始文档唯一、完整且匹配目标年的报告期释义绑定期末：必须同时具备股份变动章节、普通股范围、显式股单位、完整期初／变动／期末列及总股本五单元，并校验期初加变动等于期末；读取范围截止于“股本结构变动情况”。不从注册资本、分红金额、舍入万股或其他日期推算股数。重复同值披露可复用，冲突值不自动择一；原始PDF和已注册旧版本不改写。
+
+认证器在一次提取或正式认证调用内复用已校验原件页文本、等价字形和按表头分段视图；不跨调用复用，ObjectStore首次读取仍验证哈希，证据注册独立复核，原生字符偏移不变。真实双公司年报对照36项字段不变、对象读取合计17258→562。发行人自有公告服务 `ths-issuer-web`（notice.10jqka.com.cn）仅限300033自身财务原件，依据巨潮1225002186第6页所示发行人官网及实际原件身份和关键金额核验；通用公告平台的其他证券文件仍不具此权限，亦不声称与交易所文件字节一致。真实下载后沿原认证器本地恢复至17项：年报第42/132页直接披露2025-12-31总股本537600000股，精确日期及显式股数单位可用于期末股数认证；不从分红、股本金额或万股舍入反推。存货原表空白不补作事实。
 
 ### 公共读取接口
 
@@ -77,9 +92,10 @@ release = service.read_certified_release(company_id, period_end, period_type, as
 1. 现役宿主搜索/抓取结果冻结。
 2. `resolve_official_result` 检查同一 operation；用现役 ownership 锁防并发重复抓取。
 3. 新下载显式绑定同一 continuation 的请求预算，由 downloader 每个物理跳转计一次 attempt；耗尽时连 DNS 都不启动。下载原文时逐跳执行来源政策和公网检查；只允许 HTTPS 443。DNS 解析后的所有地址均须为公网，连接固定解析 IP，TLS 验证原域名。
-4. 限重定向、字节、页面和时间；PDF magic 不符、private/mixed DNS、循环跳转、非官方跳转、超限都拒绝。原始 bytes 和抓取时间独立冻结，成功重试可复用。
-5. 交由现有 OfficialWebDocumentCaptureService 生成 admission，并冻结 `CurrentResearchAutomaticResolution`。
-6. 现有 coordinator 验证 operation identity、绑定 capture、恢复同一 continuation；财务原文仍由 FinancialSourceService 认证字段/期间/合并范围，URL 或摘要本身不能形成 CERTIFIED。
+4. 连接失败时，若 `official_pdf_use_configured_local_proxy` 启用，可在同一预算内使用操作员既有的无认证 HTTP loopback 代理并遵循 NO_PROXY；CONNECT 的目标仍是已固定的公网数字IP，TLS仍校验原域名。无有效本地代理时沿原直连。证书校验失败、源站HTTP拒绝及代理CONNECT的明确非200响应终止本次下载，不继续尝试其他地址或切换传输路径。实际连接及重试保留原观测和attempt记账，不扩大来源、私网或认证权限。
+5. 限重定向、字节、页面和时间；PDF magic 不符、private/mixed DNS、循环跳转、非官方跳转、超限都拒绝。原始 bytes 和抓取时间独立冻结，成功重试可复用。
+6. 交由现有 OfficialWebDocumentCaptureService 生成 admission，并冻结 `CurrentResearchAutomaticResolution`。
+7. 现有 coordinator 验证 operation identity、绑定 capture、恢复同一 continuation；财务原文仍由 FinancialSourceService 认证字段/期间/合并范围，URL 或摘要本身不能形成 CERTIFIED。
 
 现役 `research-current-continuation-start` 与 `research-current-continuation-resume` 默认调用同一 `advance_current_web` 应用入口。start 可用 `--host-capabilities` 声明本次真实工具；resume 用 `--web-batch` 接收有界 `CurrentResearchWebBatch`，其中包含本次能力观察、真实 HostWebResult 和来自原件的 metadata/selection。空输入先准备既有 scheduler 的真实代际，返回原 continuation 顶层字段及 `web_operations`；缺失、未知或过期的宿主能力只返回待观察请求，不默认付费。宿主内工具仍必须由当前 Agent 真正调用，Python 不读取或伪造订阅私有接口。
 
@@ -87,7 +103,9 @@ release = service.read_certified_release(company_id, period_end, period_type, as
 
 wave selection 的 `dispatch_id`、Web request 的 `continuation_dispatch_id` 和当前 task 的 scheduler 代际必须一致；Web operation 自身的 dispatch/callback 代际另行核验。实际等待只根据已登记的真实 operation，不把尚未取得宿主能力的 prepared 任务当作外部在途。A 已消费而 B 仍等回填时，B 保持原身份；独立 C 的 acquisition 只排除 B/UNKNOWN 对应能力的网络，原全局 `allow_network=False` 始终最高优先。请求键使用稳定 task、scope 和 started_at，不随兄弟任务更新或当前时钟生成第二个收费键。重复已应用回传只确认原记录；过时代际、跨请求和冲突仍拒绝。
 
-新原件下载和明确允许的付费 fallback 使用现有 owned worker，沿用原 request deadline/attempt 预算和费用账本；取消会等待子进程树回收。已冻结 raw 在预算结束后可以用 `allow_network=False` 完成本地 admission，worker 仅获得既有 policy timeout 范围内的 CPU 回收时间，transport 预算不续期。原件缺失、hash 损坏或解析失败保留该分支原因，其他独立合法原件仍可继续；不新增 host、paid 或 SDK 请求。日线缺口继续走 typed 行情消费者，不把 PDF admission 当作行情。财务字段认证与投资发布门保持不变。
+新原件下载和明确允许的付费fallback使用现有owned worker，沿用原request deadline、attempt预算和费用账本；取消等待子进程树回收。共享PDF旧认领过期且明确未派发时，先冻结其失败回执，再在同次调用原有截止时间和剩余预算内允许一次重新认领；已派发而结果UNKNOWN的原件不得据此重发。实际开始下载前，在认领事务完成后重新计算policy timeout、原调用monotonic deadline和当前代租约的最小剩余时间，下载器继续受原请求预算约束；等待、重新认领和数据库阻塞均不重置下载期限或attempt额度。
+
+共享结果以已注册、已校验的不可变receipt复用，各continuation仍独立核验并绑定原件。旧代receipt的完成操作在同一事务中比较当前代际：已有更新代时只确认旧回执，不覆盖新代head或再次派发；缺失认领、未来代际及同代冲突hash仍拒绝。已冻结raw可在预算结束后以 `allow_network=False` 完成本地admission，worker只获得既有policy timeout范围内的CPU回收时间，transport预算不续期。原件缺失、hash损坏或解析失败保留该分支原因，其他独立合法原件仍可继续；日线缺口仍走typed行情消费者，财务字段认证与投资发布门保持不变。
 
 ### 动态页面适配的本轮裁决
 

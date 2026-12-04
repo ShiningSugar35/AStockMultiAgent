@@ -17,6 +17,8 @@ from astock.cli import app
 from astock.core.errors import FailureClass, ProviderError, StorageError
 from astock.core.hashing import canonical_json_bytes, content_hash, sha256_bytes
 from astock.core.object_store import ObjectStore
+from astock.core.request_budget import RequestBudgetExhausted
+from astock.core.source_resilience import CircuitState, SourceFailureClass
 from astock.core.state import StateStore
 from astock.documents import OfficialWebDocumentCaptureService
 from astock.evidence import EvidenceRepository
@@ -205,6 +207,89 @@ def test_live_financial_route_does_not_readd_health_excluded_provider(
     assert not eastmoney_called
     assert report.status is FinancialSourceReleaseStatus.NEEDS_INFO
     assert "EASTMONEY_FINANCIAL_HEALTH_OR_BREAKER_SKIPPED" in report.reason_codes
+
+
+@pytest.mark.parametrize("half_open", [False, True])
+def test_issuer_period_gap_does_not_open_shared_financial_breaker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, half_open: bool,
+) -> None:
+    service = _service(tmp_path)
+    capability = "financial.statement_values"
+    preferred = "sina-financial"
+    breaker = service.provider_factory.source_breaker
+    if half_open:
+        breaker.record_failure(
+            preferred, capability, SourceFailureClass.RATE_LIMITED,
+            at=datetime.now(UTC) - timedelta(days=1),
+        )
+    before = breaker.status(preferred, capability)
+    calls: list[tuple[str, date]] = []
+
+    def replay_fetch(provider_id, fetch):
+        def fetch_recorded(company_id, market, period_end, *, live=False):
+            assert live
+            calls.append((provider_id, period_end))
+            return fetch(company_id, market, period_end, live=False)
+
+        return fetch_recorded
+
+    for provider_id, provider in service.providers.items():
+        monkeypatch.setattr(provider, "fetch", replay_fetch(provider_id, provider.fetch))
+    monkeypatch.setattr(service.official, "get", lambda *args, **kwargs: None)
+    missing_period = date(2024, 3, 31)
+    missing = service.sync(
+        "000001", Market.XSHE, missing_period, FinancialPeriodType.QUARTERLY, live=True,
+    )
+    assert missing.status is FinancialSourceReleaseStatus.NEEDS_INFO
+    assert missing.release_id is None
+    assert missing.raw_snapshot_ids
+    assert "SINA_FINANCIAL_CRITICAL_PERIOD_OR_TABLE_MISSING" in missing.reason_codes
+    assert calls == [(preferred, missing_period), ("eastmoney-financial", missing_period)]
+    after = breaker.status(preferred, capability)
+    if half_open:
+        assert after["state"] == CircuitState.HALF_OPEN.value
+        assert after["failure_count"] == before["failure_count"]
+        assert after["retry_after_at"] == before["retry_after_at"]
+    else:
+        assert after == before
+    assert breaker.is_available(preferred, capability)
+    calls.clear()
+
+    # Same source, different period: do not wait for a cooldown caused by absent rows.
+    available = service.sync(
+        "000001", Market.XSHE, PERIOD_END, FinancialPeriodType.ANNUAL, live=True,
+    )
+    assert calls == [(preferred, PERIOD_END)]
+    assert available.provider_ids == [preferred]
+    assert available.coverage.source_observation_count > 0
+    assert available.status is FinancialSourceReleaseStatus.NEEDS_INFO
+    assert available.release_id is None
+    assert breaker.status(preferred, capability)["state"] == CircuitState.CLOSED.value
+    assert breaker.status(preferred, capability)["failure_count"] == 0
+
+
+def test_actual_financial_dialect_failure_still_opens_capability_breaker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = _service(tmp_path)
+    fallback = service.providers["eastmoney-financial"]
+    recorded = fallback.fetch("000001", Market.XSHE, PERIOD_END)
+
+    def malformed(*args, **kwargs):
+        raise FinancialRawCaptureError("FINANCIAL_DIALECT_UNRECOGNIZED", [])
+
+    monkeypatch.setattr(service.providers["sina-financial"], "fetch", malformed)
+    monkeypatch.setattr(fallback, "fetch", lambda *args, **kwargs: recorded)
+    monkeypatch.setattr(service.official, "get", lambda *args, **kwargs: None)
+    report = service.sync(
+        "000001", Market.XSHE, PERIOD_END, FinancialPeriodType.ANNUAL, live=True,
+    )
+    assert report.provider_ids == ["eastmoney-financial"]
+    assert "SINA_FINANCIAL_FINANCIAL_FAILED" in report.reason_codes
+    assert "EASTMONEY_FINANCIAL_FALLBACK_USED" in report.reason_codes
+    assert report.release_id is None
+    breaker = service.provider_factory.source_breaker
+    assert not breaker.is_available("sina-financial", "financial.statement_values")
 
 
 def test_all_secondary_financial_sources_can_recover_from_official_report(
@@ -429,6 +514,9 @@ def test_cninfo_and_secondary_outage_recovers_limited_frozen_exchange_report(
     assert report.coverage.certified_fact_count == len(core_fields)
     assert "STRUCTURED_FINANCIAL_SOURCES_UNAVAILABLE" in report.reason_codes
     assert "OFFICIAL_DOCUMENT_RECOVERY_USED" in report.reason_codes
+    assert "OFFICIAL_REVISION_CHECK_INCOMPLETE" in report.reason_codes
+    assert "OFFICIAL_REPORT_ACQUISITION_FAILED:NETWORK" in report.reason_codes
+    assert "OFFICIAL_REVISION_CHECK_INCOMPLETE" not in report.coverage.reason_codes
     assert capture.snapshot_id in report.raw_snapshot_ids
     assert capture.admission_snapshot_id in report.raw_snapshot_ids
     row = service.repository.get("000001", PERIOD_END.isoformat(), FinancialPeriodType.ANNUAL.value)
@@ -639,7 +727,10 @@ def test_bjse_without_exact_item_capture_fails_closed_without_exhaustive_claim(
         live=True,
     )
     assert report.status is FinancialSourceReleaseStatus.NEEDS_INFO
+    assert report.release_id is None and report.coverage.certified_fact_count == 0
+    assert report.coverage.source_observation_count > 0
     assert report.reason_codes == [
+        "STRUCTURED_FINANCIAL_VALUES_AVAILABLE_UNCERTIFIED",
         "OFFICIAL_REPORT_NOT_AVAILABLE_AT_AS_OF",
         "OFFICIAL_EXCHANGE_FALLBACK_BLOCKED",
     ]
@@ -1794,6 +1885,138 @@ def test_tushare_success_without_official_original_is_never_certified(
     assert report.status is FinancialSourceReleaseStatus.NEEDS_INFO
     assert report.coverage.certified_fact_count == 0 and report.release_id is None
     assert report.provider_ids == ["tushare-financial"]
+    assert report.coverage.source_observation_count > 0
+    assert "STRUCTURED_FINANCIAL_VALUES_AVAILABLE_UNCERTIFIED" in report.reason_codes
+
+
+def test_unavailable_official_market_still_captures_paid_financial_values(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    service = _service(tmp_path)
+    client, calls, _legacy = _install_tushare_financial_mock(service, monkeypatch)
+    service.config = replace(service.config, official_market_coverage={
+        **service.config.official_market_coverage, Market.XSHE: "UNAVAILABLE",
+    })
+
+    def local_only(*args, **kwargs):
+        assert kwargs["allow_network"] is False
+        return None
+
+    monkeypatch.setattr(service.official, "get", local_only)
+    try:
+        report = service.sync(
+            "000001", Market.XSHE, PERIOD_END, FinancialPeriodType.ANNUAL, live=True,
+        )
+    finally:
+        client.close()
+    assert calls == ["balancesheet", "income", "cashflow"]
+    assert report.status is FinancialSourceReleaseStatus.NEEDS_INFO
+    assert report.coverage.source_observation_count > 0
+    assert report.coverage.certified_fact_count == 0 and report.release_id is None
+    assert report.provider_ids == ["tushare-financial"]
+    assert "STRUCTURED_FINANCIAL_VALUES_AVAILABLE_UNCERTIFIED" in report.reason_codes
+
+
+@pytest.mark.parametrize("failure_class", [
+    FailureClass.NETWORK, FailureClass.CAPABILITY_UNAVAILABLE,
+])
+def test_live_official_failure_preserves_secondary_evidence(
+    tmp_path: Path, monkeypatch, failure_class: FailureClass,
+) -> None:
+    service = _service(tmp_path)
+    client, calls, _legacy = _install_tushare_financial_mock(service, monkeypatch)
+
+    def unavailable(*args, **kwargs):
+        raise ProviderError("controlled official source failure", failure_class=failure_class)
+
+    monkeypatch.setattr(service.official, "get", unavailable)
+    try:
+        report = service.sync(
+            "000001", Market.XSHE, PERIOD_END, FinancialPeriodType.ANNUAL, live=True,
+        )
+    finally:
+        client.close()
+    assert len(calls) == 3
+    assert report.status is FinancialSourceReleaseStatus.NEEDS_INFO
+    assert report.coverage.certified_fact_count == 0 and report.release_id is None
+    assert report.provider_ids == ["tushare-financial"]
+    assert report.coverage.source_observation_count > 0
+    assert len(report.raw_snapshot_ids) == 3
+    assert all(service.state.get_snapshot(item) for item in report.raw_snapshot_ids)
+    assert f"OFFICIAL_REPORT_ACQUISITION_FAILED:{failure_class.value}" in report.reason_codes
+    assert "OFFICIAL_EXCHANGE_FALLBACK_REQUIRED" in report.reason_codes
+    assert "OFFICIAL_REPORT_NOT_AVAILABLE_AT_AS_OF" not in report.reason_codes
+
+
+@pytest.mark.parametrize("failure_class", [
+    FailureClass.NETWORK, FailureClass.CAPABILITY_UNAVAILABLE, None,
+])
+def test_live_refresh_reuses_verified_exact_period_without_new_release(
+    tmp_path: Path, monkeypatch, failure_class: FailureClass | None,
+) -> None:
+    service = _service(tmp_path)
+    _capture_existing_annual(service)
+    original = service.sync(
+        "000001", Market.XSHE, PERIOD_END, FinancialPeriodType.ANNUAL,
+        live=True, allow_network=False,
+    )
+    assert original.status is FinancialSourceReleaseStatus.CERTIFIED
+    before = service.repository.list()
+    client, calls, _legacy = _install_tushare_financial_mock(service, monkeypatch)
+
+    def unavailable(*args, **kwargs):
+        if failure_class is not None:
+            raise ProviderError("controlled official refresh failure", failure_class=failure_class)
+        return None
+
+    monkeypatch.setattr(service.official, "get", unavailable)
+    try:
+        report = service.sync(
+            "000001", Market.XSHE, PERIOD_END, FinancialPeriodType.ANNUAL, live=True,
+        )
+    finally:
+        client.close()
+    assert len(calls) == 3
+    assert report.status is FinancialSourceReleaseStatus.CERTIFIED
+    assert report.release_id == original.release_id
+    assert report.manifest_object_hash == original.manifest_object_hash
+    assert report.coverage == original.coverage
+    assert report.created_at == original.created_at
+    assert set(original.raw_snapshot_ids).issubset(report.raw_snapshot_ids)
+    assert len(report.raw_snapshot_ids) > len(original.raw_snapshot_ids)
+    assert service.repository.list() == before
+    assert "EXISTING_CERTIFIED_RELEASE_REUSED" in report.reason_codes
+    assert "OFFICIAL_REVISION_CHECK_INCOMPLETE" in report.reason_codes
+    assert "OFFICIAL_REPORT_NOT_AVAILABLE_AT_AS_OF" not in report.reason_codes
+    if failure_class is None:
+        assert "OFFICIAL_DISCOVERY_NO_MATCH" in report.reason_codes
+    else:
+        assert f"OFFICIAL_REPORT_ACQUISITION_FAILED:{failure_class.value}" in report.reason_codes
+
+
+def test_live_official_integrity_failure_is_not_downgraded(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    service = _service(tmp_path)
+    _capture_existing_annual(service)
+    prior = service.sync(
+        "000001", Market.XSHE, PERIOD_END, FinancialPeriodType.ANNUAL,
+        live=True, allow_network=False,
+    )
+    assert prior.status is FinancialSourceReleaseStatus.CERTIFIED
+    client, _calls, _legacy = _install_tushare_financial_mock(service, monkeypatch)
+
+    def corrupt(*args, **kwargs):
+        raise ProviderError("controlled integrity failure", failure_class=FailureClass.DATA_QUALITY)
+
+    monkeypatch.setattr(service.official, "_live_candidates", corrupt)
+    try:
+        with pytest.raises(ProviderError, match="controlled integrity failure"):
+            service.sync(
+                "000001", Market.XSHE, PERIOD_END, FinancialPeriodType.ANNUAL, live=True,
+            )
+    finally:
+        client.close()
 
 
 def test_tushare_permission_failure_falls_back_with_partial_raw_retained(
@@ -1829,6 +2052,93 @@ def test_tushare_permission_failure_falls_back_with_partial_raw_retained(
         ).fetchall()
     assert len(captured) == 1
     assert service.state.get_snapshot(captured[0]["snapshot_id"]) is not None
+
+
+@pytest.mark.parametrize("has_original", [False, True])
+def test_financial_budget_exhaustion_preserves_raw_capture_and_local_original(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, has_original: bool,
+) -> None:
+    service = _service(tmp_path)
+    original = _capture_existing_annual(service) if has_original else None
+    preferred = "sina-financial"
+    capability = "financial.statement_values"
+    breaker = service.provider_factory.source_breaker
+    breaker.record_failure(
+        preferred, capability, SourceFailureClass.RATE_LIMITED,
+        at=datetime.now(UTC) - timedelta(days=1),
+    )
+    before = breaker.status(preferred, capability)
+    payload = service.providers[preferred].fetch("000001", Market.XSHE, PERIOD_END)
+    snapshot = payload.snapshots[0]
+    calls = []
+
+    def budget_exhausted(*args, **kwargs):
+        calls.append(preferred)
+        try:
+            raise RequestBudgetExhausted("controlled local limit")
+        except RequestBudgetExhausted as exc:
+            raise FinancialRawCaptureError("FINANCIAL_NETWORK_FAILED", [snapshot]) from exc
+
+    def unexpected_network(*args, **kwargs):
+        raise AssertionError("no new transport after request budget exhaustion")
+
+    monkeypatch.setattr(service.providers[preferred], "fetch", budget_exhausted)
+    monkeypatch.setattr(service.providers["eastmoney-financial"], "fetch", unexpected_network)
+    monkeypatch.setattr(service.official, "_live_candidates", unexpected_network)
+    report = service.sync(
+        "000001", Market.XSHE, PERIOD_END, FinancialPeriodType.ANNUAL, live=True,
+    )
+    assert calls == [preferred]
+    assert snapshot.snapshot_id in report.raw_snapshot_ids
+    assert "FINANCIAL_REQUEST_BUDGET_EXHAUSTED" in report.reason_codes
+    assert "OFFICIAL_REVISION_CHECK_INCOMPLETE" in report.reason_codes
+    after = breaker.status(preferred, capability)
+    assert after["state"] == CircuitState.HALF_OPEN.value
+    assert after["failure_count"] == before["failure_count"]
+    assert after["retry_after_at"] == before["retry_after_at"]
+    assert breaker.is_available(preferred, capability)
+    if original is not None:
+        assert report.status is FinancialSourceReleaseStatus.CERTIFIED
+        assert report.official_snapshot_id == original.snapshot_id
+        assert report.coverage.certified_fact_count > 0
+        monkeypatch.setattr(service.official, "_captured_candidates", lambda *a, **k: [])
+        reused = service.sync(
+            "000001", Market.XSHE, PERIOD_END, FinancialPeriodType.ANNUAL, live=True,
+        )
+        assert reused.release_id == report.release_id
+        assert snapshot.snapshot_id in reused.raw_snapshot_ids
+        assert "FINANCIAL_REQUEST_BUDGET_EXHAUSTED" in reused.reason_codes
+        assert "OFFICIAL_REVISION_CHECK_INCOMPLETE" in reused.reason_codes
+    else:
+        assert report.status is FinancialSourceReleaseStatus.NEEDS_INFO
+        assert report.release_id is None
+
+
+def test_tushare_budget_exhaustion_retains_prior_statement_capture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = _service(tmp_path)
+    client, calls, _ = _install_tushare_financial_mock(service, monkeypatch)
+    provider = service.providers["tushare-financial"]
+    assert isinstance(provider, TushareFinancialProvider)
+    query = provider.structured.query
+
+    def query_with_limit(request):
+        if request.endpoint == "income":
+            raise RequestBudgetExhausted("controlled request limit")
+        return query(request)
+
+    monkeypatch.setattr(provider.structured, "query", query_with_limit)
+    try:
+        with pytest.raises(FinancialRawCaptureError) as error:
+            provider.fetch("000001", Market.XSHE, PERIOD_END, live=True)
+    finally:
+        client.close()
+    assert calls == ["balancesheet"]
+    assert error.value.failure_code == "FINANCIAL_REQUEST_BUDGET_EXHAUSTED"
+    assert isinstance(error.value.__cause__, RequestBudgetExhausted)
+    assert len(error.value.snapshots) == 1
+    assert service.state.get_snapshot(error.value.snapshots[0].snapshot_id) is not None
 
 
 def test_financial_network_budget_does_not_block_captured_original(

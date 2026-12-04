@@ -183,6 +183,7 @@ class InvestorAnswerGateway:
     ) -> InvestorAnswer:
         """Derive the public answer from source artifacts; no free-form draft input."""
         from astock.investor_orchestration.answer_projection import VerifiedAnswerProjector
+        from astock.research.resource_meter import research_span
 
         if diagnostics is not None:
             diagnostics.clear()
@@ -216,9 +217,10 @@ class InvestorAnswerGateway:
                 RecommendationFulfillmentService,
             )
 
-            fulfillment = RecommendationFulfillmentService(
-                self.verifier.state, self.verifier.objects
-            ).assess(request, coverage)
+            with research_span("publication.fulfillment", stage="PRESENTATION"):
+                fulfillment = RecommendationFulfillmentService(
+                    self.verifier.state, self.verifier.objects
+                ).assess(request, coverage)
             if fulfillment is not None and not fulfillment.satisfied:
                 if diagnostics is not None:
                     diagnostics.update(
@@ -239,7 +241,8 @@ class InvestorAnswerGateway:
                     degraded=True,
                     degradation_reason="荐股数量目标尚未满足。",
                 )
-            artifact_id, draft = projector.freeze(preflight, coverage)
+            with research_span("publication.freeze", stage="PRESENTATION"):
+                artifact_id, draft = projector.freeze(preflight, coverage)
         except (ValueError, OSError, StorageError) as exc:
             diagnostic = (
                 exc.diagnostic() if isinstance(exc, ArtifactReadError)
@@ -270,12 +273,13 @@ class InvestorAnswerGateway:
                     exc, (ArtifactReadError, ValidationError, OSError, StorageError)
                 ),
             )
-        return self.render(
-            draft,
-            preflight=preflight,
-            coverage=coverage,
-            draft_artifact_id=artifact_id,
-        )
+        with research_span("publication.render", stage="PRESENTATION"):
+            return self.render(
+                draft,
+                preflight=preflight,
+                coverage=coverage,
+                draft_artifact_id=artifact_id,
+            )
 
     @staticmethod
     def _aware_not_future(value: datetime, now: datetime) -> None:

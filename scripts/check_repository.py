@@ -10,6 +10,14 @@ import subprocess
 import sys
 from pathlib import Path, PurePosixPath
 
+if __package__:
+    from scripts.workspace_layout import parse_layout_policy, root_layout_findings
+else:
+    from workspace_layout import (  # pyright: ignore[reportMissingImports]
+        parse_layout_policy,
+        root_layout_findings,
+    )
+
 ROOT = Path(__file__).resolve().parents[1]
 _PRIVATE_ROOTS = {"runtime", "user_state", ".ai-bridge", ".scratchpad", "scratch", ".venv"}
 _PRIVATE_KEY = re.compile(rb"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")
@@ -110,10 +118,46 @@ def complexity_regressions(path: str, before: bytes, after: bytes) -> list[str]:
     ]
 
 
+def _tracked_root_entries(raw: bytes, *, index: bool) -> dict[str, str]:
+    """Read only path and mode metadata from a Git tree or the index."""
+    entries: dict[str, str] = {}
+    for row in filter(None, raw.decode("utf-8").split("\0")):
+        metadata, path = row.split("\t", 1)
+        mode, _, field = metadata.split()
+        if index and field != "0":
+            raise ValueError("workspace layout requires a resolved Git index")
+        root_name, separator, _ = path.partition("/")
+        if separator or mode in {"040000", "160000"}:
+            kind = "DIRECTORY"
+        elif mode == "120000":
+            kind = "REDIRECT"
+        elif mode in {"100644", "100755"}:
+            kind = "FILE"
+        else:
+            kind = "SPECIAL"
+        if entries.setdefault(root_name, kind) != kind:
+            raise ValueError("conflicting Git root entry types")
+    return entries
+
+
+def _tracked_layout_regressions(*, staged: bool, baseline: str) -> list[str]:
+    # Compare exact committed/staged metadata, not the dirty worktree. This
+    # complements (does not repeat) the runner's two physical snapshots.
+    target = ":" if staged else "HEAD:"
+    policy = parse_layout_policy(_git("show", target + "configs/workspace_layout_v1.yaml"))
+    old = _tracked_root_entries(_git("ls-tree", "-z", baseline), index=False)
+    new = (
+        _tracked_root_entries(_git("ls-files", "--stage", "-z"), index=True)
+        if staged else _tracked_root_entries(_git("ls-tree", "-z", "HEAD"), index=False)
+    )
+    added = root_layout_findings(new, policy) - root_layout_findings(old, policy)
+    return [f"{finding.path}: {finding.reason}" for finding in sorted(added)]
+
+
 def check_changed(*, staged: bool, base: str | None, complexity: bool = False) -> list[str]:
     if staged == (base is not None):
         raise ValueError("choose exactly one of staged or merge-base mode")
-    arguments = ["diff", "--name-only", "--diff-filter=ACMR", "-z"]
+    arguments = ["diff", "--name-only", "--diff-filter=ACMRT", "-z"]
     if staged:
         baseline = "HEAD"
         arguments += ["--cached"]
@@ -124,7 +168,7 @@ def check_changed(*, staged: bool, base: str | None, complexity: bool = False) -
         baseline = _git("merge-base", "HEAD", resolved).decode().strip()
         arguments += [baseline, "HEAD"]
     names = _git(*arguments).decode("utf-8").split("\0")
-    problems = []
+    problems = _tracked_layout_regressions(staged=staged, baseline=baseline)
     for path in filter(None, names):
         payload = _git("show", (":" if staged else "HEAD:") + path)
         problems.extend(f"{path}: {issue}" for issue in inspect_blob(path, payload))

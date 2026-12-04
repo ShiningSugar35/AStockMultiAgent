@@ -136,7 +136,7 @@ def test_entry_quality_keeps_eligible_single_position_fully_invested() -> None:
 
 @pytest.mark.parametrize(
     ("max_single", "budget", "shares", "amount", "cash"),
-    [("1", 600000, 59800, 599196, 400804), ("0.3", 300600, 30000, 300600, 699400)],
+    [("1", 600000, 59800, 599196, 400804), ("0.3", 300000, 30000, 300600, 699400)],
 )
 def test_single_position_budget_respects_investable_capital_and_position_cap(
     max_single: str, budget: int, shares: int, amount: int, cash: int,

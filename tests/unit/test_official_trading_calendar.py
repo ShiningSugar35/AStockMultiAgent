@@ -159,10 +159,25 @@ def test_live_sync_calendar_requires_authoritative_search_before_api_fallback(
     ]
 
 
+@pytest.mark.parametrize(
+    ("tushare_configured", "expected_provider", "untouched_provider"),
+    [
+        (False, "baostock-reference", "tushare-reference"),
+        (True, "tushare-reference", "baostock-reference"),
+    ],
+    ids=["baostock-without-tushare", "tushare-preferred"],
+)
 def test_live_api_calendar_success_closes_breaker_and_preserves_step_reasons(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    tushare_configured: bool,
+    expected_provider: str,
+    untouched_provider: str,
 ) -> None:
+    monkeypatch.setattr(
+        "astock.market_data.reference.credential_is_configured",
+        lambda *_args, **_kwargs: tushare_configured,
+    )
     state = _state(tmp_path)
     service = MarketReferenceService(
         state,
@@ -170,12 +185,13 @@ def test_live_api_calendar_success_closes_breaker_and_preserves_step_reasons(
         ReferenceParquetStore(tmp_path / "parquet"),
         FIXTURES,
     )
-    for _ in range(2):
-        service.source_breaker.record_failure(
-            "baostock-reference",
-            "market.calendar",
-            SourceFailureClass.TRANSIENT_NETWORK,
-        )
+    for provider_id in (expected_provider, untouched_provider):
+        for _ in range(2):
+            service.source_breaker.record_failure(
+                provider_id,
+                "market.calendar",
+                SourceFailureClass.TRANSIENT_NETWORK,
+            )
 
     session = TradingSession(
         created_at=AVAILABLE,
@@ -185,8 +201,12 @@ def test_live_api_calendar_success_closes_breaker_and_preserves_step_reasons(
         source_snapshot_id="test-calendar-snapshot",
         available_to_system_at=AVAILABLE,
     )
+    called: list[str] = []
 
-    def api_calendar(*_args: object, **_kwargs: object):
+    def api_calendar(
+        step: ReferenceRouteStep, *_args: object, **_kwargs: object,
+    ) -> tuple[list[TradingSession], list[str], datetime, list[str], bool]:
+        called.append(step.provider_id)
         return [session], [session.source_snapshot_id], AVAILABLE, ["API_CALENDAR_USED"], True
 
     captured: dict[str, object] = {}
@@ -205,10 +225,15 @@ def test_live_api_calendar_success_closes_breaker_and_preserves_step_reasons(
         official_search_completed=True,
     )
 
-    breaker = service.source_breaker.status("baostock-reference", "market.calendar")
+    assert called == [expected_provider]
+    assert captured["provider_id"] == expected_provider
+    breaker = service.source_breaker.status(expected_provider, "market.calendar")
     assert breaker["state"] == "CLOSED"
     assert breaker["failure_count"] == 0
     assert captured["reasons"] == ["API_CALENDAR_USED"]
+    untouched = service.source_breaker.status(untouched_provider, "market.calendar")
+    assert untouched["state"] == "CLOSED"
+    assert untouched["failure_count"] == 2
 
 
 def test_live_sync_calendar_prefers_local_official_notice_without_api(

@@ -12,6 +12,7 @@ import httpx
 from astock.core.hashing import content_hash
 from astock.core.object_store import ObjectStore
 from astock.core.project_root import resolve_project_root
+from astock.core.request_budget import RequestBudgetExhausted
 from astock.core.state import StateStore
 from astock.providers.dialects import ProviderDialect, load_provider_dialects
 from astock.providers.runtime import build_provider_http_client
@@ -121,6 +122,8 @@ class FinancialProviderBase:
     ) -> tuple[dict[str, object], SourceSnapshot]:
         try:
             response = self.client.get(url, params=params)
+        except RequestBudgetExhausted as exc:
+            raise FinancialRawCaptureError("FINANCIAL_REQUEST_BUDGET_EXHAUSTED", []) from exc
         except (httpx.HTTPError, OSError) as exc:
             raise FinancialRawCaptureError("FINANCIAL_NETWORK_FAILED", []) from exc
         snapshot = self._persist(

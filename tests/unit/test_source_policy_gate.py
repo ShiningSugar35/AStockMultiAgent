@@ -50,6 +50,43 @@ def test_registered_official_exact_url_can_enter_snapshot_admission() -> None:
     assert not decision.exhaustive_proof_allowed
 
 
+def test_hkex_exact_report_authority_is_limited_to_verified_dual_listed_company() -> None:
+    gate = SourcePolicyGate()
+    proposal = _proposal(
+        capability="financial.official_document",
+        candidate_url="https://www.hkexnews.hk/listedco/listconews/sehk/2026/0428/2026042800519_c.pdf",
+    )
+    assert gate.validate(proposal, company_ids=["601607"]).formal_eligible
+    assert not gate.validate(proposal, company_ids=["300033"]).allowed
+    assert not gate.validate(proposal, company_ids=["601607", "300033"]).allowed
+    assert not gate.validate(proposal, company_ids=[]).allowed
+
+
+def test_ths_issuer_scope_does_not_authorize_third_party_announcements() -> None:
+    gate = SourcePolicyGate()
+    url = "https://notice.10jqka.com.cn/api/pdf/8e86d90c1bae11ac.pdf"
+    proposal = _proposal(
+        capability="financial.official_document",
+        candidate_url=url,
+    )
+    decision = gate.validate(proposal, company_ids=["300033"])
+    assert decision.formal_eligible
+    assert decision.source_id == "ths-issuer-web"
+    assert not decision.exhaustive_proof_allowed
+    for companies in (["920599"], ["300033", "920599"], []):
+        assert not gate.validate(proposal, company_ids=companies).allowed
+    wrong_capability = _proposal(
+        capability="web.authoritative_fact",
+        candidate_url=url,
+    )
+    assert not gate.validate(wrong_capability, company_ids=["300033"]).allowed
+    other_host = _proposal(
+        capability="financial.official_document",
+        candidate_url="https://www.10jqka.com.cn/report.pdf",
+    )
+    assert not gate.validate(other_host, company_ids=["300033"]).allowed
+
+
 def test_specific_enterprise_authority_domain_wins_over_generic_gov_cn_suffix() -> None:
     gate = SourcePolicyGate()
 
@@ -194,6 +231,25 @@ def test_audited_official_exhaustive_contract_can_pass_complete_gate() -> None:
     assert decision.formal_eligible
     assert decision.exhaustive_proof_allowed
     assert decision.admission_status is SourceAdmissionStatus.ADMIT_AFTER_SNAPSHOT
+
+
+def test_issuer_authority_admits_only_exact_company_document() -> None:
+    gate = SourcePolicyGate()
+    proposal = _proposal(
+        capability="financial.official_document",
+        candidate_url="https://www.cypc.com.cn/cypc/report.pdf",
+    )
+    assert gate.validate(proposal).allowed  # URL preflight, not document admission.
+    own = gate.validate(proposal, company_ids=["600900"])
+    assert own.allowed and own.formal_eligible and not own.exhaustive_proof_allowed
+    for wrong in (["600519"], ["600900", "600519"], []):
+        decision = gate.validate(proposal, company_ids=wrong)
+        assert not decision.allowed
+        assert decision.reason_codes == ["ISSUER_SOURCE_COMPANY_MISMATCH"]
+    assert not gate.validate(
+        proposal.model_copy(update={"requested_capability": "instrument.master"}),
+    ).allowed
+    assert not gate.validate(proposal.model_copy(update={"require_complete": True})).allowed
 
 
 def test_unregistered_web_domain_cannot_be_formal_evidence() -> None:

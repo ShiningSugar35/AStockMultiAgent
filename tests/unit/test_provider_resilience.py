@@ -18,9 +18,11 @@ from astock.candidates.seeds import (
 )
 from astock.core.hashing import content_hash
 from astock.core.object_store import ObjectStore
-from astock.core.source_resilience import SourceFailureClass
+from astock.core.request_budget import RequestBudgetExhausted
+from astock.core.source_resilience import CircuitState, SourceFailureClass
 from astock.core.state import StateStore
 from astock.documents import DisclosureEnumerationProvider
+from astock.documents.cninfo import CninfoDisclosureProvider
 from astock.market_data.reference import MarketReferenceService, _parse_sina_master
 from astock.market_data.reference_config import ReferenceRouteStep, load_market_reference_config
 from astock.market_data.reference_storage import ReferenceParquetStore
@@ -709,6 +711,58 @@ def test_market_reference_config_rejects_completeness_semantics_drift() -> None:
             PROJECT_ROOT / "configs" / "market_reference.yaml",
             registry.model_copy(update={"providers": providers}),
         )
+
+
+@pytest.mark.parametrize("consumer", ["factory", "reference", "disclosure"])
+def test_local_request_budget_releases_existing_source_probe(
+    tmp_path: Path, consumer: str,
+) -> None:
+    state = StateStore(tmp_path / "state.sqlite", PROJECT_ROOT / "migrations")
+    state.migrate()
+    objects = ObjectStore(tmp_path / "objects")
+    error = RequestBudgetExhausted("local request limit")
+    if consumer == "factory":
+        service = ProviderFactory(
+            load_provider_registry(PROJECT_ROOT / "configs" / "provider_registry.yaml"),
+            load_transport_profiles(PROJECT_ROOT / "configs" / "transport_profiles.yaml"),
+            objects, state, PROJECT_ROOT / "tests" / "fixtures",
+        )
+        breaker = service.source_breaker
+        source, capability = "sina-financial", "financial.statement_values"
+
+        def fail():
+            service.record_capability_failure(source, capability, error, live=True)
+    elif consumer == "reference":
+        reference = MarketReferenceService(
+            state, objects, ReferenceParquetStore(tmp_path / "parquet"),
+            PROJECT_ROOT / "tests" / "fixtures" / "reference",
+        )
+        breaker = reference.source_breaker
+        source, capability = "sina-reference", "instrument.master"
+
+        def fail():
+            reference._source_failure(source, capability, error, live=True)
+    else:
+        disclosure = CninfoDisclosureProvider(objects, state)
+        breaker = disclosure.source_breaker
+        source, capability = disclosure.provider_id, "disclosure.enumerate"
+
+        def fail():
+            disclosure._record_source_failure(capability, error)
+
+    breaker.record_failure(
+        source, capability, SourceFailureClass.RATE_LIMITED,
+        at=datetime.now(UTC) - timedelta(days=1),
+    )
+    before = breaker.status(source, capability)
+    assert breaker.claim_attempt(source, capability)
+    assert not breaker.is_available(source, capability)
+    fail()
+    after = breaker.status(source, capability)
+    assert after["state"] == CircuitState.HALF_OPEN.value
+    assert after["failure_count"] == before["failure_count"]
+    assert after["retry_after_at"] == before["retry_after_at"]
+    assert breaker.is_available(source, capability)
 
 
 def test_market_reference_breaker_failure_is_isolated_by_capability(

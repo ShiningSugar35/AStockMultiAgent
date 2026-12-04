@@ -200,6 +200,7 @@ def test_validated_planner_plan_changes_optional_current_acquisition_but_core_re
                 ),
             ],
             [],
+            [],
         ),
     )
 

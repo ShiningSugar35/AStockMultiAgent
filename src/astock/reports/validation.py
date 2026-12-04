@@ -14,6 +14,9 @@ _REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
 _WORD_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 _DRAWING_NS = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
 
+# Text/table content only: layout, pagination and paragraph styles are not facts.
+type DocxBodyBlock = str | tuple[tuple[str, ...], ...]
+
 
 @dataclass(frozen=True, slots=True)
 class DocxValidationReport:
@@ -41,7 +44,9 @@ class DocxValidationReport:
         }
 
 
-def validate_docx(path: Path) -> DocxValidationReport:
+def validate_docx(
+    path: Path, *, expected_body: tuple[DocxBodyBlock, ...] | None = None,
+) -> DocxValidationReport:
     if not path.is_file() or path.stat().st_size < 200:
         raise DataQualityError(
             "DOCX output is missing or too small",
@@ -58,6 +63,8 @@ def validate_docx(path: Path) -> DocxValidationReport:
                 raise ValueError("required OpenXML parts are missing")
             _validate_relationships(archive, names)
             document = ElementTree.fromstring(archive.read("word/document.xml"))
+            if expected_body is not None and _body_blocks(document) != expected_body:
+                raise ValueError("DOCX body differs from the sealed report content")
             paragraphs = document.findall(f".//{{{_WORD_NS}}}p")
             tables = document.findall(f".//{{{_WORD_NS}}}tbl")
             drawings = document.findall(f".//{{{_DRAWING_NS}}}inline") + document.findall(
@@ -94,6 +101,37 @@ def validate_docx(path: Path) -> DocxValidationReport:
             failure_class=FailureClass.DATA_QUALITY,
             details={"error_class": type(exc).__name__},
         ) from exc
+
+
+def _paragraph_text(paragraph: ElementTree.Element) -> str:
+    parts: list[str] = []
+    controls = {f"{{{_WORD_NS}}}tab": "\t", f"{{{_WORD_NS}}}br": "\n",
+                f"{{{_WORD_NS}}}cr": "\n"}
+    for node in paragraph.iter():
+        if node.tag == f"{{{_WORD_NS}}}t":
+            parts.append(node.text or "")
+        elif node.tag in controls:
+            parts.append(controls[node.tag])
+    return "".join(parts)
+
+
+def _body_blocks(document: ElementTree.Element) -> tuple[DocxBodyBlock, ...]:
+    body = document.find(f"{{{_WORD_NS}}}body")
+    if body is None:
+        raise ValueError("DOCX has no body")
+    blocks: list[DocxBodyBlock] = []
+    for child in body:
+        if child.tag == f"{{{_WORD_NS}}}p":
+            text = _paragraph_text(child)
+            if text.strip():
+                blocks.append(text)
+        elif child.tag == f"{{{_WORD_NS}}}tbl":
+            blocks.append(tuple(
+                tuple("\n".join(_paragraph_text(p) for p in cell.findall(f"{{{_WORD_NS}}}p"))
+                      for cell in row.findall(f"{{{_WORD_NS}}}tc"))
+                for row in child.findall(f"{{{_WORD_NS}}}tr")
+            ))
+    return tuple(blocks)
 
 
 def visual_qa_summary(path: Path) -> dict[str, int | bool]:

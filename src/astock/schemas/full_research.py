@@ -971,11 +971,16 @@ class ScenarioSizingAudit(AStockModel):
         default=None, ge=0, le=1, exclude_if=lambda v: v is None
     )
     entry_multiplier: Decimal = Field(gt=0, le=1)
+    budget_basis: Literal["PRE_ROUNDING_CASH_TARGET"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     budget_before_rounding: Decimal = Field(gt=0)
     research_lot: int = Field(gt=0)
 
     @model_validator(mode="after")
     def validate_allocation_basis(self) -> ScenarioSizingAudit:
+        if self.budget_basis is not None and self.allocation_mode != "FULL_INVESTMENT":
+            raise ValueError("new recommendation receipts require full-investment target budgets")
         if self.allocation_basis is not None:
             if self.allocation_mode != "FULL_INVESTMENT" or any(value is not None for value in (
                 self.scenario_kelly_weight, self.kelly_fraction,
@@ -1061,7 +1066,8 @@ class PortfolioPositionPlan(AStockModel):
             raise ValueError("portfolio position violates frozen buy declaration")
         if self.sizing is not None and (
             self.target_shares % self.sizing.research_lot
-            or self.target_amount > self.sizing.budget_before_rounding
+            or (self.sizing.budget_basis is None
+                and self.target_amount > self.sizing.budget_before_rounding)
             or self.target_amount != (
                 self.reference_price * self.target_shares
                 + self.estimated_cost + self.estimated_slippage

@@ -28,6 +28,36 @@ sources:
     formal_capabilities: [instrument.identity, disclosure.document, financial.official_document, financial.official_report, corporate_actions.official_evidence, enterprise.change, enterprise.personnel, enterprise.risk, web.authoritative_fact]
     exhaustive_capabilities: []
     independence_group: CNINFO_OFFICIAL
+  # Issuer domain independently identified by CNINFO annual report 1225262036, p.6.
+  # Scope is bound to the issuer at exact-item capture; no market-wide authority.
+  - source_id: cypc-issuer-web
+    domains: [www.cypc.com.cn]
+    source_class: PRIMARY_OFFICIAL_WEB
+    issuer_company_id: "600900"
+    capabilities: [financial.official_document]
+    formal_capabilities: [financial.official_document]
+    exhaustive_capabilities: []
+    independence_group: CYPC_ISSUER
+  # HKEX 2025 report cover names A-share 601607/H-share 02607; CAS basis at p.122.
+  # Initial exact-item use is limited to the verified dual-listed company.
+  - source_id: hkex-official-web
+    domains: [www.hkexnews.hk, www1.hkexnews.hk]
+    source_class: PRIMARY_OFFICIAL_WEB
+    issuer_company_id: "601607"
+    capabilities: [financial.official_document]
+    formal_capabilities: [financial.official_document]
+    exhaustive_capabilities: []
+    independence_group: HKEX_OFFICIAL
+  # Issuer website identified by CNINFO annual report 1225002186, p.6.
+  # Self-issued reports only; the announcement service is not market-wide authority.
+  - source_id: ths-issuer-web
+    domains: [notice.10jqka.com.cn]
+    source_class: PRIMARY_OFFICIAL_WEB
+    issuer_company_id: "300033"
+    capabilities: [financial.official_document]
+    formal_capabilities: [financial.official_document]
+    exhaustive_capabilities: []
+    independence_group: THS_ISSUER
   - source_id: csrc-official-web
     domains: [csrc.gov.cn]
     source_class: PRIMARY_OFFICIAL_WEB

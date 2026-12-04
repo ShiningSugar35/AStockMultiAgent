@@ -50,17 +50,30 @@ class StateStore:
             connection = sqlite3.connect(
                 self.path.as_uri() + "?mode=ro", uri=True, timeout=5, isolation_level=None
             )
+        else:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            connection = sqlite3.connect(self.path, timeout=30, isolation_level=None)
+        try:
             connection.row_factory = sqlite3.Row
-            connection.execute("PRAGMA query_only=ON")
+            if self.read_only:
+                connection.execute("PRAGMA query_only=ON")
+            else:
+                connection.execute("PRAGMA foreign_keys=ON")
+                connection.execute("PRAGMA busy_timeout=30000")
+                # WAL persists in the database header. Ordinary connections
+                # must not attempt a journal-mode transition on every open.
+                mode = str(connection.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+                if mode != "wal":
+                    # Compatibility for new and legacy databases, normally
+                    # exercised by migrate() before concurrent consumers start.
+                    mode = str(connection.execute("PRAGMA journal_mode=WAL").fetchone()[0]).lower()
+                    if mode != "wal":
+                        raise RuntimeError("STATE_WAL_INITIALIZATION_FAILED")
+                connection.execute("PRAGMA synchronous=FULL")
             return connection
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(self.path, timeout=30, isolation_level=None)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys=ON")
-        connection.execute("PRAGMA journal_mode=WAL")
-        connection.execute("PRAGMA synchronous=FULL")
-        connection.execute("PRAGMA busy_timeout=30000")
-        return connection
+        except BaseException:
+            connection.close()
+            raise
 
     def migrate(self) -> list[str]:
         if self.read_only:
@@ -716,7 +729,7 @@ class StateStore:
         return self._snapshot_representation_present
 
     def get_snapshot(self, snapshot_id: str) -> SourceSnapshot | None:
-        with self.connect() as connection:
+        with closing(self.connect()) as connection:
             representation = (
                 "d.capture_representation" if self._has_snapshot_representation(connection)
                 else "'UNKNOWN' AS capture_representation"
@@ -750,7 +763,7 @@ class StateStore:
         )
 
     def latest_snapshot_for_source(self, source_id: str) -> SourceSnapshot | None:
-        with self.connect() as connection:
+        with closing(self.connect()) as connection:
             row = connection.execute(
                 "SELECT snapshot_id FROM source_snapshot_index WHERE source_id=? "
                 "ORDER BY fetched_at DESC,snapshot_id DESC LIMIT 1",

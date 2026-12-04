@@ -63,7 +63,7 @@ class OfficialWebDocumentCaptureService:
             raise ValueError("Official Web capture requires a document capability")
         if not proposal.formal_use or proposal.require_complete:
             raise ValueError("Official Web document capture requires bounded formal exact-item use")
-        decision = self.gate.validate(proposal)
+        decision = self.gate.validate(proposal, company_ids=company_ids)
         if (
             not decision.allowed
             or not decision.formal_eligible
@@ -264,7 +264,7 @@ def load_official_web_capture(
     snapshot, admission = _verified_capture_snapshots(state, objects, capture, as_of=as_of)
     if artifact.get("input_hashes") != [snapshot.object_sha256, admission.object_sha256]:
         raise ValueError("official document capture input hashes mismatch")
-    _verify_capture_admission(objects, capture, admission)
+    _verify_capture_admission(objects, capture, admission, document.company_ids)
     return capture, document, snapshot
 
 
@@ -300,6 +300,7 @@ def _verified_capture_snapshots(
 
 def _verify_capture_admission(
     objects: ObjectStore, capture: OfficialWebDocumentCapture, admission: SourceSnapshot,
+    company_ids: list[str],
 ) -> None:
     payload = json.loads(objects.get_bytes(admission.object_sha256))
     if not isinstance(payload, dict):
@@ -330,7 +331,7 @@ def _verify_capture_admission(
         recorded.get(key) != value for key, value in expected_decision.items()
     ):
         raise ValueError("official document admission decision mismatch")
-    decision = SourcePolicyGate().validate(proposal)
+    decision = SourcePolicyGate().validate(proposal, company_ids=company_ids)
     if (
         not decision.allowed or not decision.formal_eligible
         or decision.source_id != capture.source_id

@@ -100,9 +100,40 @@ def test_publish_revalidates_frozen_inputs_once_before_each_release(
 
     monkeypatch.setattr(projection_class, "inputs", count_inputs)
     for release_count in (1, 2):
-        answer = service.publish_verified(coverage_receipt_id=coverage.receipt_id)
+        diagnostics = {}
+        answer = service.publish_verified(
+            coverage_receipt_id=coverage.receipt_id, diagnostics=diagnostics,
+        )
         assert not answer.degraded
         assert calls == [(answer.request_id, coverage.receipt_hash)] * (2 * release_count)
+        spans = diagnostics["publication_spans"]
+        by_name = {item["name"]: item for item in spans}
+        assert {
+            "publication", "publication.fulfillment", "publication.freeze", "publication.render",
+        } <= by_name.keys()
+        root_span = by_name["publication"]
+        assert root_span["parent_span_id"] is None
+        assert root_span["duration_ms"] >= 0
+        assert all(item["stage"] == "PRESENTATION" for item in spans)
+        assert all(item["exclusive_wall_ms"] >= 0 for item in spans)
+
+
+def test_publication_failure_retains_timings_and_releases_local_meter(
+    environment: Environment, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from astock.research.resource_meter import current_resource_meter
+
+    service = InvestorOrchestrationService(environment.store)
+
+    def unavailable(**_):
+        raise ValueError("coverage unavailable")
+
+    monkeypatch.setattr(service.gateway, "publish_verified", unavailable)
+    diagnostics = {}
+    with pytest.raises(ValueError, match="coverage unavailable"):
+        service.publish_verified(coverage_receipt_id="missing", diagnostics=diagnostics)
+    assert current_resource_meter() is None
+    assert [item["name"] for item in diagnostics["publication_spans"]] == ["publication"]
 
 
 def test_publish_rechecks_current_regime_after_draft_freeze(

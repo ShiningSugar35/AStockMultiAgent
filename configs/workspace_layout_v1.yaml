@@ -1,0 +1,85 @@
+# Physical workspace layout. Exact names, no glob or implicit extension exemptions.
+# Existing out-of-contract entries are findings, never automatic deletion authority.
+schema_version: workspace-layout-v1
+max_entries_per_scope: 4096
+root:
+  directories:
+    # Versioned source and repository configuration.
+    - .agents
+    - .github
+    - configs
+    - dev
+    - docs
+    - experiments
+    - integrations
+    - migrations
+    - planning
+    - scripts
+    - skills
+    - src
+    - tests
+    - third_party
+    # Local environment, control state and currently supported tool roots.
+    - .venv
+    - .ai-bridge
+    - .scratchpad
+    - .codex
+    - .workbuddy
+    - .devbridge
+    - .agent-runtime
+    - .idea
+    - .vscode
+    - runtime
+    - user_state
+  files:
+    - .gitattributes
+    - .gitignore
+    - .pre-commit-config.yaml
+    - .env
+    - .env.example
+    - AGENTS.md
+    - README.md
+    - pyproject.toml
+    - uv.lock
+    - conftest.py
+    - pytest.ini
+    - setup.cfg
+    - tox.ini
+    - 供外部架构师参考.md
+    - 开发计划.md
+    - 进度验收.md
+  file_or_directory:
+    - .git  # Git linked worktree uses a regular gitdir pointer file.
+runtime:
+  directories:
+    # Primary partitions and existing canonical data/control paths.
+    - state
+    - objects
+    - cache
+    - runs
+    - data
+    - reports
+    - manifests
+    - artifacts
+    - checkpoints
+    - logs
+    - codex_runs
+    - models
+    - archive
+    - .scheduled-execution-locks
+    - tool-environments
+    - workers
+    - worker_tmp
+    - worktrees
+    - longrun
+    - tmp
+    - watch-campaign
+  files:
+    - .gitkeep
+    # Current StateStore location; no live migration or dual writes.
+    - state.sqlite
+    - state.sqlite-wal
+    - state.sqlite-shm
+    - state.sqlite-journal
+    - continuous_monitor.pid
+  file_or_directory: []

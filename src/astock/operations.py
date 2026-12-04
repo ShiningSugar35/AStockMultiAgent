@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
 import math
 import os
 import re
 import shutil
 import sqlite3
+import stat as stat_module
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from itertools import islice
@@ -23,12 +25,16 @@ from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore
 from astock.settings import ProjectPaths
 from astock.storage_retention import (
+    TreeFileBatch,
     TreeSnapshot,
     active_linked_worktree_roots,
     iter_matching_tree_roots,
+    observed_tree_removal,
     path_has_redirect,
     process_identity,
     remove_tree,
+    scan_file_batch,
+    select_tree_file_batch,
     snapshot_tree,
 )
 
@@ -49,6 +55,9 @@ _StorageCategory = Literal[
     "QUALITY_RUN_EVIDENCE",
     "REVIEWED_SCRATCH",
 ]
+_FileCategory = Literal[
+    "OBJECT_STORE", "RUNTIME_TMP", "REPORT_STAGING", "REPORT_OUTPUT", "LOG_BACKUP",
+]
 _AUTO_TREE_CATEGORIES = {
     "TASK_SCRATCHPAD",
     "QUALITY_RUN_TMP",
@@ -58,6 +67,11 @@ _AUTO_TREE_CATEGORIES = {
     "AI_BRIDGE_TMP",
     "QUALITY_RUN_EVIDENCE",
     "REVIEWED_SCRATCH",
+}
+# Evidence/worktree/explicit knowledge trees keep their existing whole-tree semantics.
+_BATCHABLE_SCRATCH = {
+    "TASK_SCRATCHPAD", "QUALITY_RUN_TMP", "LONGRUN_SCRATCH",
+    "RUNTIME_TEST_SCRATCH", "AI_BRIDGE_TMP",
 }
 _KNOWLEDGE_REVIEW_ROOTS = (
     "runtime/archive/knowledge-history",
@@ -83,6 +97,10 @@ _BRIDGE_CONTROL_DIRS = {
     "long-runs", "quality-runs", "quality-cache", "reviews", "tool-environments", "provider-sdk",
 }
 _TERMINAL_RUN_STATUSES = {"COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT", "ABORTED"}
+
+
+class _ReferenceScanLimitExceeded(ValueError):
+    """A bounded object inventory is incomplete, not evidence of no references."""
 
 
 class _Model(BaseModel):
@@ -213,6 +231,13 @@ class StorageLifecyclePolicy(_Model):
     operations_slo: OperationsSLOPolicy
 
 
+class TreeFileBatchPlan(_Model):
+    limit_bytes: int = Field(gt=0)
+    byte_size: int = Field(gt=0)
+    file_count: int = Field(gt=0)
+    fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
 class StorageCandidate(_Model):
     category: _StorageCategory
     relative_path: str = Field(min_length=1)
@@ -225,9 +250,28 @@ class StorageCandidate(_Model):
     tree_fingerprint: str | None = None
     tree_root_identity: tuple[int, int] | None = Field(default=None, exclude_if=lambda v: v is None)
     reviewed_marker_hash: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    tree_file_batch: TreeFileBatchPlan | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     scan_complete: bool = True
     eligible: bool
     reason: str = Field(min_length=1)
+
+    @property
+    def planned_delete_bytes(self) -> int:
+        return self.tree_file_batch.byte_size if self.tree_file_batch else self.byte_size
+
+    @property
+    def planned_delete_files(self) -> int:
+        return self.tree_file_batch.file_count if self.tree_file_batch else self.file_count
+
+
+class FileScanProgress(_Model):
+    """Only the formal file scan has a continuation; no new mutable cursor store."""
+
+    after: dict[_FileCategory, str] = Field(default_factory=dict)
+    next_after: dict[_FileCategory, str] = Field(default_factory=dict)
+    incomplete_categories: list[_FileCategory] = Field(default_factory=list)
 
 
 class StorageLifecyclePlan(_Model):
@@ -241,6 +285,9 @@ class StorageLifecyclePlan(_Model):
     eligible_bytes: int = Field(ge=0)
     referenced_object_count: int = Field(ge=0)
     scan_truncated: bool = False
+    file_scan_progress: FileScanProgress | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     runtime_bytes: int = Field(ge=0)
     object_store_bytes: int = Field(ge=0)
     temp_bytes: int = Field(ge=0)
@@ -328,48 +375,29 @@ class StorageLifecycleService:
             paths.root / "configs" / "storage_lifecycle.yaml"
         )
 
-    def plan(self, *, now: datetime | None = None) -> StorageLifecyclePlan:
+    def plan(
+        self, *, now: datetime | None = None, continue_from: StorageLifecyclePlan | None = None,
+    ) -> StorageLifecyclePlan:
         instant = (now or datetime.now(UTC)).astimezone(UTC)
-        referenced = self._referenced_hashes()
+        progress = self._continue_file_scan(continue_from)
         candidates: list[StorageCandidate] = []
-        truncated = False
+        truncated = bool(progress.after)
         scanned_count = 0
         scanned_bytes = 0
 
-        object_rows, object_truncated = self._scan_files(
-            self.paths.objects, self.policy.object_store.scan_limit
+        object_rows, object_truncated = self._scan_plan_file_batch(
+            progress, "OBJECT_STORE", self.paths.objects, self.policy.object_store.scan_limit,
         )
-        truncated |= object_truncated
+        referenced = self._cleanup_reference_hashes() if object_rows else set()
+        truncated |= object_truncated or referenced is None
         cutoff = instant - timedelta(days=self.policy.object_store.orphan_retention_days or 0)
         for path, stat in object_rows:
             scanned_count += 1
             scanned_bytes += stat.st_size
-            digest = path.name
-            is_object = bool(_SHA256.fullmatch(digest))
-            is_referenced = is_object and digest in referenced
-            expired = datetime.fromtimestamp(stat.st_mtime, UTC) <= cutoff
-            eligible = is_object and expired and not is_referenced
-            candidates.append(
-                self._candidate(
-                    "OBJECT_STORE",
-                    path,
-                    stat,
-                    referenced=is_referenced,
-                    eligible=eligible,
-                    reason=(
-                        "REFERENCED_OBJECT_PROTECTED"
-                        if is_referenced
-                        else "UNREFERENCED_OBJECT_EXPIRED"
-                        if eligible
-                        else "OBJECT_NOT_EXPIRED"
-                        if is_object
-                        else "INVALID_OBJECT_STORE_ENTRY_PROTECTED"
-                    ),
-                )
-            )
+            candidates.append(self._object_candidate(path, stat, referenced, cutoff))
 
-        tmp_rows, tmp_truncated = self._scan_files(
-            self.paths.runtime / "tmp", self.policy.runtime_tmp.scan_limit
+        tmp_rows, tmp_truncated = self._scan_plan_file_batch(
+            progress, "RUNTIME_TMP", self.paths.runtime / "tmp", self.policy.runtime_tmp.scan_limit,
         )
         truncated |= tmp_truncated
         tmp_cutoff = instant - timedelta(hours=self.policy.runtime_tmp.retention_hours or 0)
@@ -388,22 +416,20 @@ class StorageLifecycleService:
                 )
             )
 
-        active_staging_keys = self._active_report_staging_keys()
-        staging_rows, staging_truncated = self._scan_files(
-            self.paths.report_staging, self.policy.report_staging.scan_limit
+        staging_rows, staging_truncated = self._scan_plan_file_batch(
+            progress, "REPORT_STAGING", self.paths.report_staging,
+            self.policy.report_staging.scan_limit,
         )
+        active_staging_keys = self._active_report_staging_keys({
+            self._report_staging_key(path) for path, _ in staging_rows
+        })
         truncated |= staging_truncated
         staging_cutoff = instant - timedelta(hours=self.policy.report_staging.retention_hours or 0)
         for path, stat in staging_rows:
             scanned_count += 1
             scanned_bytes += stat.st_size
             expired = datetime.fromtimestamp(stat.st_mtime, UTC) <= staging_cutoff
-            try:
-                relative = path.resolve().relative_to(self.paths.report_staging.resolve())
-                report_key = relative.parts[0] if relative.parts else ""
-            except ValueError:
-                report_key = ""
-            active = report_key in active_staging_keys
+            active = self._report_staging_key(path) in active_staging_keys
             eligible = expired and not active
             candidates.append(
                 self._candidate(
@@ -422,11 +448,11 @@ class StorageLifecycleService:
                 )
             )
 
-        report_refs = self._referenced_report_output_names()
         report_output_root = self.paths.reports / "output"
-        report_rows, report_truncated = self._scan_files(
-            report_output_root, self.policy.report_output.scan_limit
+        report_rows, report_truncated = self._scan_plan_file_batch(
+            progress, "REPORT_OUTPUT", report_output_root, self.policy.report_output.scan_limit,
         )
+        report_refs = self._referenced_report_output_names({path.name for path, _ in report_rows})
         truncated |= report_truncated
         report_cutoff = instant - timedelta(
             days=self.policy.report_output.orphan_retention_days or 0
@@ -454,7 +480,9 @@ class StorageLifecycleService:
                 )
             )
 
-        log_rows, log_truncated = self._scan_files(self.paths.logs, self.policy.logs.scan_limit)
+        log_rows, log_truncated = self._scan_plan_file_batch(
+            progress, "LOG_BACKUP", self.paths.logs, self.policy.logs.scan_limit,
+        )
         truncated |= log_truncated
         log_cutoff = instant - timedelta(hours=self.policy.logs.retention_hours or 0)
         active_name = self._active_log_name()
@@ -482,9 +510,10 @@ class StorageLifecycleService:
             )
 
         tree_candidates = self._ephemeral_tree_candidates(instant)
-        candidates.extend(tree_candidates)
-        scanned_count += sum(item.file_count for item in tree_candidates)
-        scanned_bytes += sum(item.byte_size for item in tree_candidates)
+        if not progress.after:
+            candidates.extend(tree_candidates)
+            scanned_count += sum(item.file_count for item in tree_candidates)
+            scanned_bytes += sum(item.byte_size for item in tree_candidates)
 
         candidates.sort(key=lambda item: (item.category, item.relative_path))
         eligible = [item for item in candidates if item.eligible]
@@ -505,7 +534,13 @@ class StorageLifecycleService:
             ephemeral_bytes,
             volume_free_bytes,
         )
-        identity = self._plan_identity_payload(candidates, scan_truncated=truncated)
+        truncated |= bool(progress.incomplete_categories)
+        scan_progress = progress if (
+            progress.after or progress.next_after or progress.incomplete_categories
+        ) else None
+        identity = self._plan_identity_payload(
+            candidates, scan_truncated=truncated, file_scan_progress=scan_progress,
+        )
         return StorageLifecyclePlan(
             plan_id=content_hash(identity),
             generated_at=instant,
@@ -520,6 +555,7 @@ class StorageLifecycleService:
                 item.category == "OBJECT_STORE" and item.referenced for item in candidates
             ),
             scan_truncated=truncated,
+            file_scan_progress=scan_progress,
             runtime_bytes=runtime_bytes,
             object_store_bytes=object_store_bytes,
             temp_bytes=temp_bytes,
@@ -579,7 +615,10 @@ class StorageLifecycleService:
         """Persist the exact reviewed plan so audit/run can resume across processes."""
 
         expected = content_hash(
-            self._plan_identity_payload(plan.candidates, scan_truncated=plan.scan_truncated)
+            self._plan_identity_payload(
+                plan.candidates, scan_truncated=plan.scan_truncated,
+                file_scan_progress=plan.file_scan_progress,
+            )
         )
         if expected != plan.plan_id:
             raise ValueError("storage lifecycle plan identity mismatch")
@@ -615,7 +654,10 @@ class StorageLifecycleService:
         except ValueError:
             return None
         expected = content_hash(
-            self._plan_identity_payload(plan.candidates, scan_truncated=plan.scan_truncated)
+            self._plan_identity_payload(
+                plan.candidates, scan_truncated=plan.scan_truncated,
+                file_scan_progress=plan.file_scan_progress,
+            )
         )
         if expected != plan_id or plan.plan_id != plan_id:
             return None
@@ -681,9 +723,12 @@ class StorageLifecycleService:
         candidates: list[StorageCandidate],
         *,
         scan_truncated: bool,
+        file_scan_progress: FileScanProgress | None = None,
     ) -> dict[str, object]:
         return {
             "schema_version": "storage-lifecycle-plan-v1",
+            **({"file_scan_progress": file_scan_progress.model_dump(mode="json")}
+               if file_scan_progress is not None else {}),
             "policy": self.policy.model_dump(mode="json"),
             "candidates": [item.model_dump(mode="json") for item in candidates],
             "scan_truncated": scan_truncated,
@@ -711,6 +756,9 @@ class StorageLifecycleService:
             if item.referenced and item.eligible:
                 findings.add("REFERENCED_CANDIDATE_MARKED_FOR_DELETE")
                 blocking.add("REFERENCED_CANDIDATE_MARKED_FOR_DELETE")
+            if not self._valid_tree_file_batch(item):
+                findings.add("INVALID_TREE_FILE_BATCH")
+                blocking.add("INVALID_TREE_FILE_BATCH")
         return StorageLifecycleAudit(
             plan_id=plan.plan_id,
             status="PASS" if not blocking else "FAIL",
@@ -732,41 +780,32 @@ class StorageLifecycleService:
             self.record_audit(audit)
         if audit.status != "PASS":
             raise ValueError("storage lifecycle plan failed audit")
-        selected = {item.category for item in plan.candidates if item.eligible}
-        referenced = self._referenced_hashes() if "OBJECT_STORE" in selected else set()
-        referenced_reports = (
-            self._referenced_report_output_names() if "REPORT_OUTPUT" in selected else set()
-        )
-        active_staging_keys = (
-            self._active_report_staging_keys() if "REPORT_STAGING" in selected else set()
-        )
+        eligible = [item for item in plan.candidates if item.eligible]
+        selected = {item.category for item in eligible}
+        referenced = self._cleanup_reference_hashes() if "OBJECT_STORE" in selected else set()
+        referenced_reports = self._referenced_report_output_names({
+            Path(item.relative_path).name for item in eligible if item.category == "REPORT_OUTPUT"
+        })
+        active_staging_keys = self._active_report_staging_keys({
+            self._report_staging_key(self.paths.root / item.relative_path)
+            for item in eligible if item.category == "REPORT_STAGING"
+        })
         retention_refs, refs_complete = self._retention_references()
         deleted_count = 0
         deleted_directories = 0
         deleted_bytes = 0
         skipped: list[str] = []
-        for item in plan.candidates:
-            if not item.eligible:
-                continue
+        for item in eligible:
             path = self.paths.root / item.relative_path
             if not self._allowed_candidate_path(path, item.category):
                 skipped.append(f"OUTSIDE_ALLOWED_ROOT:{item.relative_path}")
                 continue
-            if item.category == "OBJECT_STORE" and path.name in referenced:
-                skipped.append(f"BECAME_REFERENCED:{item.relative_path}")
+            reference_reason = self._file_reference_skip_reason(
+                item, path, referenced, referenced_reports, active_staging_keys,
+            )
+            if reference_reason:
+                skipped.append(f"{reference_reason}:{item.relative_path}")
                 continue
-            if item.category == "REPORT_OUTPUT" and path.name in referenced_reports:
-                skipped.append(f"BECAME_REFERENCED_REPORT:{item.relative_path}")
-                continue
-            if item.category == "REPORT_STAGING":
-                try:
-                    relative = path.relative_to(self.paths.report_staging.resolve())
-                    report_key = relative.parts[0] if relative.parts else ""
-                except ValueError:
-                    report_key = ""
-                if report_key in active_staging_keys:
-                    skipped.append(f"BECAME_ACTIVE_STAGING:{item.relative_path}")
-                    continue
             if item.entry_type == "TREE":
                 owner_reason = self._ancestor_owner_protection(path)
                 if owner_reason:
@@ -797,29 +836,40 @@ class StorageLifecycleService:
                     ):
                         skipped.append(f"BECAME_REFERENCED_QUALITY_RUN:{item.relative_path}")
                         continue
-                reason = self._remove_verified_tree(path, item, retention_refs, refs_complete)
+                reason, files, directories, byte_size = self._remove_verified_tree(
+                    path, item, retention_refs, refs_complete,
+                )
                 if reason:
                     skipped.append(f"{reason}:{item.relative_path}")
-                    continue
-                deleted_count += item.file_count
-                deleted_directories += item.dir_count + 1
-                deleted_bytes += item.byte_size
+                deleted_count += files
+                deleted_directories += directories
+                deleted_bytes += byte_size
                 continue
             try:
                 stat = path.stat()
             except FileNotFoundError:
                 skipped.append(f"ALREADY_MISSING:{item.relative_path}")
                 continue
-            except OSError:
-                skipped.append(f"STAT_FAILED:{item.relative_path}")
+            except OSError as exc:
+                reason = self._filesystem_failure_reason(exc, fallback="STAT_FAILED")
+                skipped.append(f"{reason}:{item.relative_path}")
                 continue
             if stat.st_mtime_ns != item.mtime_ns or stat.st_size != item.byte_size:
                 skipped.append(f"CHANGED_SINCE_PLAN:{item.relative_path}")
                 continue
+            if item.category == "OBJECT_STORE":
+                reason = self._verify_object_removal(path, stat)
+                if reason:
+                    skipped.append(f"{reason}:{item.relative_path}")
+                    continue
             try:
                 path.unlink()
-            except OSError:
-                skipped.append(f"DELETE_FAILED:{item.relative_path}")
+            except FileNotFoundError:
+                skipped.append(f"ALREADY_MISSING:{item.relative_path}")
+                continue
+            except OSError as exc:
+                reason = self._filesystem_failure_reason(exc, fallback="DELETE_FAILED")
+                skipped.append(f"{reason}:{item.relative_path}")
                 continue
             deleted_count += 1
             deleted_bytes += item.byte_size
@@ -833,38 +883,102 @@ class StorageLifecycleService:
             skip_reasons=sorted(skipped),
         )
 
+    def _batchable_scratch(self, item: StorageCandidate) -> bool:
+        # A direct task scratch can also be selected by the reviewed-scratch
+        # route. Deduplication preserves that category, not a new disposal scope.
+        return item.category in _BATCHABLE_SCRATCH or (
+            item.category == "REVIEWED_SCRATCH"
+            and (self.paths.root / item.relative_path).parent == self.paths.root / ".scratchpad"
+        )
+
+    def _valid_tree_file_batch(self, item: StorageCandidate) -> bool:
+        batch = item.tree_file_batch
+        return batch is None or (
+            self._batchable_scratch(item)
+            and item.entry_type == "TREE"
+            and item.eligible and item.scan_complete and not item.referenced
+            and batch.file_count <= item.file_count
+            and batch.byte_size <= min(batch.limit_bytes, item.byte_size)
+            and batch.limit_bytes <= self.policy.automation.max_delete_bytes_per_run
+        )
+
+    @staticmethod
+    def _same_tree_snapshot(item: StorageCandidate, current: TreeSnapshot) -> bool:
+        return (
+            current.complete and item.tree_root_identity is not None
+            and current.root_identity == item.tree_root_identity
+            and current.byte_size == item.byte_size
+            and current.file_count == item.file_count
+            and current.dir_count == item.dir_count
+            and current.latest_mtime_ns == item.mtime_ns
+            and (item.tree_fingerprint is None or current.fingerprint == item.tree_fingerprint)
+        )
+
+    @staticmethod
+    def _batch_contract(batch: TreeFileBatch, limit: int) -> TreeFileBatchPlan:
+        return TreeFileBatchPlan(
+            limit_bytes=limit, byte_size=batch.byte_size, file_count=len(batch.names),
+            fingerprint=batch.fingerprint,
+        )
+
     def _remove_verified_tree(
         self, path: Path, item: StorageCandidate, retention_refs: str, refs_complete: bool,
-    ) -> str | None:
-        current = snapshot_tree(path)
+    ) -> tuple[str | None, int, int, int]:
+        current = snapshot_tree(path, capture_entries=True)
         if item.category == "REVIEWED_SCRATCH" and self._reviewed_extension_target(path):
             marker = self._disposal_marker(path)
             if marker is None or content_hash(marker) != item.reviewed_marker_hash:
-                return "CHANGED_REVIEW_MARKER"
+                return "CHANGED_REVIEW_MARKER", 0, 0, 0
             if not refs_complete or self._reference_mentions(path, retention_refs):
-                return "BECAME_REFERENCED_SCRATCH"
+                return "BECAME_REFERENCED_SCRATCH", 0, 0, 0
         reason = self._nested_tree_protection(path, item.category, current)
         if reason:
-            return reason
-        if (
-            not current.complete or item.tree_root_identity is None
-            or current.root_identity != item.tree_root_identity
-            or current.byte_size != item.byte_size
-            or current.file_count != item.file_count
-            or current.dir_count != item.dir_count
-            or current.latest_mtime_ns != item.mtime_ns
-            or (item.tree_fingerprint is not None
-                and current.fingerprint != item.tree_fingerprint)
-        ):
-            return "CHANGED_SINCE_PLAN"
+            return reason, 0, 0, 0
+        if not self._same_tree_snapshot(item, current):
+            return "CHANGED_SINCE_PLAN", 0, 0, 0
+        batch = None
+        if item.tree_file_batch is not None:
+            limit = item.tree_file_batch.limit_bytes
+            batch = select_tree_file_batch(current, limit)
+            if batch is None or self._batch_contract(batch, limit) != item.tree_file_batch:
+                return "CHANGED_SINCE_PLAN", 0, 0, 0
         try:
             root_stat = path.lstat()
             if (root_stat.st_dev, root_stat.st_ino) != item.tree_root_identity:
-                return "CHANGED_SINCE_PLAN"
-            remove_tree(path)
-        except OSError:
-            return "DELETE_FAILED"
-        return None
+                return "CHANGED_SINCE_PLAN", 0, 0, 0
+            if batch is None:
+                remove_tree(path, current)
+            else:
+                remove_tree(path, current, file_batch=batch)
+        except OSError as exc:
+            reason = self._filesystem_failure_reason(exc, fallback="DELETE_FAILED")
+            observed = observed_tree_removal(
+                path, current, allowed_names=frozenset(batch.names) if batch else None,
+            )
+            if observed is None:
+                return f"PARTIAL_TREE_REMOVAL_UNVERIFIED:{reason}", 0, 0, 0
+            files, directories, byte_size = observed
+            if files or directories:
+                reason = f"PARTIAL_TREE_REMOVAL:{reason}"
+            return reason, files, directories, byte_size
+        if batch is not None:
+            # The root remains by design; distinguish a verified bounded removal
+            # from an unrelated concurrent change to the same scratch tree.
+            observed = observed_tree_removal(path, current, allowed_names=frozenset(batch.names))
+            if observed != (len(batch.names), 0, batch.byte_size):
+                return "PARTIAL_TREE_REMOVAL_UNVERIFIED:CONCURRENT_CHANGE", 0, 0, 0
+            return None, len(batch.names), 0, batch.byte_size
+        return None, item.file_count, item.dir_count + 1, item.byte_size
+
+    @staticmethod
+    def _filesystem_failure_reason(exc: OSError, *, fallback: str) -> str:
+        # Windows sharing/lock violations are retryable after the owner releases
+        # its handle. Access denied alone is not evidence of a file lock.
+        if getattr(exc, "winerror", None) in {32, 33}:
+            return "LOCKED_SKIPPED"
+        if isinstance(exc, PermissionError):
+            return "PERMISSION_DENIED"
+        return fallback
 
     def record_run(self, run: StorageLifecycleRun) -> None:
         """Persist one immutable, idempotent cleanup-execution receipt."""
@@ -1116,8 +1230,97 @@ class StorageLifecycleService:
         )
 
     def _referenced_hashes(self) -> set[str]:
+        # The inventory spans multiple tables and columns. Use one read snapshot:
+        # a reference moved by another transaction must not vanish between scans.
         with closing(self.state.connect()) as connection:
-            return self.reference_hashes(connection)
+            connection.execute("BEGIN")
+            try:
+                return self.reference_hashes(connection)
+            finally:
+                connection.rollback()
+
+    def _cleanup_reference_hashes(self) -> set[str] | None:
+        """A scan cap protects objects without blocking independently safe categories."""
+        try:
+            return self._referenced_hashes()
+        except _ReferenceScanLimitExceeded:
+            return None
+
+    def _canonical_object_path(self, path: Path) -> bool:
+        return bool(_SHA256.fullmatch(path.name)) and (
+            path.absolute() == self.objects.path_for(path.name)
+        )
+
+    def _verify_object_removal(self, path: Path, planned: os.stat_result) -> str | None:
+        """Verify immutable bytes and the observed file identity before unlink."""
+        if not self._canonical_object_path(path):
+            return "INVALID_OBJECT_STORE_ENTRY_PROTECTED"
+
+        def same_file(observed: os.stat_result) -> bool:
+            return (
+                stat_module.S_ISREG(observed.st_mode)
+                and os.path.samestat(planned, observed)
+                and planned.st_size == observed.st_size
+                and planned.st_mtime_ns == observed.st_mtime_ns
+            )
+
+        try:
+            if path_has_redirect(self.paths.root, path) or not same_file(path.lstat()):
+                return "CHANGED_SINCE_PLAN"
+            with path.open("rb") as source:
+                if not same_file(os.fstat(source.fileno())):
+                    return "CHANGED_SINCE_PLAN"
+                digest = hashlib.file_digest(source, "sha256").hexdigest()
+                if not same_file(os.fstat(source.fileno())):
+                    return "CHANGED_SINCE_PLAN"
+            if path_has_redirect(self.paths.root, path) or not same_file(path.lstat()):
+                return "CHANGED_SINCE_PLAN"
+        except FileNotFoundError:
+            return "ALREADY_MISSING"
+        except OSError as exc:
+            return self._filesystem_failure_reason(exc, fallback="OBJECT_HASH_READ_FAILED")
+        if digest != path.name:
+            return "OBJECT_HASH_MISMATCH_PROTECTED"
+        return None
+
+    def _object_candidate(
+        self, path: Path, info: os.stat_result, references: set[str] | None, cutoff: datetime,
+    ) -> StorageCandidate:
+        valid = self._canonical_object_path(path)
+        referenced = valid and references is not None and path.name in references
+        expired = datetime.fromtimestamp(info.st_mtime, UTC) <= cutoff
+        eligible = valid and references is not None and expired and not referenced
+        if not valid:
+            reason = "INVALID_OBJECT_STORE_ENTRY_PROTECTED"
+        elif references is None:
+            reason = "OBJECT_REFERENCE_INVENTORY_INCOMPLETE"
+        elif referenced:
+            reason = "REFERENCED_OBJECT_PROTECTED"
+        elif eligible:
+            reason = "UNREFERENCED_OBJECT_EXPIRED"
+        else:
+            reason = "OBJECT_NOT_EXPIRED"
+        return self._candidate(
+            "OBJECT_STORE", path, info, referenced=referenced, eligible=eligible, reason=reason,
+        )
+
+    def _file_reference_skip_reason(
+        self, item: StorageCandidate, path: Path, references: set[str] | None,
+        report_names: set[str], staging_keys: set[str],
+    ) -> str | None:
+        if item.category == "OBJECT_STORE":
+            if references is None:
+                return "OBJECT_REFERENCE_INVENTORY_INCOMPLETE"
+            if path.name in references:
+                return "BECAME_REFERENCED"
+        elif item.category == "REPORT_OUTPUT" and path.name in report_names:
+            return "BECAME_REFERENCED_REPORT"
+        elif (
+            item.category == "REPORT_STAGING"
+            and self._report_staging_key(path) in staging_keys
+        ):
+            return "BECAME_ACTIVE_STAGING"
+        return None
 
     def reference_hashes(
         self, connection: sqlite3.Connection, *,
@@ -1150,7 +1353,9 @@ class StorageLifecycleService:
                         f'LIMIT {_REFERENCE_SCAN_LIMIT + 1}'
                     ).fetchall()
                     if len(rows) > _REFERENCE_SCAN_LIMIT:
-                        raise ValueError("object reference inventory exceeds its bounded scan")
+                        raise _ReferenceScanLimitExceeded(
+                            "object reference inventory exceeds its bounded scan"
+                        )
                     for row in rows:
                         self._collect_hashes(row[0], result)
         except sqlite3.Error as error:
@@ -1815,6 +2020,25 @@ class StorageLifecycleService:
             ),
         )
 
+    def _bounded_auto_candidate(
+        self, item: StorageCandidate, budget: int, remaining: int,
+    ) -> StorageCandidate:
+        if not item.eligible or item.byte_size <= remaining:
+            return item
+        # Only a tree that can never fit the whole-cycle budget needs splitting.
+        # Ordinary deferrals still preserve the usual oldest-first cleanup order.
+        if item.byte_size > budget and remaining > 0 and self._batchable_scratch(item):
+            path = self.paths.root / item.relative_path
+            current = snapshot_tree(path, capture_entries=True)
+            if self._same_tree_snapshot(item, current):
+                batch = select_tree_file_batch(current, remaining)
+                if batch is not None:
+                    return item.model_copy(update={
+                        "tree_file_batch": self._batch_contract(batch, remaining),
+                        "reason": "AUTO_DELETE_BOUNDED_PAYLOAD",
+                    })
+        return item.model_copy(update={"eligible": False, "reason": "AUTO_DELETE_BUDGET_DEFERRED"})
+
     def automatic_plan(self, *, now: datetime | None = None) -> StorageLifecyclePlan:
         """Create a policy-approved plan containing only auto-deletable ephemeral trees."""
 
@@ -1824,12 +2048,9 @@ class StorageLifecycleService:
         used = 0
         bounded: list[StorageCandidate] = []
         for item in sorted(candidates, key=lambda value: (value.mtime_ns, value.relative_path)):
-            if item.eligible and used + item.byte_size > budget:
-                item = item.model_copy(
-                    update={"eligible": False, "reason": "AUTO_DELETE_BUDGET_DEFERRED"}
-                )
-            elif item.eligible:
-                used += item.byte_size
+            item = self._bounded_auto_candidate(item, budget, budget - used)
+            if item.eligible:
+                used += item.planned_delete_bytes
             bounded.append(item)
         bounded.sort(key=lambda item: (item.category, item.relative_path))
         eligible = [item for item in bounded if item.eligible]
@@ -1851,8 +2072,8 @@ class StorageLifecycleService:
             candidates=bounded,
             scanned_file_count=sum(item.file_count for item in bounded),
             scanned_bytes=sum(item.byte_size for item in bounded),
-            eligible_file_count=sum(item.file_count for item in eligible),
-            eligible_bytes=sum(item.byte_size for item in eligible),
+            eligible_file_count=sum(item.planned_delete_files for item in eligible),
+            eligible_bytes=sum(item.planned_delete_bytes for item in eligible),
             referenced_object_count=0,
             scan_truncated=truncated,
             runtime_bytes=runtime_bytes,
@@ -1913,52 +2134,77 @@ class StorageLifecycleService:
         )
 
     @staticmethod
-    def _scan_files(root: Path, limit: int) -> tuple[list[tuple[Path, os.stat_result]], bool]:
-        if not root.exists():
+    def _continue_file_scan(previous: StorageLifecyclePlan | None) -> FileScanProgress:
+        if previous is None:
+            return FileScanProgress()
+        progress = previous.file_scan_progress
+        if progress is None or not progress.next_after:
+            raise ValueError("storage lifecycle plan has no pending file scan continuation")
+        return FileScanProgress(
+            after=dict(progress.next_after),
+            incomplete_categories=list(progress.incomplete_categories),
+        )
+
+    def _scan_plan_file_batch(
+        self, progress: FileScanProgress, category: _FileCategory, root: Path, limit: int,
+    ) -> tuple[list[tuple[Path, os.stat_result]], bool]:
+        if progress.after and category not in progress.after:
             return [], False
-        rows: list[tuple[Path, os.stat_result]] = []
-        truncated = False
-        try:
-            iterator = root.rglob("*")
-            for path in iterator:
-                if not path.is_file():
-                    continue
-                try:
-                    rows.append((path, path.stat()))
-                except OSError:
-                    continue
-                if len(rows) >= limit:
-                    truncated = True
-                    break
-        except OSError:
-            return rows, True
-        return rows, truncated
+        if path_has_redirect(self.paths.root, root):
+            if category not in progress.incomplete_categories:
+                progress.incomplete_categories.append(category)
+            return [], True
+        batch = scan_file_batch(root, limit, after=progress.after.get(category))
+        if batch.next_after is not None:
+            progress.next_after[category] = batch.next_after
+        if batch.incomplete and category not in progress.incomplete_categories:
+            progress.incomplete_categories.append(category)
+        return batch.rows, batch.incomplete or batch.next_after is not None
+
+    @staticmethod
+    def _scan_files(root: Path, limit: int) -> tuple[list[tuple[Path, os.stat_result]], bool]:
+        batch = scan_file_batch(root, limit)
+        return batch.rows, batch.incomplete or batch.next_after is not None
 
     @staticmethod
     def _bounded_tree_size(root: Path, limit: int) -> int:
         rows, _ = StorageLifecycleService._scan_files(root, limit)
         return sum(stat.st_size for _, stat in rows)
 
-    def _active_report_staging_keys(self) -> set[str]:
-        with closing(self.state.connect()) as connection:
-            if not self._table_exists(connection, "checkpoint"):
-                return set()
-            rows = connection.execute(
-                "SELECT scope_key FROM checkpoint WHERE scope_type='report' "
-                "AND status IN ('PENDING','STAGED') LIMIT 10000"
-            ).fetchall()
-        return {str(row[0]) for row in rows if row[0]}
+    def _report_staging_key(self, path: Path) -> str:
+        try:
+            relative = path.absolute().relative_to(self.paths.report_staging.absolute())
+        except ValueError:
+            return ""
+        return relative.parts[0] if relative.parts else ""
 
-    def _referenced_report_output_names(self) -> set[str]:
+    def _selected_reference_names(self, table: str, query: str, names: set[str]) -> set[str]:
+        """Restrict reference output to this bounded candidate set, never truncate it."""
+        if not names:
+            return set()
         with closing(self.state.connect()) as connection:
-            if not self._table_exists(connection, "report_manifest"):
+            if not self._table_exists(connection, table):
                 return set()
-            rows = connection.execute(
-                "SELECT output_file_name FROM report_manifest "
-                "WHERE output_file_name IS NOT NULL "
-                "AND publish_status IN ('STAGED','PUBLISHED','DEGRADED') LIMIT 100000"
-            ).fetchall()
-        return {str(row[0]) for row in rows if row[0]}
+            rows = connection.execute(query, (json.dumps(sorted(names)),))
+            return {str(row[0]) for row in rows if row[0]}
+
+    def _active_report_staging_keys(self, keys: set[str]) -> set[str]:
+        return self._selected_reference_names(
+            "checkpoint",
+            "SELECT DISTINCT scope_key FROM checkpoint WHERE scope_type='report' "
+            "AND status IN ('PENDING','STAGED') "
+            "AND scope_key IN (SELECT value FROM json_each(?))",
+            keys,
+        )
+
+    def _referenced_report_output_names(self, names: set[str]) -> set[str]:
+        return self._selected_reference_names(
+            "report_manifest",
+            "SELECT DISTINCT output_file_name FROM report_manifest "
+            "WHERE publish_status IN ('STAGED','PUBLISHED','DEGRADED') "
+            "AND output_file_name IN (SELECT value FROM json_each(?))",
+            names,
+        )
 
     def _active_log_name(self) -> str:
         try:

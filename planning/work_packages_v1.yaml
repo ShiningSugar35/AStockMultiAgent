@@ -1,7 +1,7 @@
 schema_version: project-work-package-manifest-v1
 plan_id: investor-orchestration-and-regime-plan-v1
 status: CURRENT
-updated_on: 2026-12-04
+updated_on: 2026-12-05
 
 authority:
   machine_index: planning/work_packages_v1.yaml
@@ -72,3 +72,43 @@ work_packages:
     priority: P1
     owner_lane: strategy_validation
     depends_on: [WP-109, WP-110]
+
+  - id: WP-112
+    order: 8
+    title: 投资方法按缺口吸收与行业可比修正
+    status: PLANNED
+    priority: P1
+    owner_lane: investment_methods
+    depends_on: [WP-104, WP-105]
+
+  - id: WP-113
+    order: 9
+    title: 股价隐含经营条件的可复算反演
+    status: PLANNED
+    priority: P1
+    owner_lane: valuation_expectations
+    depends_on: [WP-104, WP-105]
+
+  - id: WP-114
+    order: 10
+    title: 问题驱动的方法召回与冻结证据定位
+    status: PLANNED
+    priority: P1
+    owner_lane: research_context
+    depends_on: [WP-104, WP-105]
+
+  - id: WP-115
+    order: 11
+    title: 个人投资场景、多轮纠正与证据表达验收
+    status: PLANNED
+    priority: P1
+    owner_lane: research_experience
+    depends_on: [WP-104, WP-105]
+
+  - id: WP-116
+    order: 12
+    title: 开发文档与计划合同去重
+    status: PLANNED
+    priority: P1
+    owner_lane: development_contracts
+    depends_on: []

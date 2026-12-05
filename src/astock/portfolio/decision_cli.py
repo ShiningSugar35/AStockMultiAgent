@@ -11,6 +11,7 @@ import typer
 
 from astock.committee.config import load_committee_rules
 from astock.external_accounts import ExternalAccountRepository
+from astock.investor_orchestration.models import InvestorRequestEnvelope
 from astock.local_portfolio import LocalPortfolioService
 from astock.market_data.reference import MarketReferenceService
 from astock.market_data.reference_storage import ReferenceParquetStore
@@ -22,6 +23,7 @@ from astock.schemas.external_accounts import (
     ExternalAccountImportFormat,
     ExternalAccountImportPreview,
     ExternalAccountImportReceipt,
+    ExternalAccountInflowPlan,
     ExternalAccountKind,
     ExternalAccountProjection,
 )
@@ -124,10 +126,25 @@ def register_portfolio_decision_commands(
         repository.write_markdown_projection(paths.root)
         emit(identity)
 
+    @app.command("external-account-inflow-plan")
+    def external_account_inflow_plan(
+        request_file: Annotated[Path, typer.Argument(exists=True, file_okay=True, dir_okay=False)],
+    ) -> None:
+        _, repository, _ = external_accounts()
+        plan = ExternalAccountInflowPlan.model_validate_json(request_file.read_bytes())
+        emit(repository.save_inflow_plan(plan))
+
     @app.command("external-account-list")
     def external_account_list() -> None:
         _, repository, _ = external_accounts()
         emit(repository.list_accounts())
+
+    @app.command("external-account-statement")
+    def external_account_statement(
+        request_file: Annotated[Path, typer.Argument(exists=True, file_okay=True, dir_okay=False)],
+    ) -> None:
+        request = InvestorRequestEnvelope.model_validate_json(request_file.read_bytes())
+        emit(service().process_account_request(request))
 
     @app.command("external-account-event-append")
     def external_account_event_append(

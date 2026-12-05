@@ -16,6 +16,7 @@ from astock.candidates.financial_policy import financial_pack_is_candidate_eligi
 from astock.core.artifact_reading import decode_registered_artifact
 from astock.core.errors import StorageError
 from astock.core.hashing import content_hash
+from astock.core.object_lifecycle import guard_object_references
 from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore
 from astock.documents.repository import DocumentRepository
@@ -1036,7 +1037,7 @@ class ResearchTeamService:
         self, plan_id: str, task_id: str, *, page: int = 0,
         evidence_id: str | None = None, offset: int | None = None, include_method: bool = False,
         member_artifact_id: str | None = None, output_artifact_id: str | None = None,
-        output_page: int = 0, member_page: int = 0,
+        output_page: int = 0, member_page: int = 0, literal_query: str | None = None,
     ) -> dict[str, Any]:
         """Project only this role's declared predecessors. No dispatch or state write."""
         from astock.research.debate_evaluation import load_quality_policy
@@ -1049,6 +1050,8 @@ class ResearchTeamService:
             raise ValueError("unknown research-team task")
         quality = load_quality_policy(self.project_root / "configs/research_quality.yaml")
         bindings: dict[str, list[frozenset[str]]] = {}
+        if literal_query is not None and evidence_id is None:
+            raise ValueError("literal query requires a bound evidence ID")
         if member_artifact_id and (evidence_id or page):
             raise ValueError("select one bound member or one evidence page")
         expanding = page != 0 or evidence_id is not None or member_artifact_id is not None
@@ -1095,7 +1098,7 @@ class ResearchTeamService:
                 view = self._project_context_output(
                     output_id, result_inputs, plan_id, predecessor, bindings, quality,
                     evidence_id=evidence_id, member_artifact_id=member_artifact_id,
-                    page=page, member_page=member_page, offset=offset,
+                    page=page, member_page=member_page, offset=offset, literal_query=literal_query,
                 )
                 if view is not None:
                     if evidence_id is not None or member_artifact_id is not None:
@@ -1111,7 +1114,7 @@ class ResearchTeamService:
             raise ValueError("member outside this task's frozen dependencies")
         evidence = project_evidence(
             self.state, self.objects, bindings, quality, page=page,
-            evidence_id=evidence_id, offset=offset,
+            evidence_id=evidence_id, offset=offset, literal_query=literal_query,
         )
         if expanding:
             return {"plan_id": plan_id, "task_id": task_id, "evidence": evidence}
@@ -1134,7 +1137,7 @@ class ResearchTeamService:
         self, output_id: str, result_inputs: set[str], plan_id: str, predecessor: str,
         bindings: dict[str, list[frozenset[str]]], quality: QualityPolicy, *,
         evidence_id: str | None, member_artifact_id: str | None, page: int,
-        member_page: int, offset: int | None,
+        member_page: int, offset: int | None, literal_query: str | None,
     ) -> dict[str, Any] | None:
         """Read the selected output once and project only its requested information."""
         record = self.state.artifact_record(output_id)
@@ -1167,7 +1170,7 @@ class ResearchTeamService:
             if evidence_id in output.evidence_ids:
                 selected = project_evidence(
                     self.state, self.objects, {evidence_id: [source_hashes]}, quality,
-                    page=0, evidence_id=evidence_id, offset=offset,
+                    page=0, evidence_id=evidence_id, offset=offset, literal_query=literal_query,
                 )
                 return {"evidence": selected}
             return None
@@ -1441,6 +1444,7 @@ class ResearchTeamService:
         # Claim in the existing checkpoint lane atomically; set_checkpoint is an
         # upsert and cannot express insert-only ownership across worker sessions.
         with self.state.transaction() as connection:
+            guard_object_references(connection, referenced_values=reserved)
             inserted = connection.execute(
                 "INSERT INTO checkpoint(checkpoint_id,scope_type,scope_key,cursor_json,"
                 "status,committed_at) VALUES(?,?,?,?,?,?) "
@@ -1518,6 +1522,11 @@ class ResearchTeamService:
             if current.get("status") == "COMPLETE":
                 if current.get("response_hash") != response_hash:
                     raise ValueError("REVIEWER_CALLBACK_CONFLICT")
+                if current.get("object_hash") != ref.sha256:
+                    raise ValueError("REVIEWER_CALLBACK_OBJECT_CONFLICT")
+                guard_object_references(
+                    connection, required_hashes=[ref.sha256], referenced_values=current,
+                )
                 return current
             if current != reservation:
                 raise ValueError("REVIEWER_RESERVATION_CHANGED")
@@ -1528,6 +1537,9 @@ class ResearchTeamService:
                     canonical_json_bytes(result).decode(), "COMPLETE", ref.sha256,
                     utc_now_text(), "dispute-reviewer", input_artifact_id,
                 ),
+            )
+            guard_object_references(
+                connection, required_hashes=[ref.sha256], referenced_values=result,
             )
         return result
 

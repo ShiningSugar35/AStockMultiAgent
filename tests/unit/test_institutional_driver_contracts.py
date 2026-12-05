@@ -321,6 +321,205 @@ def test_registered_operating_sensitivity_recalculates_frozen_driver_tree(frozen
     assert inverse.implied_value is None and inverse.solution_kind == "MARKET_PRICE_ANCHOR_REQUIRED"
 
 
+def test_registered_inverse_certifies_affine_domain_and_keeps_level_out_of_growth(frozen_model):
+    from astock.schemas.institutional_research import DriverSensitivityRequest, ValuationPack
+    from tests.integration.test_current_research_committee import _registered_price_case
+
+    state, objects, service, request, _, _, _, _ = frozen_model
+    quote, _, _ = _registered_price_case(
+        state, objects, request.company_id, ["evidence:completion"], request.as_of
+    )
+    spec = DriverSensitivityRequest(
+        node_id="units", period_end=date(2028, 12, 31), lower=D("0"), upper=D("100"), grid_points=3,
+    )
+    request = request.model_copy(update={
+        "market_price_anchor": quote, "driver_sensitivity_requests": [spec],
+    })
+    bundle = service.finalize(request)
+    record = state.artifact_record(bundle.valuation_pack_artifact_id)
+    result = ValuationPack.model_validate_json(objects.get_bytes(record["object_hash"]))
+    inverse = next(x for x in result.market_implied_expectations
+                   if x.expectation == "IMPLIED_OPERATING_DRIVER")
+    assert inverse.solution_kind == "UNIQUE_IN_AFFINE_DOMAIN"
+    assert inverse.implied_value is not None
+    assert D("0") < inverse.implied_value < D("100")
+    assert inverse.candidate_values == (inverse.implied_value,)
+    assert inverse.growth_measure is None and inverse.research_growth_rate is None
+
+
+def test_aliasing_a_margin_to_revenue_growth_never_emits_a_scalar(frozen_model, monkeypatch):
+    from astock.schemas.institutional_research import DriverSensitivityRequest, ValuationPack
+    from tests.integration.test_current_research_committee import _registered_price_case
+
+    state, objects, service, request, _, _, _, _ = frozen_model
+    quote, _, _ = _registered_price_case(state, objects, request.company_id,
+                                         ["evidence:completion"], request.as_of)
+    draft = request.driver_tree
+    bindings = dict(draft.output_bindings)
+    bindings["REVENUE_GROWTH_YOY"] = bindings["OPERATING_MARGIN"]
+    spec = DriverSensitivityRequest(
+        node_id="margin", period_end=date(2028, 12, 31), lower=D("0"), upper=D("1"),
+        prior_financial_release_id="0" * 64,
+    )
+    def unexpected(*args, **kwargs):
+        pytest.fail("duplicate growth/margin binding should reject before reading the prior")
+    monkeypatch.setattr("astock.research.registered_financial_basis.registered_annual_basis",
+                        unexpected)
+    bundle = service.finalize(request.model_copy(update={
+        "driver_tree": draft.model_copy(update={"output_bindings": bindings}),
+        "market_price_anchor": quote, "driver_sensitivity_requests": [spec],
+    }))
+    record = state.artifact_record(bundle.valuation_pack_artifact_id)
+    pack = ValuationPack.model_validate_json(objects.get_bytes(record["object_hash"]))
+    result = next(item for item in pack.market_implied_expectations
+                  if item.driver_node_id == "margin")
+    assert result.solution_kind == "UNIQUE_IN_AFFINE_DOMAIN"
+    assert result.growth_measure is None and result.growth_base_release_id is None
+
+
+def _capital_announcement(state, objects, service, status, shares, unit="SHARES"):
+    """A staged notice, independent of the financial statements and observed quotes."""
+    from astock.documents.page_repository import DocumentPageRepository
+    from astock.documents.repository import DocumentRepository
+    from astock.evidence.repository import EvidenceRepository
+    from astock.evidence.service import ClaimEvidenceService
+    from astock.schemas.evidence import (
+        ClaimStatus,
+        ClaimType,
+        EvidenceAttachment,
+        EvidenceGrade,
+        EvidenceRelation,
+        FactStatus,
+        ReviewerStatus,
+    )
+    from astock.schemas.institutional_research import (
+        EvidenceSufficiencyRequest,
+        ShareCapitalClaimRef,
+    )
+    from tests.unit import test_institutional_research as sample
+
+    day = sample.NOW.date()
+    instrument = f"XSHG:{sample.COMPANY}"
+    notice = f"capital-notice:{sample.COMPANY}:{status}:{unit}"
+    prefix = "已生效股本表" if status == "EFFECTIVE" else "假设如下"
+    page = f"{prefix}\n总股本{shares}股，全部为人民币普通股。"
+    sample._register_claim_with_evidence(
+        state, objects, claim_id=f"source:{notice}", evidence_id=notice,
+        source_id="capital-notice", source_text=page,
+    )
+    evidence_service = ClaimEvidenceService(
+        objects, state, DocumentPageRepository(state), DocumentRepository(state),
+        EvidenceRepository(state),
+    )
+    evidence = evidence_service.create_page_evidence(
+        page_id=f"page:{notice}", char_start=0, char_end=len(page),
+        evidence_grade=EvidenceGrade.PRIMARY_OFFICIAL, fact_status=FactStatus.DIRECT,
+        entity_ids=[sample.COMPANY],
+    )
+    line = dict(metric="shares", value=str(shares), unit=unit, period_end=day.isoformat(),
+                evidence_ids=[evidence.evidence_id])
+    claim = evidence_service.create_claim(
+        subject_id=sample.COMPANY, predicate="issued_ordinary_share_capital_by_class",
+        object_json={"issuance_status": status, "capital_scope": "ALL_ISSUED_SHARES",
+                     "applicable_through": day.isoformat(), "reconciliation": {
+                         "total": line, "components": {instrument: line},
+                         "eliminations": {**line, "value": "0"},
+                     }},
+        as_of=sample.NOW, claim_type=ClaimType.FACT, status=ClaimStatus.VALIDATED, confidence=1,
+        attachments=[EvidenceAttachment(evidence_id=evidence.evidence_id,
+                                        relation=EvidenceRelation.SUPPORT,
+                                        reviewer_status=ReviewerStatus.AUTO_VALIDATED)],
+    )
+    cid = claim.claim.claim_id
+    pack = sample._register_frozen_pack(
+        state, objects, claim_ids=[cid], evidence_ids=[evidence.evidence_id],
+    )
+    report = service.run_evidence_sufficiency(EvidenceSufficiencyRequest(
+        frozen_evidence_pack_artifact_id=pack, material_claim_ids=[cid],
+    ))
+    ref = ShareCapitalClaimRef(
+        claim_id=cid, sufficiency_artifact_id=f"EvidenceSufficiencyReport:{report.report_id}",
+    )
+    return ref
+
+
+@pytest.mark.parametrize("status", ["EFFECTIVE", "PROPOSED"])
+def test_reviewed_capital_announcement_is_independent_of_revenue_source(tmp_path, status):
+    from astock.research.price_pressure import _registered_share_capital
+    from tests.unit import test_institutional_research as sample
+
+    state, objects, service = sample._runtime(tmp_path)
+    day, instrument = sample.NOW.date(), f"XSHG:{sample.COMPANY}"
+    ref = _capital_announcement(state, objects, service, status, 200000)
+    verified = _registered_share_capital(
+        state, objects, ref, instrument, day, D(200000), sample.NOW)
+    assert bool(verified) == (status == "EFFECTIVE")
+    assert not _registered_share_capital(
+        state, objects, ref, instrument, day, D(100000), sample.NOW)
+    assert not _registered_share_capital(
+        state, objects, ref, "XSHG:600019", day, D(200000), sample.NOW)
+
+
+def test_frozen_issuer_roster_retains_loss_peer_and_preselects_ah_line(frozen_model):
+    from astock.investor_orchestration.full_research_assembly import FullResearchReceiptAssembler
+    from astock.investor_orchestration.store import InvestorOrchestrationStore
+    from astock.research.price_pressure import calculate_price_pressure
+    from astock.schemas.institutional_research import (
+        IndustryPeerBinding,
+        IndustryProfile,
+        PricePressureInputs,
+    )
+    from tests.integration.test_current_research_committee import _registered_price_case
+
+    state, objects, service, request, _, _, _, _ = frozen_model
+    evidence = ["evidence:completion"]
+    period_end = date(2025, 12, 31)
+    quote, _, _ = _registered_price_case(
+        state, objects, request.company_id, evidence, request.as_of,
+    )
+    dual, _, _ = _registered_price_case(state, objects, "600002", evidence, request.as_of)
+    loss, _, _ = _registered_price_case(state, objects, "600003", evidence, request.as_of)
+    comparisons = tuple(sorted((dual.source_artifact_id, loss.source_artifact_id)))
+    loss_peer = IndustryPeerBinding(
+        issuer_id="test-loss", instrument_ids=("XSHG:600003",), competition_basis="same buyers",
+        evidence_ids=evidence,
+    )
+    common = dict(
+        issuer_id="test-dual", competition_basis="same goods and buyers", evidence_ids=evidence,
+        valuation_instrument_id="XSHG:600002", multiple_fields=("pe_ttm",),
+        comparable_basis="CNY ordinary-share trailing earnings to the agreed period",
+        denominator_period_ends={"pe_ttm": period_end},
+    )
+    for lines in (("XSHG:600002", "XHKG:00002"), ("XHKG:00002", "XSHG:600002")):
+        peers = (IndustryPeerBinding.model_validate({**common, "instrument_ids": lines}), loss_peer)
+        draft = request.industry_profile.model_copy(update={"peer_bindings": peers})
+        bundle = service.finalize(request.model_copy(update={"industry_profile": draft}))
+        record = state.artifact_record(bundle.industry_profile_artifact_id)
+        profile = IndustryProfile.model_validate_json(objects.get_bytes(record["object_hash"]))
+        assembler = FullResearchReceiptAssembler(InvestorOrchestrationStore(state.path))
+        # Give this synthetic registration the same frozen clock as its mocked source.
+        industry = assembler._industry(profile).model_copy(update={"created_at": request.as_of})
+        assert industry.peer_set == ("test-dual", "test-loss")
+        ref = objects.put_json(industry.model_dump(mode="json"))
+        group_id = f"IndustryResearchOutcome:{ref.sha256}"
+        state.register_artifact(
+            artifact_id=group_id, artifact_type="IndustryResearchOutcome",
+            schema_version=industry.schema_version, object_hash=ref.sha256,
+            input_hashes=[record["object_hash"]],
+        )
+        inputs = PricePressureInputs(
+            instrument_id=f"XSHG:{request.company_id}", source_artifact_id=quote.source_artifact_id,
+            method="frozen per-share PE", assumption="hold target earnings constant",
+            evidence_ids=tuple(evidence),
+            comparison_scope="PEERS", multiple_field="pe_ttm", denominator_period_end=period_end,
+            peer_group_artifact_id=group_id, comparison_artifact_ids=comparisons,
+        )
+        # Equal share-level sample dates and a supplied financial period do not
+        # establish a reported EPS denominator on either side.
+        with pytest.raises(ValueError, match="fiscal denominator is unverified"):
+            calculate_price_pressure(state, objects, inputs, quote, request.as_of)
+
+
 def test_operating_reconciliation_requires_explicit_eliminations_and_same_scope():
     from astock.schemas.institutional_research import EvidenceBoundMetric, OperatingReconciliation
 

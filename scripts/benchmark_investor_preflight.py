@@ -425,6 +425,10 @@ def economic_digest(state: StateStore) -> dict[str, Any]:
             "SELECT name,sql FROM sqlite_master WHERE type='table' ORDER BY name"
         ).fetchall()
         for name, ddl in tables:
+            # Readable-document progress is derived metadata, like preflight receipts.
+            # Keep source events, commit identities and future inflow plans in this digest.
+            if name == "external_account_projection_watermark":
+                continue
             if name not in core and not name.startswith(("external_account", "paper_")):
                 continue
             quoted = '"' + name.replace('"', '""') + '"'

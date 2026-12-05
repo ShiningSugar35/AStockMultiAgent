@@ -66,7 +66,9 @@ class DecisionFreezeService:
     ) -> None:
         self.store = store
         self.state = StateStore(store.path)
-        self.objects = objects or ObjectStore(store.path.parent / "objects" / "sha256")
+        self.objects = (
+            objects or ObjectStore(store.path.parent / "objects" / "sha256")
+        ).bind_state(self.state)
 
     @staticmethod
     def _freeze_id(request_id: str) -> str:

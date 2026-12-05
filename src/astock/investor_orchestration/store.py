@@ -14,6 +14,7 @@ from typing import Any, TypeVar
 
 from pydantic import BaseModel
 
+from astock.core.object_lifecycle import guard_object_references
 from astock.investor_orchestration.models import (
     CapabilityCoverageReceipt,
     CapabilityExecutionPlan,
@@ -261,11 +262,18 @@ class InvestorOrchestrationStore:
         verb = "INSERT OR IGNORE" if ignore_conflict else "INSERT"
         placeholders = ",".join("?" for _ in columns)
         names = ",".join(f'"{column}"' for column in columns)
-        with self.connect() as connection:
+        with self.transaction() as connection:
+            references = [
+                json.loads(value) if column.endswith("_json") and isinstance(value, str) else value
+                for column, value in zip(columns, values, strict=True)
+            ]
+            guard_object_references(connection, referenced_values=references, consume=False)
             cursor = connection.execute(
                 f'{verb} INTO "{table}" ({names}) VALUES ({placeholders})',
                 tuple(values),
             )
+            if cursor.rowcount > 0:
+                guard_object_references(connection, referenced_values=references)
             return cursor.rowcount > 0
 
     def _load_model(
@@ -320,7 +328,10 @@ class InvestorOrchestrationStore:
         self,
         receipt: InvestorSessionPreflightReceipt,
     ) -> InvestorSessionPreflightReceipt:
-        with self.connect() as connection:
+        with self.transaction() as connection:
+            guard_object_references(
+                connection, referenced_values=receipt.model_dump(mode="json"), consume=False,
+            )
             cursor = connection.execute(
                 """
                 INSERT OR IGNORE INTO investor_request_receipts(
@@ -339,6 +350,9 @@ class InvestorOrchestrationStore:
                 ),
             )
             if cursor.rowcount > 0:
+                guard_object_references(
+                    connection, referenced_values=receipt.model_dump(mode="json"),
+                )
                 return receipt
             row = connection.execute(
                 "SELECT payload_json FROM investor_request_receipts WHERE request_id=?",
@@ -924,6 +938,7 @@ class InvestorOrchestrationStore:
         now = utc_now().isoformat()
         object_hash = content_hash(cursor)
         with self.transaction() as connection:
+            guard_object_references(connection, referenced_values=cursor)
             row = connection.execute(
                 "SELECT type,input_hash,status FROM job WHERE job_id=?",
                 (job_id,),

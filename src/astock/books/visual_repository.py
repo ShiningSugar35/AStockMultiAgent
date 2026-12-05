@@ -6,6 +6,7 @@ import sqlite3
 from collections.abc import Sequence
 
 from astock.core.hashing import canonical_json_bytes
+from astock.core.object_lifecycle import guard_object_references
 from astock.core.state import StateStore
 from astock.schemas import (
     BookLayoutAtom,
@@ -286,6 +287,10 @@ class BookVisualRepository:
                 ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (run.run_id, *values),
             )
+            guard_object_references(
+                connection, required_hashes=[run.run_object_sha256, run.raw_object_sha256],
+                referenced_values=values,
+            )
             return run
         existing = BookVisualRun.model_validate_json(row["run_json"])
         _validate_same_run(existing, run)
@@ -294,6 +299,10 @@ class BookVisualRepository:
         if run.stage is existing.stage and existing != run:
             raise ValueError(f"book visual run stage collision: {run.run_id}")
         if run.stage is existing.stage:
+            guard_object_references(
+                connection, required_hashes=[run.run_object_sha256, run.raw_object_sha256],
+                referenced_values=values,
+            )
             return existing
         connection.execute(
             "UPDATE book_visual_run SET stage=?,image_page_count=?,"
@@ -312,6 +321,10 @@ class BookVisualRepository:
                 run.finished_at.isoformat() if run.finished_at else None,
                 run.run_id,
             ),
+        )
+        guard_object_references(
+            connection, required_hashes=[run.run_object_sha256, run.raw_object_sha256],
+            referenced_values=values,
         )
         return run
 
@@ -672,6 +685,10 @@ def _insert_exact(
     columns: tuple[str, ...],
     values: tuple[object, ...],
 ) -> None:
+    required = [
+        value for column, value in zip(columns, values, strict=True)
+        if column.endswith("_object_hash") and isinstance(value, str)
+    ]
     row = connection.execute(
         f"SELECT {json_column} FROM {table} WHERE {key}=?",
         (identifier,),
@@ -679,11 +696,18 @@ def _insert_exact(
     if row is not None:
         if str(row[json_column]) != encoded:
             raise ValueError(f"{table} identity collision: {identifier}")
+        guard_object_references(
+            connection, required_hashes=required, referenced_values=values,
+        )
         return
     placeholders = ",".join("?" for _ in columns)
     connection.execute(
         f"INSERT INTO {table}({','.join(columns)}) VALUES({placeholders})",
         values,
+    )
+
+    guard_object_references(
+        connection, required_hashes=required, referenced_values=values,
     )
 
 

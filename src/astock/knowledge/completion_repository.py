@@ -7,6 +7,7 @@ from contextlib import closing
 from typing import Any
 
 from astock.core.hashing import canonical_json_bytes
+from astock.core.object_lifecycle import guard_object_references
 from astock.core.state import StateStore, utc_now_text
 from astock.schemas.knowledge_completion import (
     DirectKnowledgeSkillReviewDecision,
@@ -34,6 +35,9 @@ class KnowledgeCompletionRepository:
         object_hash: str,
         input_hashes: Sequence[str],
     ) -> None:
+        guard_object_references(
+            connection, required_hashes=[object_hash], referenced_values=input_hashes,
+        )
         serialized = _json(sorted(set(input_hashes)))
         existing = connection.execute(
             "SELECT type,schema_version,object_hash,input_hashes_json "

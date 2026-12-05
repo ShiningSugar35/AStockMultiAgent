@@ -48,7 +48,7 @@ class PdfParseService:
             raise ValueError("text_threshold must be non-negative")
         if ocr_dpi < 100 or ocr_dpi > 400:
             raise ValueError("ocr_dpi must be between 100 and 400")
-        self.object_store = object_store
+        self.object_store = object_store.bind_state(state)
         self.state = state
         self.repository = repository
         self._ocr_engine = ocr_engine

@@ -146,7 +146,7 @@ class _NativeReportView:
 
 class FinancialPdfCertifier:
     def __init__(self, state: StateStore, objects: ObjectStore) -> None:
-        self.objects = objects
+        self.objects = objects.bind_state(state)
         self._sparse_cells: dict[tuple[str, int], list[list[str | None]]] = {}
         self.pages = DocumentPageRepository(state)
         self.evidence = ClaimEvidenceService(

@@ -100,6 +100,102 @@ def test_frozen_input_replay_is_stable_and_has_no_economic_writes(context) -> No
     assert state.integrity_check() == "ok"
 
 
+def test_corrected_request_preserves_original_and_replays_publication(context) -> None:
+    from astock.investor_orchestration.utils import content_hash
+
+    store, state, original, artifact_id, _ = context
+    service = InvestorOrchestrationService(store)
+    original = original.model_copy(update={"conversation_id": "correction-case"})
+    first = service.execute_current_registered(original, artifacts={"PAPER": (artifact_id,)})
+    prior = state.artifact_record(f"InvestorRequestEnvelope:{content_hash(original.request_id)}")
+    assert prior is not None
+    corrected = InvestorRequestEnvelope.model_validate({
+        **original.model_dump(), "request_id": "corrected-cash-view",
+        "idempotency_key": "corrected-cash",
+        "raw_text": "再确认该模拟账户的可用资金。", "supersedes_request_id": original.request_id,
+        "supersedes_request_hash": prior["object_hash"],
+    })
+    second = service.execute_current_registered(corrected, artifacts={"PAPER": (artifact_id,)})
+    assert first.coverage.receipt_id != second.coverage.receipt_id
+    restarted = InvestorOrchestrationService(InvestorOrchestrationStore(store.path))
+    assert restarted.execute_current_registered(
+        corrected, artifacts={"PAPER": (artifact_id,)},
+    ) == second
+    receipt_id = first.coverage.receipt_id
+    assert restarted.publish_verified(coverage_receipt_id=receipt_id) == service.publish_verified(
+        coverage_receipt_id=receipt_id,
+    )
+    original_key = f"InvestorRequestEnvelope:{content_hash(original.request_id)}"
+    assert state.artifact_record(original_key) == prior
+    assert first.coverage.coverage_complete and second.coverage.coverage_complete
+    assert first.coverage.registered_input_bindings == second.coverage.registered_input_bindings
+    # Correcting the semantic task invalidates its paper-only coverage and execution plan.
+    allocation = InvestorRequestEnvelope.model_validate({
+        **corrected.model_dump(), "request_id": "corrected-allocation",
+        "idempotency_key": "allocation",
+        "normalized_intent": RequestIntent.RESEARCH,
+        "raw_text": "更正，给这个账户推荐三只股票并配置组合",
+    })
+    assert allocation.normalized_intent is RequestIntent.FULL_RESEARCH_RECOMMENDATION
+    with pytest.raises(ValueError, match="prohibited|not selected"):
+        service.execute_registered_inputs(allocation, {"PAPER": (artifact_id,)})
+    _, new_plan, updated = service.execute_registered_inputs(allocation, {})
+    assert not updated.coverage_complete
+    assert new_plan.plan_id != second.coverage.plan_id
+    assert updated.request_fingerprint != second.coverage.request_fingerprint
+    assert "PAPER" not in (updated.registered_input_bindings or {})
+    for change in (
+        {"conversation_id": "another-conversation"}, {"supersedes_request_hash": "0" * 64},
+    ):
+        invalid = corrected.model_copy(update={
+            **change, "request_id": f"invalid-{next(iter(change))}",
+        })
+        with pytest.raises(ValueError, match="correction"):
+            service.execute_current_registered(invalid, artifacts={"PAPER": (artifact_id,)})
+
+
+def test_principal_correction_recalculates_buy_unit_and_preserves_account_nav(context) -> None:
+    from astock.investor_orchestration.full_research import FullResearchRecommendationService
+    from astock.investor_orchestration.utils import content_hash
+    from astock.schemas.research_seeds import ResearchSeedOrigin
+    from tests.unit.test_candidate_promotion import _seed
+
+    store, state, base, nav_id, _ = context
+    facade = InvestorOrchestrationService(store)
+    producer = FullResearchRecommendationService(store)
+    nav_before = state.artifact_record(nav_id)
+    assert nav_before is not None
+    seed = _seed("600099", origins=[ResearchSeedOrigin.MARKET]).model_copy(
+        update={"current_price": 1000.0},
+    )
+    # Same reference security and trading rule. A 100-share lot costs over RMB100,000.
+    original = InvestorRequestEnvelope.model_validate({
+        **base.model_dump(), "normalized_intent": RequestIntent.RESEARCH,
+        "request_id": "budget-original", "idempotency_key": "budget-original",
+        "conversation_id": "budget-correction", "raw_text": "本金8万，请推荐股票。",
+    })
+    _, _, previous = facade.execute_registered_inputs(original, {})
+    source = state.artifact_record(f"InvestorRequestEnvelope:{content_hash(original.request_id)}")
+    assert source is not None
+    corrected = InvestorRequestEnvelope.model_validate({
+        **original.model_dump(), "request_id": "budget-corrected", "idempotency_key": "budget-new",
+        "raw_text": "本金更正为20万元，请推荐股票。", "supersedes_request_id": original.request_id,
+        "supersedes_request_hash": source["object_hash"],
+        "metadata": {"portfolio_assumptions": {"capital_rmb": 200000}},
+    })
+    _, _, current = facade.execute_registered_inputs(corrected, {})
+    old_contract = producer.request_contract(original)
+    new_contract = producer.request_contract(corrected)
+    assert old_contract.portfolio_assumptions.capital_rmb == 80000
+    assert new_contract.portfolio_assumptions.capital_rmb == 200000
+    assert producer.priced_seed_affordability(old_contract, [seed]) == {seed.seed_id: False}
+    assert producer.priced_seed_affordability(new_contract, [seed]) == {seed.seed_id: True}
+    assert current.request_fingerprint != previous.request_fingerprint
+    assert not current.coverage_complete
+    assert producer.request_contract(original) == old_contract
+    assert state.artifact_record(nav_id) == nav_before
+
+
 def test_current_freeze_cannot_authorize_economic_writes(context) -> None:
     store, _, request, artifact_id, _ = context
     service = InvestorOrchestrationService(store)

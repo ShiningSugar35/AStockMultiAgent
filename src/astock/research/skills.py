@@ -68,7 +68,7 @@ class ResearchSkillService:
         resource_policy: SpecialistResourcePolicy | None = None,
     ) -> None:
         self.state = state
-        self.object_store = object_store
+        self.object_store = object_store.bind_state(state)
         self.configured_registry = registry
         self.repository = ResearchRepository(state, object_store)
         self.evidence_repository = EvidenceRepository(state)

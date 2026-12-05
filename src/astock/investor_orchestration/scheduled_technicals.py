@@ -140,7 +140,7 @@ def recent_source_reports(
     if holdings == {}:
         return
     state = StateStore(store.path)
-    objects = ObjectStore(store.path.parent / "objects/sha256")
+    objects = ObjectStore(store.path.parent / "objects/sha256", state=state)
     where = "AND binding_id=?" if binding_id is not None else ""
     params = [as_of.isoformat()]
     if holdings:

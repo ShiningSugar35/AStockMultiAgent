@@ -218,7 +218,7 @@ class DiscoveryRuntimeService:
     ) -> None:
         self.project_root = project_root
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
         self.evidence = EvidenceRepository(state)
         self.claims = ClaimEvidenceService(
             objects,
@@ -761,7 +761,7 @@ class VerifiedDiscoverySeedRepository:
 class VerifiedDiscoverySeedService:
     def __init__(self, state: StateStore, objects: ObjectStore) -> None:
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
         self.repository = VerifiedDiscoverySeedRepository(state, objects)
 
     def publish(

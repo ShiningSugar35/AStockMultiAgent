@@ -51,7 +51,7 @@ class ExternalCapabilityService:
     ) -> None:
         self.project_root = project_root.resolve()
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
         self.registry = registry or load_external_capability_registry(
             self.project_root / "configs" / "external_capabilities.yaml"
         )

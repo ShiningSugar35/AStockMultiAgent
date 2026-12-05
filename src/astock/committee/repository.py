@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC
 
+from astock.core.object_lifecycle import guard_object_references
 from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore
 from astock.schemas import (
@@ -20,7 +21,7 @@ from astock.schemas import (
 class CommitteeRepository:
     def __init__(self, state: StateStore, object_store: ObjectStore) -> None:
         self.state = state
-        self.object_store = object_store
+        self.object_store = object_store.bind_state(state)
 
     def rule_summary(self, rules_version: str) -> dict[str, object] | None:
         return self._one(
@@ -52,6 +53,10 @@ class CommitteeRepository:
             if row is not None:
                 if str(row["config_hash"]) != config_hash:
                     raise ValueError("committee rules changed without a version bump")
+                guard_object_references(
+                    connection, required_hashes=[str(row["object_hash"])],
+                    referenced_values=dict(row),
+                )
                 return CommitteeRuleConfig.model_validate_json(
                     self.object_store.get_bytes(str(row["object_hash"]))
                 )
@@ -68,6 +73,10 @@ class CommitteeRepository:
                     config_hash,
                     rules.created_at.astimezone(UTC).isoformat(),
                 ),
+            )
+            guard_object_references(
+                connection, required_hashes=[object_hash],
+                referenced_values=[config_hash],
             )
         return rules
 
@@ -111,6 +120,10 @@ class CommitteeRepository:
             if row is not None:
                 if str(row["request_hash"]) != assessment.request_sha256:
                     raise ValueError(f"committee assessment collision: {assessment.assessment_id}")
+                guard_object_references(
+                    connection, required_hashes=[str(row["object_hash"])],
+                    referenced_values=dict(row),
+                )
                 return CommitteeAssessmentSnapshot.model_validate_json(
                     self.object_store.get_bytes(str(row["object_hash"]))
                 )
@@ -128,6 +141,10 @@ class CommitteeRepository:
                     assessment.request_sha256,
                     assessment.created_at.astimezone(UTC).isoformat(),
                 ),
+            )
+            guard_object_references(
+                connection, required_hashes=[object_hash],
+                referenced_values=[assessment.request_sha256],
             )
         return assessment
 
@@ -162,6 +179,10 @@ class CommitteeRepository:
             if row is not None:
                 if str(row["input_hash"]) != pack.input_sha256:
                     raise ValueError(f"counter-case collision: {pack.counter_case_id}")
+                guard_object_references(
+                    connection, required_hashes=[str(row["object_hash"])],
+                    referenced_values=dict(row),
+                )
                 return CounterCasePack.model_validate_json(
                     self.object_store.get_bytes(str(row["object_hash"]))
                 )
@@ -181,6 +202,9 @@ class CommitteeRepository:
                     pack.input_sha256,
                     pack.created_at.astimezone(UTC).isoformat(),
                 ),
+            )
+            guard_object_references(
+                connection, required_hashes=[object_hash], referenced_values=[pack.input_sha256],
             )
         return pack
 
@@ -216,6 +240,10 @@ class CommitteeRepository:
             if row is not None:
                 if str(row["bundle_hash"]) != bundle.bundle_sha256:
                     raise ValueError(f"committee bundle collision: {bundle.bundle_id}")
+                guard_object_references(
+                    connection, required_hashes=[str(row["object_hash"])],
+                    referenced_values=dict(row),
+                )
                 return CommitteeInputBundle.model_validate_json(
                     self.object_store.get_bytes(str(row["object_hash"]))
                 )
@@ -253,6 +281,13 @@ class CommitteeRepository:
                         bundle.created_at.astimezone(UTC).isoformat(),
                     ),
                 )
+            guard_object_references(
+                connection,
+                required_hashes=[
+                    object_hash, *(ref.object_sha256 for ref in bundle.artifact_references)
+                ],
+                referenced_values=[bundle.bundle_sha256],
+            )
         return bundle
 
     def bundle_inputs(self, bundle_id: str) -> list[dict[str, object]]:
@@ -305,6 +340,10 @@ class CommitteeRepository:
             if row is not None:
                 if str(row["decision_hash"]) != decision.decision_sha256:
                     raise ValueError(f"committee decision collision: {decision.decision_id}")
+                guard_object_references(
+                    connection, required_hashes=[str(row["object_hash"])],
+                    referenced_values=dict(row),
+                )
                 return DecisionPack.model_validate_json(
                     self.object_store.get_bytes(str(row["object_hash"]))
                 )
@@ -329,6 +368,10 @@ class CommitteeRepository:
                     decision.decision_sha256,
                     decision.created_at.astimezone(UTC).isoformat(),
                 ),
+            )
+            guard_object_references(
+                connection, required_hashes=[object_hash],
+                referenced_values=[decision.decision_sha256],
             )
         return decision
 
@@ -374,6 +417,10 @@ class CommitteeRepository:
             if row is not None:
                 if str(row["input_hash"]) != input_hash:
                     raise ValueError(f"trade protocol collision: {protocol.protocol_id}")
+                guard_object_references(
+                    connection, required_hashes=[str(row["object_hash"])],
+                    referenced_values=dict(row),
+                )
                 return TradeProtocol.model_validate_json(
                     self.object_store.get_bytes(str(row["object_hash"]))
                 )
@@ -400,6 +447,10 @@ class CommitteeRepository:
                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)"
             )
             connection.execute(sql, params)
+            guard_object_references(
+                connection, required_hashes=[object_hash],
+                referenced_values=[input_hash],
+            )
         return protocol
 
     def task_summary(self, task_id: str) -> dict[str, object] | None:
@@ -445,6 +496,10 @@ class CommitteeRepository:
             if row is not None:
                 if str(row["input_hash"]) != input_hash:
                     raise ValueError(f"committee investigation task collision: {task.task_id}")
+                guard_object_references(
+                    connection, required_hashes=[str(row["object_hash"])],
+                    referenced_values=dict(row),
+                )
                 return CommitteeInvestigationTask.model_validate_json(
                     self.object_store.get_bytes(str(row["object_hash"]))
                 )
@@ -465,6 +520,14 @@ class CommitteeRepository:
                     input_hash,
                     task.created_at.astimezone(UTC).isoformat(),
                 ),
+            )
+            guard_object_references(
+                connection,
+                required_hashes=[
+                    object_hash,
+                    *([task.resolution_object_sha256] if task.resolution_object_sha256 else []),
+                ],
+                referenced_values=[input_hash],
             )
         return task
 
@@ -497,6 +560,7 @@ class CommitteeRepository:
                     "resolution_artifact_id=?,resolution_object_hash=? WHERE task_id=?",
                     (resolution_artifact_id, resolution_object_hash, task_id),
                 )
+            guard_object_references(connection, required_hashes=[resolution_object_hash])
         resolved = self.task_summary(task_id)
         assert resolved is not None
         return resolved

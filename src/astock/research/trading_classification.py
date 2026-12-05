@@ -83,7 +83,7 @@ class TradingClassificationService:
         trading_rules: PaperTradingRuleBook | None = None,
     ) -> None:
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
         self.reference = reference
         self.trading_rules = trading_rules
 

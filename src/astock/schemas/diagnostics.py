@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Hashable, Sequence
+from datetime import date
 from decimal import Decimal
 from enum import StrEnum
 from typing import Annotated, Literal
@@ -183,7 +184,18 @@ class GrowthProbabilityDiagnosticRequest(_DiagnosticRequestBase):
         return self
 
 
+class RegisteredGrowthComparison(AStockModel):
+    valuation_artifact_id: str = Field(min_length=1)
+    valuation_object_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    driver_node_id: str = Field(min_length=1)
+    period_end: date
+    growth_measure: Literal["REVENUE_GROWTH_YOY", "NET_INCOME_GROWTH_YOY", "DILUTED_EPS_GROWTH_YOY"]
+
+
 class GrowthValuationDiagnosticRequest(_DiagnosticRequestBase):
+    registered_comparison: RegisteredGrowthComparison | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     skill_id: Literal["GrowthValuationLens"] = "GrowthValuationLens"
     skill_version: Literal["growth-valuation-v1"] = "growth-valuation-v1"
     market_implied_growth_rate: Decimal = Field(ge=-1, le=10)

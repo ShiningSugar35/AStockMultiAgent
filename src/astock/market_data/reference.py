@@ -143,7 +143,7 @@ class MarketReferenceService:
         fixture_root: Path,
     ) -> None:
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
         self.parquet = parquet
         self.fixture_root = fixture_root.resolve()
         self.project_root = resolve_project_root(module_file=Path(__file__))

@@ -275,7 +275,7 @@ def position_trade_history(
                         action,
                         event.price_cny,
                         event.price_cny * event.quantity if event.price_cny is not None else None,
-                        None,
+                        event.trade_fee_cny,
                         event.note,
                     )
                 )

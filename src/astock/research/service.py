@@ -51,7 +51,7 @@ class ResearchCoreService:
         config: ResearchCoreConfig,
     ) -> None:
         self.state = state
-        self.object_store = object_store
+        self.object_store = object_store.bind_state(state)
         self.config = config
         self.evidence_repository = EvidenceRepository(state)
         self.repository = ResearchRepository(state, object_store)

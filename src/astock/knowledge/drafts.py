@@ -96,7 +96,7 @@ class KnowledgeDraftService:
         required_classification_rule_version: str | None = None,
     ) -> None:
         self.state = state
-        self.object_store = object_store
+        self.object_store = object_store.bind_state(state)
         self.required_classification_rule_version = required_classification_rule_version
         self.distillation_repository = DistillationRepository(state)
         self.repository = KnowledgeDraftRepository(state)

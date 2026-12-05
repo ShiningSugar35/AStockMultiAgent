@@ -25,6 +25,15 @@ class DeclaredTradeValidationStatus(StrEnum):
 class UserDeclaredTradeCapture(AStockModel):
     schema_version: str = "user-declared-trade-capture-v1"
     raw_statement: str = Field(min_length=1)
+    account_id: str | None = Field(default=None, min_length=1, exclude_if=lambda v: v is None)
+    declaration_id: str | None = Field(default=None, min_length=1, exclude_if=lambda v: v is None)
+    net_cash_cny: Decimal | None = Field(default=None, gt=0, exclude_if=lambda v: v is None)
+    trade_fee_cny: Decimal | None = Field(default=None, ge=0, exclude_if=lambda v: v is None)
+    withdrawable_at: AwareDatetime | None = Field(default=None, exclude_if=lambda v: v is None)
+    occurred_at_precision: Literal["EXACT", "DATE_ONLY", "MONTH_ONLY", "UNKNOWN"] = Field(
+        default="EXACT", exclude_if=lambda value: value == "EXACT",
+    )
+    declared_amount_cny: Decimal | None = Field(default=None, gt=0, exclude_if=lambda v: v is None)
     declared_at: AwareDatetime
     market: Market | None = None
     symbol: str | None = Field(default=None, pattern=r"^\d{6}$")
@@ -938,6 +947,16 @@ class PortfolioTransitionRequest(AStockModel):
     implementation_account_id: str | None = Field(default=None, min_length=1)
     implementation_lane: Literal["ACTUAL", "PAPER"] | None = None
     compare_milp: bool = False
+    shadow_budget_artifact_id: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    shadow_budget_object_hash: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda v: v is None,
+    )
+    transaction_cost_penalty: float = Field(
+        default=1, ge=0, allow_inf_nan=False, exclude_if=lambda v: v == 1,
+    )
+    minimum_objective_improvement: float = Field(
+        default=0, ge=0, allow_inf_nan=False, exclude_if=lambda v: v == 0,
+    )
     implementation_costs: list[PortfolioImplementationCostInput] = Field(default_factory=list)
     trading_rules: list[InstrumentTradingUnitRule] = Field(default_factory=list)
     supplemental_assets: list[SupplementalPortfolioAsset] = Field(default_factory=list)
@@ -949,6 +968,10 @@ class PortfolioTransitionRequest(AStockModel):
             raise ValueError("implementation assessment requires both account and lane")
         if any(value < 0 for value in self.current_quantities.values()):
             raise ValueError("current quantities cannot be negative")
+        if (self.shadow_budget_artifact_id is None) != (self.shadow_budget_object_hash is None):
+            raise ValueError("shadow budget requires an artifact ID and frozen hash")
+        if self.shadow_budget_artifact_id and self.portfolio_nav_fen is None:
+            raise ValueError("shadow transition requires an explicit frozen NAV")
         instrument_ids = [item.instrument_id for item in self.trading_rules]
         if len(instrument_ids) != len(set(instrument_ids)):
             raise ValueError("transition trading rules must be unique by instrument")
@@ -972,9 +995,19 @@ class DiscreteSolverComparison(AStockModel):
 class PortfolioImplementationAssessment(AStockModel):
     """Read-only output after existing bands/lots; never an execution authorization."""
     schema_version: str = "portfolio-implementation-assessment-v1"
-    status: Literal["RESEARCH_PROJECTED", "UNQUALIFIED", "INFEASIBLE", "STALE_CONTEXT"]
+    status: Literal[
+        "RESEARCH_PROJECTED", "PARTIAL_RISK_REDUCTION", "UNQUALIFIED", "INFEASIBLE", "STALE_CONTEXT"
+    ]
+    residual_risk_cny: dict[str, Decimal] = Field(default_factory=dict, exclude_if=lambda v: not v)
+    review_triggers: list[str] = Field(default_factory=list, exclude_if=lambda v: not v)
     projected_weights: dict[str, float] = Field(default_factory=dict)
     projected_quantities: dict[str, int] = Field(default_factory=dict)
+    delta_quantities: dict[str, int] = Field(default_factory=dict)
+    post_trade_nav_fen: int | None = Field(default=None, ge=0)
+    post_trade_weights: dict[str, float] = Field(default_factory=dict)
+    implementation_cost_fen: int | None = Field(default=None, ge=0)
+    no_trade_objective: float | None = Field(default=None, ge=0)
+    selected_objective: float | None = Field(default=None, ge=0)
     reason_codes: list[str] = Field(default_factory=list)
     context_fingerprint: str | None = None
     account_revision: str | None = None

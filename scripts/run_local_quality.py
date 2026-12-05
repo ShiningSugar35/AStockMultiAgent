@@ -24,6 +24,7 @@ from astock.research.process_worker import (
     WorkerCancelledError,
     WorkerDeadlineError,
 )
+from astock.settings import project_cache_root, project_run_root
 from astock.storage_retention import path_has_redirect, process_identity
 
 if __package__:
@@ -164,6 +165,7 @@ def _execute_command(
 
 
 def _environment(temporary: Path) -> dict[str, str]:
+    cache = project_cache_root(ROOT) / "quality" / temporary.name.removeprefix("quality-")
     environment = os.environ.copy()
     environment.update(
         {
@@ -171,15 +173,15 @@ def _environment(temporary: Path) -> dict[str, str]:
             "TMP": str(temporary),
             "TMPDIR": str(temporary),
             "MPLCONFIGDIR": str(temporary / "matplotlib"),
-            "UV_CACHE_DIR": str(ROOT / ".ai-bridge" / "quality-cache" / "uv"),
-            "XDG_CACHE_HOME": str(ROOT / ".ai-bridge" / "quality-cache"),
-            "NPM_CONFIG_CACHE": str(ROOT / ".ai-bridge" / "quality-cache" / "npm"),
+            "UV_CACHE_DIR": str(cache / "uv"),
+            "XDG_CACHE_HOME": str(cache),
+            "NPM_CONFIG_CACHE": str(cache / "npm"),
             "HYPOTHESIS_STORAGE_DIRECTORY": str(
-                ROOT / ".ai-bridge" / "quality-cache" / "hypothesis"
+                cache / "hypothesis"
             ),
             "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ.get("PATH", ""),
-            "RUFF_CACHE_DIR": str(ROOT / ".ai-bridge" / "quality-cache" / "ruff"),
-            "PYRIGHT_PYTHON_CACHE_DIR": str(ROOT / ".ai-bridge" / "quality-cache" / "pyright"),
+            "RUFF_CACHE_DIR": str(cache / "ruff"),
+            "PYRIGHT_PYTHON_CACHE_DIR": str(cache / "pyright"),
             "PYTHONDONTWRITEBYTECODE": "1",
             "PYTHONIOENCODING": "utf-8",
             # Bound numerical pools inside quality commands and their descendants.
@@ -207,13 +209,13 @@ def _environment(temporary: Path) -> dict[str, str]:
     return environment
 
 
-def _import_linter_arguments(arguments: list[str]) -> list[str]:
-    """Keep the default import cache in the existing quality-cache directory."""
+def _import_linter_arguments(arguments: list[str], *, run_id: str) -> list[str]:
+    """Keep the import cache inside this run\'s owned, rebuildable namespace."""
     if "--no-cache" in arguments or any(
         arg == "--cache-dir" or arg.startswith("--cache-dir=") for arg in arguments
     ):
         return arguments
-    cache = ROOT / ".ai-bridge" / "quality-cache" / "import-linter"
+    cache = project_cache_root(ROOT) / "quality" / run_id / "import-linter"
     if path_has_redirect(ROOT, cache) or not cache.resolve().is_relative_to(ROOT.resolve()):
         raise ValueError("quality cache paths must remain project-local without redirects")
     return ["--cache-dir", str(cache), *arguments]
@@ -366,16 +368,18 @@ def run_quality(
                      "--repair-proposal", str(path)]
 
     type_interpreter = _type_interpreter(tool, type_environment)
-    if tool == "imports":
-        arguments = _import_linter_arguments(arguments)
     run_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
+    if tool == "imports":
+        arguments = _import_linter_arguments(arguments, run_id=run_id)
     directory = ROOT / ".ai-bridge" / "quality-runs" / run_id
-    temporary = ROOT / ".scratchpad" / f"quality-{run_id}"
-    for path in (directory, temporary):
+    temporary = project_run_root(ROOT) / f"quality-{run_id}"
+    cache = project_cache_root(ROOT) / "quality" / run_id
+    for path in (directory, temporary, cache):
         if path_has_redirect(ROOT, path) or not path.resolve().is_relative_to(ROOT.resolve()):
             raise ValueError("quality outputs must remain inside the project without redirects")
     directory.mkdir(parents=True, exist_ok=False)
     temporary.mkdir(parents=True, exist_ok=False)
+    cache.mkdir(parents=True, exist_ok=False)
     command = _quality_command(tool, arguments, temporary, directory, type_interpreter)
     started_at = datetime.now(UTC)
     started = time.perf_counter()
@@ -389,6 +393,7 @@ def run_quality(
         "timeout_seconds": timeout_seconds,
         "status": "RUNNING",
         "scratch_dir": str(temporary),
+        "cache_dir": str(cache),
         "project_root": str(ROOT.resolve()),
     }
     result: dict[str, Any] = {
@@ -408,6 +413,8 @@ def run_quality(
         "source_hash_after": None,
         "source_tree_stable": False,
         "evidence_directory": str(directory.relative_to(ROOT)),
+        "scratch_directory": str(temporary.relative_to(ROOT)),
+        "cache_directory": str(cache.relative_to(ROOT)),
     }
     worker: KillableResearchWorker | None = None
     output_path = directory / "output.log"
@@ -419,6 +426,7 @@ def run_quality(
     try:
         owner["owner_create_time"] = process_identity(os.getpid()).creation_time
         _write_json(temporary / "owner.json", owner)
+        _write_json(cache / "owner.json", owner)
         _write_json(directory / "owner.json", owner)
         layout_policy = load_layout_policy(ROOT)
         layout_before = inventory_layout(ROOT, layout_policy)
@@ -534,7 +542,9 @@ def run_quality(
             returncode=result["returncode"],
             owned_worker_reaped=cleanup_confirmed,
         )
-        for owner_path in (directory / "owner.json", temporary / "owner.json"):
+        for owner_path in (
+            directory / "owner.json", temporary / "owner.json", cache / "owner.json",
+        ):
             if not owner_path.parent.exists():
                 continue
             try:
@@ -546,15 +556,16 @@ def run_quality(
                     failure_reason="OWNER_RECEIPT_ERROR",
                     error_type=type(exc).__name__,
                 )
-        result["temporary_cleanup"] = "RETAINED_TERMINATION_UNCONFIRMED"
-        if cleanup_confirmed and not temporary.exists():
-            result["temporary_cleanup"] = "ALREADY_REMOVED"
-        elif cleanup_confirmed and not path_has_redirect(ROOT, temporary):
-            try:
-                shutil.rmtree(temporary)
-                result["temporary_cleanup"] = "REMOVED"
-            except OSError as exc:
-                result["temporary_cleanup"] = f"DEFERRED:{type(exc).__name__}"
+        for target, key in ((temporary, "temporary_cleanup"), (cache, "cache_cleanup")):
+            result[key] = "RETAINED_TERMINATION_UNCONFIRMED"
+            if cleanup_confirmed and not target.exists():
+                result[key] = "ALREADY_REMOVED"
+            elif cleanup_confirmed and not path_has_redirect(ROOT, target):
+                try:
+                    shutil.rmtree(target)
+                    result[key] = "REMOVED"
+                except OSError as exc:
+                    result[key] = f"DEFERRED:{type(exc).__name__}"
         _write_json(directory / "result.json", result)
     # Complete logs are bounded and retained. The transport gets only a bounded
     # tail, including normal pytest/Ruff summaries; unbroken lines cannot grow RAM.

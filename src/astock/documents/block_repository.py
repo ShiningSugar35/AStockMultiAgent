@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from astock.core.hashing import canonical_json_bytes, content_hash
+from astock.core.object_lifecycle import guard_object_references
 from astock.core.state import StateStore, utc_now_text
 from astock.schemas import DocumentBlock
 
@@ -37,6 +38,13 @@ class DocumentBlockRepository:
             for block in blocks:
                 block_json = canonical_json_bytes(block.model_dump(mode="json")).decode("utf-8")
                 manifest_hash = content_hash(block)
+                guard_object_references(
+                    connection,
+                    required_hashes=[
+                        h for h in (block.text_object_sha256, block.metadata_object_sha256) if h
+                    ],
+                    referenced_values=block_json,
+                )
                 existing = connection.execute(
                     "SELECT block_manifest_hash FROM document_block WHERE snapshot_id=? "
                     "AND block_index=? AND parser_version=?",

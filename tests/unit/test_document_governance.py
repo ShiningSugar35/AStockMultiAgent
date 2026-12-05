@@ -67,7 +67,9 @@ def test_current_plan_contains_no_completed_work_packages() -> None:
         status = re.search(r"^> 状态：([^｜\n]+)", body, re.MULTILINE)
         assert status is not None
         assert status[1] in {"PLANNED", "IN_PROGRESS", "BLOCKED", "REVIEW"}
-    if not sections:
+    if sections:
+        assert "NO OPEN DEVELOPMENT WORK PACKAGES" not in plan
+    else:
         assert "无未完成开发任务" in plan or "NO OPEN DEVELOPMENT WORK PACKAGES" in plan
         assert "REWORK_REQUIRED" not in plan
     assert "不造样本" in plan or "不得伪造" in plan

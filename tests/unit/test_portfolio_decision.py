@@ -219,6 +219,57 @@ def _register_official_capture(
     return ref.sha256
 
 
+def test_resolved_account_statement_requires_explicit_brokerage_funding(tmp_path: Path) -> None:
+    from astock.investor_orchestration.models import InvestorRequestEnvelope
+
+    service = _service(tmp_path)
+    repository = service.external_accounts
+    repository.create_account(account_id="actual-1", display_name="fixture", created_at=AS_OF)
+    request = InvestorRequestEnvelope.model_validate({
+        "request_id": "pay-1", "question_time": AS_OF, "user_timezone": "Asia/Shanghai",
+        "raw_text": "今天工资到账5000元", "normalized_intent": "ACCOUNT_FACT_WRITE",
+        "side_effect": "EA_WRITE", "idempotency_key": "account-pay-1", "account_id": "actual-1",
+    })
+    assert service.record_account_statement(request)["status"] == "NEEDS_INFO"
+    assert repository.projection("actual-1", as_of=AS_OF).cash_cny is None
+    confirmed = request.model_copy(update={"raw_text": "今天已转入证券账户5000元"})
+    assert service.record_account_statement(confirmed)["status"] == "RECORDED"
+    assert service.record_account_statement(confirmed)["status"] == "DUPLICATE"
+    assert repository.projection("actual-1", as_of=AS_OF).cash_cny == Decimal("5000")
+
+
+def test_monthly_plan_and_research_use_separate_account_and_read_paths(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+
+    from astock.investor_orchestration.models import InvestorRequestEnvelope
+    from astock.investor_orchestration.service import InvestorOrchestrationService
+
+    service = _service(tmp_path)
+    service.external_accounts.create_account(
+        account_id="alpha", display_name="fixture", created_at=AS_OF
+    )
+    request = InvestorRequestEnvelope.model_validate({
+        "request_id": "salary-plan", "question_time": AS_OF, "user_timezone": "Asia/Shanghai",
+        "raw_text": "从2026-10-08起每月计划向证券账户转入5000元；应该如何配置？",
+        "normalized_intent": "ACCOUNT_FACT_WRITE", "side_effect": "EA_WRITE",
+        "idempotency_key": "salary-plan", "account_id": "alpha",
+    })
+    routed = []
+
+    def record_research(self, child, *, artifacts):
+        routed.append(child)
+        return SimpleNamespace(coverage=SimpleNamespace(receipt_id="fixture-coverage"))
+
+    monkeypatch.setattr(InvestorOrchestrationService, "execute_current_registered", record_research)
+    result = service.process_account_request(request)
+    assert result["status"] == "PLAN_RECORDED"
+    assert result["research_coverage_receipt_id"] == "fixture-coverage"
+    assert routed[0].parent_request_id == request.request_id
+    assert routed[0].side_effect.value == "READ" and routed[0].raw_text == "应该如何配置？"
+    assert service.external_accounts.list_events("alpha") == []
+    assert service.external_accounts.inflow_plans("alpha", AS_OF)[0].amount_cny == Decimal("5000")
+
+
 def test_declared_external_trade_is_exactly_once_and_restores_position(tmp_path: Path) -> None:
     service = _service(tmp_path)
     capture = UserDeclaredTradeCapture(
@@ -298,6 +349,54 @@ def test_canonical_external_event_survives_legacy_projection_failure_and_retry_r
     assert recovered.reason_codes == []
     assert len(service.external_accounts.list_events("default")) == 1
     assert service.local_portfolio.status()["trade_count"] == 1
+
+
+def test_external_trade_retry_repairs_partial_projection_only_in_its_workspace(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    config_root = tmp_path / "configuration"
+    protected = config_root / "user_state" / "external_accounts.md"
+    protected.parent.mkdir(parents=True)
+    protected.write_bytes(b"configuration-root sentinel")
+    first = _service(tmp_path / "first")
+    second = _service(tmp_path / "second")
+    first.project_root = second.project_root = config_root
+    capture = UserDeclaredTradeCapture(
+        raw_statement="买入600519共300股，成交价50元", declared_at=AS_OF,
+        market=Market.XSHG, symbol="600519", side="BUY", quantity=300,
+        price_cny=Decimal("50"), occurred_at=AS_OF, created_at=AS_OF,
+    )
+    first.local_portfolio.initialize()
+
+    def interrupted(*args, **kwargs):
+        raise OSError("injected after trades.md was written")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(first.local_portfolio, "_write_portfolio", interrupted)
+        receipt = first.import_declared_trade(capture)
+    assert receipt.reason_codes == ["LEGACY_LOCAL_PROJECTION_REFRESH_FAILED"]
+    broken = first.local_portfolio.status()
+    assert broken["trade_count"] == 1 and broken["status"] == "NEEDS_REBUILD"
+    repaired = first.import_declared_trade(capture)
+    assert repaired.status is DeclaredTradeValidationStatus.DUPLICATE
+    assert repaired.trade_id == receipt.trade_id and repaired.reason_codes == []
+    restored = first.local_portfolio.status()
+    assert restored["trade_count"] == 1 and restored["status"] == "READY"
+    assert cast(list[dict[str, object]], restored["positions"])[0]["quantity"] == 300
+    assert len(first.external_accounts.list_events("default")) == 1
+    first_document = first.local_portfolio.root / "external_accounts.md"
+    contents = first_document.read_bytes()
+    assert not (second.local_portfolio.root / "external_accounts.md").exists()
+    second.external_accounts.create_account(
+        account_id="other", display_name="other", created_at=AS_OF,
+    )
+    second.import_declared_trade(capture.model_copy(update={"account_id": "other"}))
+    assert len(second.external_accounts.list_events("other")) == 1
+    assert second.local_portfolio.status()["trade_count"] == 0
+    second_document = second.local_portfolio.root / "external_accounts.md"
+    assert "other" in second_document.read_text(encoding="utf-8")
+    assert first_document.read_bytes() == contents
+    assert protected.read_bytes() == b"configuration-root sentinel"
 
 
 def test_local_snapshot_uses_external_account_authority_over_stale_markdown(tmp_path: Path) -> None:

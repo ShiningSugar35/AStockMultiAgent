@@ -48,7 +48,7 @@ class CanonicalConfirmedPaperReplayAdapter:
         if lookback_days <= 0:
             raise ValueError("scheduled paper replay lookback must be positive")
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
         self.replay = replay
         self.stock_fee_schedule = stock_fee_schedule
         self.etf_policy = etf_policy
@@ -67,7 +67,7 @@ class CanonicalConfirmedPaperReplayAdapter:
             paths.objects if store.path.resolve() == paths.state_db.resolve()
             else store.path.parent / "objects" / "sha256"
         )
-        objects = ObjectStore(objects_root)
+        objects = ObjectStore(objects_root, state=state)
         references = MarketReferenceService(
             state,
             objects,

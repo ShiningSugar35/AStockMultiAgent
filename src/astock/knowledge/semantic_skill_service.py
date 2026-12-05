@@ -157,7 +157,7 @@ class _UnionFind:
 class SemanticSkillService:
     def __init__(self, state: StateStore, objects: ObjectStore) -> None:
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
         self.repository = SemanticSkillRepository(state)
         self.completion = KnowledgeCompletionRepository(state)
         self.audit_repository = KnowledgeSkillAuditRepository(state)

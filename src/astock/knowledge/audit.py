@@ -66,7 +66,7 @@ class KnowledgeCoverageAuditService:
         parquet_root: Path,
     ) -> None:
         self.state = state
-        self.object_store = object_store
+        self.object_store = object_store.bind_state(state)
         self.parquet_root = parquet_root.resolve()
         self.repository = KnowledgeRepository(state)
 

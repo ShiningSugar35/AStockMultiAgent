@@ -2,17 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
 import re
 import sqlite3
 from collections.abc import Iterable, Iterator
 from contextlib import closing, contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import get_ident
 from typing import Any
 from uuid import uuid4
 
 from astock.core.hashing import canonical_json_bytes, content_hash, sha256_bytes
+from astock.core.object_lifecycle import guard_object_references
 from astock.core.project_root import resolve_project_root
 from astock.schemas import (
     CollectionCheckpoint,
@@ -24,6 +30,26 @@ from astock.schemas import (
 )
 
 _MIGRATION_PATTERN = re.compile(r"^(?P<version>\d{4})_.+\.sql$")
+
+@dataclass(slots=True)
+class _ActiveStateTransaction:
+    path: Path
+    owner: tuple[int, int, object | None]
+    connection: sqlite3.Connection
+    active: bool = True
+
+
+_TRANSACTION_CONTEXT: ContextVar[tuple[_ActiveStateTransaction, ...]] = ContextVar(
+    "state_transaction_context", default=(),
+)
+
+
+def _transaction_owner() -> tuple[int, int, object | None]:
+    try:
+        task = asyncio.current_task()
+    except RuntimeError:
+        task = None
+    return os.getpid(), get_ident(), task
 
 
 def utc_now_text() -> str:
@@ -150,19 +176,42 @@ class StateStore:
         self._snapshot_representation_present = False
         return applied_now
 
+    def current_transaction(self) -> sqlite3.Connection | None:
+        """Return this execution's existing writer for explicitly participating services.
+
+        A copied Context cannot lend a SQLite connection to another thread or
+        asyncio task. Ordinary transaction() calls still own their own boundary.
+        """
+        if self.read_only:
+            return None
+        owner = _transaction_owner()
+        for active in reversed(_TRANSACTION_CONTEXT.get()):
+            if (
+                active.active and active.path == self.path and active.owner == owner
+                and active.connection.in_transaction
+            ):
+                return active.connection
+        return None
+
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
         if self.read_only:
             raise PermissionError("READ_ONLY_STATE")
         connection = self.connect()
+        marker = None
+        active = _ActiveStateTransaction(self.path, _transaction_owner(), connection)
         try:
             connection.execute("BEGIN IMMEDIATE")
+            marker = _TRANSACTION_CONTEXT.set((*_TRANSACTION_CONTEXT.get(), active))
             yield connection
             connection.commit()
-        except Exception:
+        except BaseException:
             connection.rollback()
             raise
         finally:
+            active.active = False
+            if marker is not None:
+                _TRANSACTION_CONTEXT.reset(marker)
             connection.close()
 
     def integrity_check(self) -> str:
@@ -322,6 +371,7 @@ class StateStore:
         checkpoint_id = sha256_bytes(f"{scope_type}:{scope_key}".encode())
         cursor_json = canonical_json_bytes(cursor).decode("utf-8")
         with self.transaction() as connection:
+            guard_object_references(connection, referenced_values=(object_hash, cursor))
             connection.execute(
                 "INSERT INTO checkpoint(checkpoint_id,job_id,scope_type,scope_key,cursor_json,"
                 "status,object_hash,committed_at) VALUES(?,?,?,?,?,?,?,?) "
@@ -465,6 +515,7 @@ class StateStore:
     ) -> str:
         cursor_id = sha256_bytes(f"{provider_id}:{scope}".encode())
         with self.transaction() as connection:
+            guard_object_references(connection, referenced_values=(checkpoint_hash, value))
             connection.execute(
                 "INSERT INTO cursor_state(cursor_id,provider_id,scope,value_json,"
                 "checkpoint_hash,updated_at) VALUES(?,?,?,?,?,?) "
@@ -689,6 +740,16 @@ class StateStore:
 
     def register_snapshot(self, snapshot: SourceSnapshot) -> None:
         with self.transaction() as connection:
+            existing = connection.execute(
+                "SELECT object_hash FROM source_snapshot_index WHERE snapshot_id=?",
+                (snapshot.snapshot_id,),
+            ).fetchone()
+            if existing is not None and str(existing["object_hash"]) != snapshot.object_sha256:
+                raise ValueError("Source snapshot identity has a different immutable object")
+            guard_object_references(
+                connection, required_hashes=[snapshot.object_sha256],
+                referenced_values=snapshot.model_dump(mode="json"),
+            )
             connection.execute(
                 "INSERT OR IGNORE INTO source_snapshot_index(snapshot_id,source_id,object_hash,"
                 "fetched_at,availability_at,fetch_status) VALUES(?,?,?,?,?,?)",
@@ -921,6 +982,10 @@ class StateStore:
         artifact_id = f"provider-probe:{report.probe_id}"
         serialized_inputs = json.dumps([report.capability_hash], separators=(",", ":"))
         with self.transaction() as connection:
+            guard_object_references(
+                connection, required_hashes=[object_hash],
+                referenced_values=[report.capability_hash],
+            )
             existing = connection.execute(
                 "SELECT provider_id,registry_version,capability_hash,probe_mode,status,"
                 "completed_at,report_artifact_id,report_object_hash,failure_code,failure_count "
@@ -1038,6 +1103,9 @@ class StateStore:
         with self.transaction() as connection:
             created_at = utc_now_text()
             for artifact_id, artifact_type, schema_version, object_hash, input_hashes in artifacts:
+                guard_object_references(
+                    connection, required_hashes=[object_hash], referenced_values=input_hashes,
+                )
                 existing = connection.execute(
                     "SELECT type,schema_version,object_hash,input_hashes_json "
                     "FROM artifact_registry WHERE artifact_id=?",
@@ -1092,6 +1160,10 @@ class StateStore:
         kind = manifest.dataset_kind.value
         now = utc_now_text()
         with self.transaction() as connection:
+            guard_object_references(
+                connection, required_hashes=[manifest_object_hash],
+                referenced_values=manifest.model_dump(mode="json"),
+            )
             existing = connection.execute(
                 "SELECT dataset_kind,scope_key,provider_id,batch_id,content_hash,"
                 "previous_release_id,manifest_artifact_id,manifest_object_hash,"

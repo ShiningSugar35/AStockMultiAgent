@@ -44,6 +44,7 @@ from astock.core.logging import (
     configure_project_logging,
     flush_logging,
 )
+from astock.core.object_lifecycle import publication_scope
 from astock.core.object_store import ObjectStore
 from astock.core.source_policy_gate import SourcePolicyGate
 from astock.core.state import StateStore
@@ -218,6 +219,12 @@ app = typer.Typer(
 _SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 
+@app.callback()
+def _request_publication_context(context: typer.Context) -> None:
+    """End unused publication pins when this command returns or fails."""
+    context.with_resource(publication_scope())
+
+
 def _configure_cli_operation(
     paths: ProjectPaths,
     *,
@@ -239,7 +246,7 @@ def _services() -> tuple[ProjectPaths, StateStore, ObjectStore]:
     _configure_cli_operation(paths, create_log_dir=True)
     state = StateStore(paths.state_db, paths.root / "migrations")
     state.migrate()
-    return paths, state, ObjectStore(paths.objects)
+    return paths, state, ObjectStore(paths.objects, state=state)
 
 
 def _read_only_services() -> tuple[ProjectPaths, StateStore, ObjectStore]:
@@ -247,7 +254,7 @@ def _read_only_services() -> tuple[ProjectPaths, StateStore, ObjectStore]:
 
     paths = ProjectPaths.discover()
     state = StateStore(paths.state_db, paths.root / "migrations", read_only=True)
-    return paths, state, ObjectStore(paths.objects)
+    return paths, state, ObjectStore(paths.objects, state=state)
 
 
 def _knowledge_sources(paths: ProjectPaths) -> KnowledgeSourceRegistry:
@@ -4327,9 +4334,10 @@ def _direct_real_run_service() -> DirectSourceRealRunService:
     """Construct the prepare/verify service without implicit migration writes."""
 
     paths = ProjectPaths.discover()
+    state = StateStore(paths.state_db, paths.root / "migrations")
     return DirectSourceRealRunService(
-        StateStore(paths.state_db, paths.root / "migrations"),
-        ObjectStore(paths.objects),
+        state,
+        ObjectStore(paths.objects, state=state),
         paths.root,
     )
 

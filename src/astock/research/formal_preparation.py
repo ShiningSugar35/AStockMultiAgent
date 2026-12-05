@@ -64,7 +64,7 @@ class FormalResearchPreparationService:
         research_core_config: ResearchCoreConfig,
     ) -> None:
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
         self.financial_repository = FinancialIntegrityRepository(state, objects)
         self.evidence_repository = EvidenceRepository(state)
         self.research_core = ResearchCoreService(state, objects, research_core_config)

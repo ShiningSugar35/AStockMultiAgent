@@ -400,7 +400,8 @@ class WatchCampaignService:
 
             root = self.database.parent.parent
             self._financial_service_instance = FinancialSourceService(
-                self.state, ObjectStore(self.database.parent / "objects" / "sha256"),
+                self.state,
+                ObjectStore(self.database.parent / "objects" / "sha256", state=self.state),
                 FinancialSourceParquetStore(
                     self.database.parent / "data" / "parquet" / "financial_sources"
                 ),

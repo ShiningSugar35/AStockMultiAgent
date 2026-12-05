@@ -8,6 +8,7 @@ from typing import TypedDict, Unpack
 
 import pytest
 
+from astock.portfolio.regime_budget import ShadowRiskBudget, risk_sleeve_volatility
 from astock.portfolio.selection import (
     SelectionAsset,
     continuous_cash_targets,
@@ -55,6 +56,90 @@ def select(
         assets, capital=D(capital), max_count=count, max_total=D(1), max_single=D(1),
         max_industry=D(1), fee_rate=D(0), slippage_rate=D(0), epsilon_d=D("1e-12"), **options,
     )
+
+
+@pytest.mark.parametrize(("target", "expected_quantity"),
+                         [("1", 800), (".75", 600), (".5", 400), ("0", 0)])
+def test_shadow_budget_resizes_real_lots_on_frozen_nav(target: str, expected_quantity: int):
+    budget = ShadowRiskBudget(
+        source_id="frozen", frozen_nav=D(80000), target_weight=D(target),
+        hard_cap_weight=D(1), gross_buy_limit=D(80000), available_cash=D(80000),
+        allow_new_positions=True,
+    )
+    result = select_full_investment(
+        [asset("A", "100")], capital=budget.frozen_nav, max_count=1,
+        max_total=D(1), max_single=D(1), max_industry=D(1), fee_rate=D(0),
+        slippage_rate=D(0), epsilon_d=D(0), shadow_budget=budget,
+    )
+    if expected_quantity:
+        assert result.selected is not None
+        assert result.selected.quantities == {"A": expected_quantity}
+        assert result.selected.cash == budget.target_cash
+        assert result.selected.distance == 0
+    else:
+        assert result.selected is None
+        assert result.audit["budget_utilization"] is None
+    assert result.audit["reference_count"] == 1
+
+
+@pytest.mark.parametrize(("cash", "new_positions", "expected"), [
+    (D(24000), True, {"B": 100}), (D(20900), True, {}), (None, True, {}),
+    (D(80000), False, {}),
+])
+def test_shadow_cash_fee_and_new_position_bounds(cash, new_positions, expected):
+    budget = ShadowRiskBudget(
+        source_id="frozen", frozen_nav=D(80000), target_weight=D(".30"),
+        hard_cap_weight=D(1), gross_buy_limit=D(24000), available_cash=cash,
+        allow_new_positions=new_positions,
+    )
+    result = select_full_investment(
+        [asset("A", "150", minimum=200, step=1), asset("B", "209")],
+        capital=budget.frozen_nav, max_count=2, max_total=D(1), max_single=D(1),
+        max_industry=D(1), fee_rate=D(".001"), slippage_rate=D(0),
+        epsilon_d=D(0), shadow_budget=budget,
+    )
+    assert (result.selected.quantities if result.selected else {}) == expected
+    assert result.audit["target_policy_cash"] == D(56000)
+    assert "A" in result.audit["unexecutable_under_budget"]
+    assert result.audit["eligible_count"] == 2
+
+
+def test_final_lot_mix_rechecks_risky_sleeve_and_post_cost_nav():
+    budget = ShadowRiskBudget(
+        source_id="frozen", frozen_nav=D(80000), target_weight=D(1), hard_cap_weight=D(1),
+        available_cash=D(80000), gross_buy_limit=D(80000), allow_new_positions=True,
+        annual_covariance={"A": {"A": D(".16")}}, annual_volatility_limit=D(".1"),
+    )
+    result = select_full_investment(
+        [asset("A", "100")], capital=budget.frozen_nav, max_count=1,
+        max_total=D(1), max_single=D(1), max_industry=D(1), fee_rate=D(".001"),
+        slippage_rate=D(0), epsilon_d=D(0), shadow_budget=budget,
+    )
+    assert result.selected is not None
+    assert result.selected.quantities == {"A": 100}
+    assert budget.permits_final_risk(result.selected.notional, D(79990))
+    assert not budget.permits_final_risk({"A": D(20000)}, D(79980))
+
+
+def test_existing_account_cannot_enter_flat_selection():
+    budget = ShadowRiskBudget(
+        source_id="overlay", frozen_nav=D(80000), current_risk_notional=D(24000),
+        target_weight=D(".3"), hard_cap_weight=D(1), gross_buy_limit=D(24000),
+        available_cash=D(56000), allow_new_positions=True,
+    )
+    with pytest.raises(ValueError, match="transition"):
+        select_full_investment(
+            [asset("A", "100")], capital=D(80000), max_count=1, max_total=D(1),
+            max_single=D(1), max_industry=D(1), fee_rate=D(0), slippage_rate=D(0),
+            epsilon_d=D(0), shadow_budget=budget,
+        )
+
+
+def test_cash_and_equity_scale_do_not_dilute_risk_asset_volatility():
+    covariance = {("A", "A"): D(".16"), ("B", "B"): D(".16"), ("A", "B"): D(".16")}
+    assert risk_sleeve_volatility({"A": D(5000), "B": D(5000)}, covariance) == D(".4")
+    assert risk_sleeve_volatility({"A": D(50000), "B": D(50000)}, covariance) == D(".4")
+    assert risk_sleeve_volatility({"A": D(5000), "C": D(5000)}, covariance) is None
 
 
 def test_thirteen_fen_is_worth_retaining_for_real_equal_weight():

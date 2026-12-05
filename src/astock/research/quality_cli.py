@@ -47,6 +47,9 @@ class QualityServices:
     policy: QualityPolicy
     parquet_root: Path | None = None
 
+    def __post_init__(self) -> None:
+        self.objects.bind_state(self.state)
+
 
 class DebateRequest(DataModel):
     bull_artifact_id: str = Field(min_length=1)
@@ -323,7 +326,7 @@ def register_commands(app: Any, services: Any, emit: Callable[[dict], None]) -> 
 
             paths = ProjectPaths.discover()
             state = StateStore(paths.state_db, paths.root / "migrations", read_only=True)
-            objects = ObjectStore(paths.objects)
+            objects = ObjectStore(paths.objects, state=state)
         else:
             paths, state, objects = services()
         return QualityServices(

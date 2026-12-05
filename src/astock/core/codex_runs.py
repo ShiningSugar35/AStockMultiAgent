@@ -12,6 +12,7 @@ from pydantic import ValidationError
 
 from astock.core.atomic import atomic_write_bytes, atomic_write_text
 from astock.core.hashing import canonical_json_bytes, content_hash, sha256_bytes
+from astock.core.object_lifecycle import guard_object_references
 from astock.core.object_store import ObjectStore
 from astock.core.policy import PolicyEngine
 from astock.core.state import StateStore
@@ -125,7 +126,7 @@ class CodexRunService:
         policy_engine: PolicyEngine | None = None,
     ) -> None:
         self.runtime_root = runtime_root.resolve()
-        self.object_store = object_store
+        self.object_store = object_store.bind_state(state)
         self.state = state
         self.policy_engine = policy_engine or PolicyEngine()
 
@@ -195,6 +196,10 @@ class CodexRunService:
             canonical_json_bytes(manifest.model_dump(mode="json")),
         )
         with self.state.transaction() as connection:
+            guard_object_references(
+                connection,
+                required_hashes=[item.object_sha256 for item in frozen_inputs.artifact_references],
+            )
             connection.execute(
                 "INSERT INTO run(run_id,mode,status,as_of,plan_hash,started_at) "
                 "VALUES(?,?,?,?,?,?)",
@@ -721,6 +726,11 @@ class CodexRunService:
             ).fetchone()
             if existing is not None and tuple(existing) != expected:
                 raise ValueError(f"Codex run output identity collision: {run_id}")
+            guard_object_references(
+                connection, required_hashes=[
+                    output_object_hash, *([source_object_hash] if source_object_hash else []),
+                ],
+            )
             if existing is None:
                 connection.execute(
                     "INSERT INTO codex_run_output_index("

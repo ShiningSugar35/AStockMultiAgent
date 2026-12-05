@@ -91,6 +91,7 @@ def _register_claim_with_evidence(
     fact_status: FactStatus = FactStatus.DIRECT,
     relation: EvidenceRelation = EvidenceRelation.SUPPORT,
     reviewer: ReviewerStatus = ReviewerStatus.HUMAN_APPROVED,
+    source_text: str | None = None,
 ) -> tuple[str, str]:
     source_ref = objects.put_json({"source": source_id, "evidence_id": evidence_id})
     snapshot = SourceSnapshot(
@@ -104,7 +105,7 @@ def _register_claim_with_evidence(
         created_at=NOW,
     )
     state.register_snapshot(snapshot)
-    page_text = f"evidence:{evidence_id}"
+    page_text = source_text or f"evidence:{evidence_id}"
     page_ref = objects.put_bytes(page_text.encode())
     document = SourceDocument(
         document_id=f"document:{evidence_id}",

@@ -189,7 +189,7 @@ class KnowledgeDistillationService:
         parquet_root: Path,
     ) -> None:
         self.state = state
-        self.object_store = object_store
+        self.object_store = object_store.bind_state(state)
         self.repository = DistillationRepository(state)
         self.parquet_store = ParquetDistillationStore(parquet_root)
 

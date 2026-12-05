@@ -112,7 +112,10 @@ class RegisteredOutputVerifier:
         # Domain admission only reads; avoid reissuing writable WAL/durability PRAGMAs
         # for every evidence/lineage lookup. Proof and draft writes retain self.state.
         self.read_state = verification_reads.VerificationReadState(store.path)
-        self.objects = objects or ObjectStore(store.path.parent / "objects" / "sha256")
+        self.objects = (
+            objects or ObjectStore(store.path.parent / "objects" / "sha256")
+        ).bind_state(self.state)
+        self.read_objects = ObjectStore(self.objects.root, state=self.read_state)
         self.validation_cache = ResearchValidationCache(self.state, self.objects)
         try:
             self._validator_hash = content_hash(
@@ -359,7 +362,7 @@ class RegisteredOutputVerifier:
             raise ValueError("price pressure inputs differ from their frozen anchors")
         for item, anchor in zip(inputs, valuation.pressure_anchors, strict=True):
             calculated = calculate_price_pressure(
-                self.read_state, self.objects, item, quote, valuation.as_of,
+                self.read_state, self.read_objects, item, quote, valuation.as_of,
             )
             if calculated != anchor:
                 raise ValueError("price pressure differs from registered calculation inputs")

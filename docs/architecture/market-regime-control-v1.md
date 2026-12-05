@@ -2,7 +2,7 @@
 
 > 状态：CURRENT
 > 是否已实现：是；PIT 特征、透明基线、概率 challenger、历史/注册完整性检查、风险预算与推荐供给只读覆盖层均已接入并通过稳定回归。正式生产准入仍保持关闭：prospective shadow、controlled-live 与 owner approval 是独立运行启用门，不得由 schema/阈值单测或历史回放替代。
-> 更新日期：2026-09-09
+> 更新日期：2026-12-05
 > 关联 ADR：`docs/adr/0002-market-regime-as-risk-overlay.md`
 > 关联计划：根目录 `开发计划.md`
 
@@ -304,9 +304,9 @@ family 权重、缺失处理和状态边界写入 versioned config。权重不�
 - holdout 不参与选特征/权重/状态名；
 - 复杂模型不过门时继续使用透明基线。
 
-### 7.4 Optional challenger
+### 7.4 模型扩张取舍
 
-可以研究 Bayesian change-point、dynamic factor 或 robust clustering，但一次评估只允许预注册少量候选，防止多重试验挑赢家。
+本轮保留既有透明基线与已实现 HMM 工具；Jump Model 裁决为 REJECT，不设 WATCH、空适配器或待观察开发包。没有本项目真实失败样本与可复算增益证据时，不增加 Bayesian change-point、dynamic factor、robust clustering 或其他训练框架。今后出现新证据须形成新的选型决定，不能用换名延续未获支持的模型扩张。
 
 ## 8. 状态选择、置信度与滞回
 
@@ -406,6 +406,25 @@ family 权重、缺失处理和状态边界写入 versioned config。权重不�
 - 同一宏观、行业、盈利或估值信号若已经进入公司 forecast/valuation，再进入 regime policy 时必须登记 feature lineage、作用通道和重复计数审计；不允许同一利好先抬高合理价值、再无审计地提高风险预算。
 - 对既有持仓报告 `label_change_only_action_count`，正式环境必须为 0；同时报告 overlay 导致的换手、反转率和机会成本，防止状态切换制造追涨杀跌。
 
+
+### 9.6 已实现的三档影子预算消费（2026-12-05）
+
+`portfolio/regime_budget.py` 的 `derive_registered_shadow_budget` / `register_shadow_budget` 只接受已登记的研究回执或原始未加预算的账户迁移请求，并绑定现有状态快照、overlay、政策版本和决策时间。决策不在未来，所有决策输入及对应登记均须当时已可得；不能用事后登记或调用方贴的“verified”标签补造历史资格。
+
+三档 OFFENSIVE / NEUTRAL / DEFENSIVE 的目标及状态映射读取 `configs/market_regime_v2.yaml`，最终预算同时受用户绝对上限、可买资金、交易成本与风险约束。该入口和 `build_shadow_portfolio` 仅服务显式影子比较；当前默认本金全额配置给正式合格标的的生产策略没有切换。
+
+新空仓比较以真实登记的冻结研究回执资本作为共同起点。存量账户路径则核对 canonical account revision、实际持仓和同一报价下的 NAV 恒等式；收益协方差来自已登记 PortfolioAnalysisReport 的完整 250 交易时段风险窗口及原价格/公司行动证据。缺证时区分 BASE_POLICY 与 REGISTERED_RISK_WINDOW，不把调用方任意数组认证为账户风险。波动率以风险资产部分为分母，避免先用现金摊薄波动后又重复扩大风险仓位。
+
+`gross_buy_limit` 是毛买入金额上限；`net_increase_limit` 是目标风险金额减当前风险金额的非负差；`new_position_limit` 是新开仓金额上限。三个口径分别消费，已有仓位轮换可使用方案中可核实卖出释放的资金，不将净增加空间误作全部买入上限。风险预算绑定账户修订及原始决策输入，资金或持仓变化后重算对应输入。
+
+注册 ACTUAL 账户由 `portfolio/account_nav.py` 复算有据的日终单位净值：从可证明的空仓零余额及首笔入金起算，按原账户事件、指定未复权日线版本和已核公司行动顺序估值。外部现金流按发生前可核全账户净值发行/赎回单位；交易及费用不发行单位，全额赎回后新资金开启新的持仓周期。盘中持股且缺少同刻完整估值、建立可信净值所需来源或覆盖不足、时间顺序不明或公司行动权益未核时，只回退该回撤覆盖层，其他可核预算继续消费。已登记原件损坏、内容不符或依赖哈希被篡改属于完整性失败，拒绝该预算验证。PAPER 的旧估值快照缺数量/账本序号绑定，当前保持具名未认证，不能拿影子情景或单券试验代替实际账户历史。
+
+新账户预算显式使用 `shadow-risk-budget-v2`，记录净值依据/峰值/期限及规范化输入原件集合，消费时重算并核全部依赖 hash；旧 v1 按原合同读回，不附加新字段、不回写旧原件或悄悄改变旧风险数字。截止使用独立 `decision_at`，与原请求 `intent.as_of` 区分。历史已售证券与公司行动的版本选择同时受资料可得时间和实际登记时间约束，后补版本不能挤掉原决策当时的合法版本。事件、每个原件和每券行情在一次有界重建中复用，不按每个交易日重新扫描整库。实跑证明范围查最近验收；净值软件存在不构成投资收益或生产默认策略切换证据。
+
+### 9.7 本轮状态模型选型裁决
+
+原计划的有界 JM 挑战在本轮裁决为不采用，取代其条件性开发/比较待办。当前 Gate 0 和可评估的同窗 A 股对照前提未具备，现有 HMM 的相应资格也不能由组件存在推导；没有进行确定性规则/HMM/JM 三方实测，因此不对三者效果排序。不新增 JM 依赖、常驻模型或待观察接口，继续现有状态内核及明确的三档影子政策。
+
 ## 10. 与业务能力集成
 
 - 单股买入/估值：regime 调整买入节奏和风险，不改公司合理价值；
@@ -484,6 +503,19 @@ family 权重、缺失处理和状态边界写入 versioned config。权重不�
 - 实际与模拟组合方向相反；
 - 模型不一致与数据源中断。
 
+
+### 11.5 同一登记来源的三组对照与搜索诊断（2026-12-05）
+
+`shadow/registered_trials.py` 复用既有 experiment run、selection seal 与 StrategyDailyExecution，读取全部已登记候选和尝试，包括失败、中止、未执行及缺失结果。统计只在相同日期、频率、基准与市场发布上比较；原始候选数的敏感性不等于有效独立试验数。DSR/PBO 沿原实现计算可用诊断，未知独立 N、未完整登记的历史尝试或不足样本保持明确缺口，不能发放通过徽章或生产资格。
+
+`shadow/basket.py` 的 FULL、FIXED_CONSERVATIVE、THREE_REGIME 共用事前冻结的研究回执、资金流情景、交易日历、价格、费用和基准。旧单次协议继续可读；新协议可预列有界复评时点和独立于结果的业务槽位。各期回执、预算、真实登记时点及当时可得行情前缀在该期实际登记后核验；起点不能预知未来内容哈希，缺期、迟登记、串批和后补更正保留失败或不可评估。同一 cohort 的多次复评不重复计作独立样本。
+
+每臂承接自身持仓、现金及权益，在已冻结的复评收盘重新计算目标，下一官方交易时点才执行有费用的合法增减股数；普通日期不机械调仓。退选但尚未卖出的证券继续估值，未成交卖单不提供买入资金。每次复评只在下一官方交易日收盘尝试成交，未成交部分保留持仓，等待新的预登记复评再决定；普通交易日不自动重试订单。复评成交与期末退出共同消费每证券当日剩余参与容量，保留 T+1、停牌、涨跌停、合法数量及未成交余量。证券别名按市场和代码归一，不重复计数。
+
+现金股息按登记日收盘持股锁定权益，除息日转为应收，派息日转入现金；应收计入 NAV，但不计入可买现金或证券风险敞口。只对实现该会计的篮子入口显式启用延期派息，原单券执行器保留其能力限制。缺少日期、证据或未支持的公司行动不能变成伪收益。单个 cohort 缺少预期原件时归入该 cohort 的失败/缺失，其他完整 cohort 继续形成结果；大对象先核大小再读，避免先超预算加载。
+
+label 成熟以真实最新观察时间为准，purge/embargo 与证券、交易日、批次和冲击聚簇沿原前向治理消费；历史机制回放不倒签成前向样本。两组以上独立簇的配对区间复用原统计入口。输出保持 NOT_ADMITTED，软件能力、自然样本、成本后投资效果和正式启用分别记录；受控录制回归不证明实际策略 alpha。
+
 ## 12. 上线、监控与回滚
 
 ### 12.1 Feature flags
@@ -515,20 +547,11 @@ family 权重、缺失处理和状态边界写入 versioned config。权重不�
 4. 必要时回到 `market-regime-v1`；
 5. 冻结故障版本及输入，完成审计后再重启。
 
-## 13. 实施工作包
+## 13. 当前实施与运行资格
 
-1. official macro current data plane；
-2. `MarketRegimeFeatureSnapshotV2` 与 PIT feature store；
-3. transparent scorecard baseline；
-4. HMM/Markov challenger；
-5. confidence/hysteresis/conflict service；
-6. `RegimeDecisionPolicy` 与用户风险上限组合；
-7. portfolio/recommendation/holding integration；
-8. walk-forward and cost-aware evaluation；
-9. prospective shadow；
-10. controlled activation and rollback drill。
+特征、透明基线、HMM 工具、置信度/滞回、用户风险上限、影子预算消费和受限验证复用当前唯一 StateStore/ObjectStore 与研究/组合入口；具体机器合同及算法边界见 [市场状态研究内核](market-regime-research-kernel-v1.md) 和本文件第 9、11 节。已完成的软件工作归档在此，未完成工程项只在根计划和机器索引保留。
 
-详细依赖、交付物和验收门见 `开发计划.md`。
+自然历史/PIT 覆盖、prospective shadow、真实宿主运行和投资效果是对应能力的启用条件。样本不足不以夹具替代，也不作为已经完成的软件包永久待办。当前正式风险覆盖层保持关闭；原全请求性能与资源阻塞仍按最新验收处理。
 
 ## 14. 外部研究依据
 

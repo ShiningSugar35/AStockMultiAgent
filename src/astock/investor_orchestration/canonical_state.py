@@ -58,8 +58,11 @@ class CanonicalStateProjectionReader:
         self, store: InvestorOrchestrationStore, objects: ObjectStore | None = None
     ) -> None:
         self.store = store
-        self.objects = objects or ObjectStore(store.path.parent / "objects" / "sha256")
-        self.ledger = LedgerService(StateStore(store.path))
+        state = StateStore(store.path)
+        self.objects = (
+            objects or ObjectStore(store.path.parent / "objects" / "sha256")
+        ).bind_state(state)
+        self.ledger = LedgerService(state)
 
     def revision_vector(
         self,
@@ -125,6 +128,8 @@ class CanonicalStateProjectionReader:
         ).fetchall()
         positions: list[PositionView] = []
         cash: dict[str, Decimal | None] = {}
+        buying_power: dict[str, Decimal | None] = {}
+        withdrawable: dict[str, Decimal | None] = {}
         for account in accounts:
             if aware_time(str(account["created_at"])) > as_of:
                 continue
@@ -137,6 +142,8 @@ class CanonicalStateProjectionReader:
             events = [ExternalAccountEvent.model_validate_json(row[0]) for row in rows]
             projection = replay_external_account_events(account_id, events, as_of=as_of)
             cash[account_id] = projection.cash_cny
+            buying_power[account_id] = projection.buying_power_cny
+            withdrawable[account_id] = projection.withdrawable_cash_cny
             positions.extend(
                 PositionView(
                     account_id=account_id,
@@ -144,6 +151,10 @@ class CanonicalStateProjectionReader:
                     instrument_id=f"{item.market.value}:{item.symbol}",
                     quantity=Decimal(item.quantity),
                     average_cost=item.average_cost_cny,
+                    available_quantity=(
+                        Decimal(item.sellable_quantity)
+                        if item.sellable_quantity is not None else None
+                    ),
                     cost_status="EXACT",
                     source_revision=revision,
                 )
@@ -153,6 +164,7 @@ class CanonicalStateProjectionReader:
         return LaneSnapshot(
             lane=PortfolioLane.ACTUAL,
             account_ids=tuple(cash),
+            buying_power_by_account=buying_power, withdrawable_by_account=withdrawable,
             positions=tuple(positions),
             known_cash=sum((value for value in cash.values() if value is not None), Decimal(0))
             if known

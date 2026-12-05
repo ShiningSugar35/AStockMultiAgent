@@ -1,0 +1,57 @@
+{
+  "review_completed": true,
+  "publication_disposition": "REUSE_ACTIVE_REJECT_STANDALONE",
+  "reviewed_registry_sha256": "51d07cb1cce62d5ed945d259f3fa05b8df6c8f15f50d698b3af10499cf8a09bf",
+  "active_method_count_at_review": 1186,
+  "semantic_comparison": [
+    {"active_skill_id_prefix": "03fb0abb", "reuse": "从利润桥接经营现金流，核对营运资金及维持经营所需再投资。"},
+    {"active_skill_id_prefix": "80f258", "reuse": "解释经营现金流中的存货、应收和应付变动，避免重复扣除。"},
+    {"active_skill_id_prefix": "ad0cec", "reuse": "维持性投入上升是反证，未知投入保留区间。"},
+    {"active_skill_id_prefix": "aeb105", "reuse": "上下界、情景和敏感性替代虚假精度。"}
+  ],
+  "source_comparison": "1986年股东信以Scott Fetzer收购会计作对照，并说明See’s维持经营所需投入可以高于折旧。它支持已有现金流桥接与维持投入压力判断。下列演算是这些方法的组合应用，没有新增独立方法。",
+  "reviewer": "Codex investment requirements review, 2026-12-05",
+  "reviewed_registry_release_id": "knowledge-audited-registry:afebf8fc8ab522719a983a7372add5ab8bc07ad6e230b210f0b387f14ad6369d",
+  "expected_item_ids": [
+    "R10-owner-earnings"
+  ],
+  "item_reviews": [
+    {
+      "item_id": "R10-owner-earnings",
+      "disposition": "REUSE",
+      "standalone_method_decision": "REJECT",
+      "reason": "经营现金流扣除维持性资本开支上、下界即可得到上下端点。营运资金若已在经营现金流内则不再扣除。缺拆分证据时保留未知。"
+    }
+  ],
+  "methods": [],
+  "worked_method_comparison": [
+    {
+      "method_key": "owner-earnings-maintenance-range",
+      "title": "用维持经营所需投入界定所有者收益",
+      "decision_question": "保持目前产能、竞争地位和正常营运资金后，企业还能释放多少现金？",
+      "method_text": "先核对合并范围、币种、期间及现金流口径。把保障现有经营的支出与扩张性投资分开。资料只支持边界时给区间，并说明范围的决定因素。",
+      "applies_when": [
+        "可取得经营性非金融企业的现金流量表、资本开支附注和有关维持经营的证据。"
+      ],
+      "reasoning_steps": [
+        "从归属一致的经营现金流桥接，核对利息、所得税及营运资金的列报；从利润起算时另行桥接现金及必要营运资金。",
+        "结合设备更新、经营能力与必要投入的原件分拆，估计同口径维持性现金开支下限和上限；将经营现金流扣除区间上端和下端，列出两个可复算端点。",
+        "若经营现金流已包含存货、应收、应付变化，不再次扣除同一变动。暂时释放的营运资金仅在有证据时归一化一次。"
+      ],
+      "falsifiers": [
+        "把原认作扩张的工程重新归为保障既有产能、牌照、安全或质量所需时，重新估计可分配现金。",
+        "现金流增长如果来自一次性回款、延付或资产处置，长期可分配额需重核。"
+      ],
+      "limits": [
+        "缺少维持与扩张拆分且没有可靠区间依据时只给定性结论。折旧、资本开支总额、两者较小值均不能自动代替维持性开支。",
+        "所有者收益估计本身不构成分红承诺、可分配会计利润或买入结论。"
+      ],
+      "verification_sources": [
+        "https://www.berkshirehathaway.com/letters/1986.html"
+      ],
+      "source_locators": [
+        "docs/scouting/2026-12-05-investment-agent-research-plan.md#R10"
+      ]
+    }
+  ]
+}

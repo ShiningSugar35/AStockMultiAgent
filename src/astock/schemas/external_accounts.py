@@ -65,6 +65,13 @@ class ExternalAccountEventDraft(AStockModel):
     price_cny: Decimal | None = Field(default=None, gt=0)
     amount_cny: Decimal | None = None
     currency: Literal["CNY"] = "CNY"
+    trade_fee_cny: Decimal | None = Field(default=None, ge=0, exclude_if=lambda v: v is None)
+    net_cash_cny: Decimal | None = Field(default=None, gt=0, exclude_if=lambda v: v is None)
+    withdrawable_at: AwareDatetime | None = Field(default=None, exclude_if=lambda v: v is None)
+    frozen_cash_after_cny: Decimal | None = Field(
+        default=None, ge=0, exclude_if=lambda v: v is None,
+    )
+    sellable_quantity_after: int | None = Field(default=None, ge=0, exclude_if=lambda v: v is None)
     reverses_event_id: str | None = Field(default=None, pattern=_SHA256_PATTERN)
     replaces_event_id: str | None = Field(default=None, pattern=_SHA256_PATTERN)
     source_artifact_hash: str | None = Field(default=None, pattern=_SHA256_PATTERN)
@@ -77,6 +84,23 @@ class ExternalAccountEventDraft(AStockModel):
             raise ValueError("external account event cannot be available before it occurred")
         if self.reverses_event_id is not None and self.replaces_event_id is not None:
             raise ValueError("event cannot both reverse and replace another event")
+        if self.sellable_quantity_after is not None and self.event_type not in {
+            ExternalAccountEventType.TRADE, ExternalAccountEventType.SECURITY_TRANSFER_IN,
+            ExternalAccountEventType.SECURITY_TRANSFER_OUT,
+        }:
+            raise ValueError("sellable quantity requires a security observation")
+        if self.event_type is not ExternalAccountEventType.TRADE and (
+            self.trade_fee_cny is not None or self.net_cash_cny is not None
+            or self.withdrawable_at is not None
+        ):
+            raise ValueError("trade settlement fields require a TRADE")
+        if (self.event_type is ExternalAccountEventType.REVERSAL
+                and self.frozen_cash_after_cny is not None):
+            raise ValueError("reversal cannot carry a new frozen cash observation")
+        if self.withdrawable_at is not None and (
+            self.side != "SELL" or self.withdrawable_at < self.occurred_at
+        ):
+            raise ValueError("withdrawability must follow a sale")
         if self.event_type is ExternalAccountEventType.REVERSAL:
             if self.reverses_event_id is None:
                 raise ValueError("REVERSAL requires reverses_event_id")
@@ -107,6 +131,17 @@ class ExternalAccountEventDraft(AStockModel):
                 raise ValueError("TRADE requires market, symbol, side, quantity and price_cny")
             if self.amount_cny is not None:
                 raise ValueError("TRADE amount is derived from quantity and price_cny")
+            gross = self.quantity * self.price_cny
+            if self.trade_fee_cny is not None:
+                fee = self.trade_fee_cny
+                expected = gross + fee if self.side == "BUY" else gross - fee
+                if expected < 0 or self.net_cash_cny is not None and self.net_cash_cny != expected:
+                    raise ValueError("declared net cash does not reconcile to gross and fees")
+            elif self.net_cash_cny is not None and (
+                self.side == "BUY" and self.net_cash_cny < gross
+                or self.side == "SELL" and self.net_cash_cny > gross
+            ):
+                raise ValueError("declared net cash implies a negative fee")
             return self
         if self.event_type in {
             ExternalAccountEventType.SECURITY_TRANSFER_IN,
@@ -211,6 +246,7 @@ class ExternalAccountImportReceipt(AStockModel):
 
 
 class ExternalAccountPosition(AStockModel):
+    sellable_quantity: int | None = Field(default=None, ge=0, exclude_if=lambda v: v is None)
     schema_version: str = "external-account-position-v1"
     account_id: str = Field(pattern=_ACCOUNT_ID_PATTERN)
     market: Market
@@ -221,6 +257,23 @@ class ExternalAccountPosition(AStockModel):
     last_event_at: AwareDatetime
 
 
+class ExternalAccountInflowPlan(AStockModel):
+    account_id: str = Field(pattern=_ACCOUNT_ID_PATTERN)
+    plan_id: str = Field(min_length=1, max_length=128)
+    revision: int = Field(ge=1)
+    frequency: Literal["ONCE", "MONTHLY"]
+    effective_at: AwareDatetime
+    ends_at: AwareDatetime | None = None
+    amount_cny: Decimal = Field(gt=0)
+    status: Literal["ACTIVE", "CANCELLED"] = "ACTIVE"
+
+    @model_validator(mode="after")
+    def validate_interval(self) -> ExternalAccountInflowPlan:
+        if self.ends_at is not None and self.ends_at < self.effective_at:
+            raise ValueError("inflow plan end precedes its effective date")
+        return self
+
+
 class ExternalAccountProjection(AStockModel):
     schema_version: str = "external-account-projection-v1"
     account_id: str = Field(pattern=_ACCOUNT_ID_PATTERN)
@@ -228,6 +281,11 @@ class ExternalAccountProjection(AStockModel):
     positions: list[ExternalAccountPosition]
     cash_cny: Decimal | None = None
     cash_known: bool = False
+    buying_power_cny: Decimal | None = None
+    withdrawable_cash_cny: Decimal | None = None
+    frozen_cash_cny: Decimal = Field(default=Decimal("0"), ge=0)
+    pending_net_event_ids: list[str] = Field(default_factory=list)
+    planned_inflows: list[ExternalAccountInflowPlan] = Field(default_factory=list)
     active_event_count: int = Field(ge=0)
     total_event_count: int = Field(ge=0)
 
@@ -314,6 +372,13 @@ def external_account_event_identity(
     }
     # Preserve every historical EXACT event identity. Only genuinely imprecise
     # declarations add the new semantic discriminator to the event hash.
+    for field in (
+        "trade_fee_cny", "net_cash_cny", "withdrawable_at", "frozen_cash_after_cny",
+        "sellable_quantity_after",
+    ):
+        value = getattr(event, field)
+        if value is not None:
+            identity[field] = value.isoformat() if field == "withdrawable_at" else str(value)
     if event.occurred_at_precision != "EXACT":
         identity["occurred_at_precision"] = event.occurred_at_precision
     return identity

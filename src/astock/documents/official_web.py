@@ -41,7 +41,7 @@ class OfficialWebDocumentCaptureService:
         gate: SourcePolicyGate | None = None,
     ) -> None:
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
         self.gate = gate or SourcePolicyGate()
         self.documents = DocumentRepository(state)
 

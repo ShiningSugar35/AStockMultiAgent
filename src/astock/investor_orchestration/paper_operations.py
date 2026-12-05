@@ -21,7 +21,9 @@ class PaperPreparationReceiptService:
     ) -> None:
         self.store = store
         self.state = StateStore(store.path)
-        self.objects = objects or ObjectStore(store.path.parent / "objects" / "sha256")
+        self.objects = (
+            objects or ObjectStore(store.path.parent / "objects" / "sha256")
+        ).bind_state(self.state)
 
     def needs_info(
         self,

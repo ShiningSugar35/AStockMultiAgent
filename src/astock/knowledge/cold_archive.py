@@ -17,6 +17,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from astock.core.hashing import canonical_json_bytes, content_hash
+from astock.core.object_lifecycle import guard_object_references
 from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore, utc_now_text
 
@@ -121,7 +122,7 @@ class KnowledgeColdArchiveService:
         runtime_root: Path,
     ) -> None:
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
         self.runtime_root = runtime_root.resolve()
         self.archive_root = self.runtime_root / "archive" / "knowledge-history"
 
@@ -379,6 +380,7 @@ class KnowledgeColdArchiveService:
                             )
                             if rows:
                                 connection.executemany(sql, rows)
+                                guard_object_references(connection, referenced_values=rows)
                                 restored_rows += len(rows)
                 violations = connection.execute("PRAGMA foreign_key_check").fetchall()
                 if violations:
@@ -449,6 +451,9 @@ class KnowledgeColdArchiveService:
                     raise RuntimeError(
                         f"cold archive would violate {len(violations)} SQLite foreign keys"
                     )
+                guard_object_references(
+                    connection, required_hashes=[manifest_object_hash],
+                )
                 connection.execute(
                     "INSERT INTO knowledge_cold_archive("
                     "archive_id,schema_version,manifest_object_hash,archive_path,"

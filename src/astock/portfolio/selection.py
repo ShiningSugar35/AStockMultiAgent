@@ -11,6 +11,7 @@ from math import comb, prod
 from time import monotonic
 from typing import Any
 
+from astock.portfolio.regime_budget import ShadowRiskBudget
 from astock.portfolio.research_sizing import _declaration_floor, research_buy_units, staged_buy_fee
 from astock.schemas.paper import ReplayFeeSchedule
 from astock.schemas.portfolio_decision import InstrumentTradingUnitRule
@@ -92,8 +93,30 @@ class _Search:
     feasible: Callable[[Mapping[str, Decimal]], bool] | None
     remaining: int
     deadline: float
+    shadow_budget: ShadowRiskBudget | None = None
     evaluated: int = 0
     projection_checks: int = 0
+
+    def __post_init__(self) -> None:
+        if self.shadow_budget is not None:
+            if self.shadow_budget.current_risk_notional or self.shadow_budget.account_id:
+                raise ValueError("existing account holdings require the transition selector")
+            if self.shadow_budget.frozen_nav != self.capital:
+                raise ValueError("selection capital differs from frozen NAV")
+            self.budget = min(self.budget, self.shadow_budget.available_cash or _ZERO)
+            self.single = min(self.single, self.capital * self.shadow_budget.max_single_weight)
+
+    @property
+    def nominal_limit(self) -> Decimal:
+        if self.shadow_budget is None:
+            return self.capital
+        if not self.shadow_budget.allow_new_positions:
+            return _ZERO
+        open_limit = self.shadow_budget.new_position_limit
+        return min(
+            self.capital * self.shadow_budget.target_weight, self.shadow_budget.hard_notional,
+            self.shadow_budget.gross_buy_limit, self.capital if open_limit is None else open_limit,
+        )
 
     def tick(self) -> bool:
         if self.remaining <= 0 or monotonic() >= self.deadline:
@@ -125,11 +148,19 @@ class _Search:
         weights = {key: value / self.capital for key, value in nominal.items()}
         if self.feasible is not None and not self.feasible(weights):
             return None
-        reference = _ONE / self.count
+        weight = self.shadow_budget.target_weight if self.shadow_budget else _ONE
+        if self.shadow_budget is not None:
+            nominal_total = sum(nominal.values(), _ZERO)
+            final_nav = self.capital - (spend - nominal_total)
+            if (nominal_total > self.nominal_limit
+                    or nominal_total > final_nav * self.shadow_budget.hard_cap_weight
+                    or not self.shadow_budget.permits_final_risk(nominal, final_nav)):
+                return None
+        reference = weight / self.count
         cash = self.capital - spend
         distance_sq = (
             sum((weight - reference) ** 2 for weight in weights.values())
-            + (self.count - len(weights)) * reference**2 + (cash / self.capital) ** 2
+            + (self.count - len(weights)) * reference**2 + (cash / self.capital - (1 - weight)) ** 2
         )
         return SelectionCandidate(dict(sorted(shares.items())), nominal, fees, slippage,
                                   cash, distance_sq.sqrt(), distance_sq)
@@ -143,6 +174,8 @@ class _Search:
                           if self.assets[name].industry_id == asset.industry_id)
         available = self.budget / (1 + self.fee_rate + self.slip_rate) - sum(other.values())
         limit = min(self.single, self.industry - group_spend, available)
+        if self.shadow_budget is not None:
+            limit = min(limit, self.nominal_limit - sum(other.values()))
         return asset.floor(max(0, int(limit / asset.price)))
 
     def extension(self, candidate: SelectionCandidate) -> bool | None:
@@ -202,7 +235,9 @@ class _Search:
     def fill(self, subset: tuple[str, ...], seed: dict[str, int]) -> dict[str, int]:
         """Grow existing orders within the same list using exact split-ticket fees."""
         shares = dict(seed)
-        preserve_feasibility = self.feasible is not None and self.projection_feasible(shares)
+        preserve_feasibility = self.shadow_budget is not None or (
+            self.feasible is not None and self.projection_feasible(shares)
+        )
         for key in subset:
             asset = self.assets[key]
             _, step = research_buy_units(asset.rule)
@@ -335,7 +370,7 @@ def _subset_candidates(
     for order in (keys, keys[::-1]):
         consider(search.fill(order, equal))
     consider(equal)
-    if not maximal and search.feasible is not None:
+    if not maximal and (search.feasible is not None or search.shadow_budget is not None):
         for order in (keys, keys[::-1]):
             consider(search.fill(order, minimums))
     spaces = [range(minimums[key], upper[key] + 1, search.assets[key].rule.buy_lot_size)
@@ -476,6 +511,7 @@ def _frozen_candidate(
     max_count: int, max_total: Decimal, max_single: Decimal, max_industry: Decimal,
     fee_rate: Decimal, slippage_rate: Decimal, min_count: int = 1,
     feasible: Callable[[Mapping[str, Decimal]], bool] | None = None,
+    shadow_budget: ShadowRiskBudget | None = None,
     quantity_budget: int = 4096, time_limit: float = 10,
 ) -> tuple[_Search, SelectionCandidate]:
     """Replay the cash identity, declaration rules, explicit limits and maximality proof."""
@@ -490,7 +526,7 @@ def _frozen_candidate(
         raise ValueError("invalid frozen quantities or cardinality")
     search = _Search(roster, capital, capital * max_total, capital * max_single,
                      capital * max_industry, count, fee_rate, slippage_rate,
-                     feasible, quantity_budget, monotonic() + time_limit)
+                     feasible, quantity_budget, monotonic() + time_limit, shadow_budget)
     candidate = search.evaluate(dict(quantities))
     if candidate is None:
         raise ValueError("frozen selection violates price, cost, lot or explicit constraints")
@@ -502,12 +538,14 @@ def evaluate_frozen_selection(
     max_count: int, max_total: Decimal, max_single: Decimal, max_industry: Decimal,
     fee_rate: Decimal, slippage_rate: Decimal, min_count: int = 1,
     feasible: Callable[[Mapping[str, Decimal]], bool] | None = None,
+    shadow_budget: ShadowRiskBudget | None = None,
 ) -> SelectionCandidate:
     """Verify exact quantities, caps and costs without searching for another allocation."""
     return _frozen_candidate(
         assets, quantities, capital=capital, max_count=max_count, max_total=max_total,
         max_single=max_single, max_industry=max_industry, fee_rate=fee_rate,
         slippage_rate=slippage_rate, min_count=min_count, feasible=feasible,
+        shadow_budget=shadow_budget,
     )[1]
 
 
@@ -516,6 +554,7 @@ def validate_frozen_selection(
     max_count: int, max_total: Decimal, max_single: Decimal, max_industry: Decimal,
     fee_rate: Decimal, slippage_rate: Decimal, min_count: int = 1,
     feasible: Callable[[Mapping[str, Decimal]], bool] | None = None,
+    shadow_budget: ShadowRiskBudget | None = None,
     quantity_budget: int = 4096, time_limit: float = 10,
 ) -> SelectionCandidate:
     """Replay the cash identity, declaration rules, explicit limits and maximality proof."""
@@ -523,6 +562,7 @@ def validate_frozen_selection(
         assets, quantities, capital=capital, max_count=max_count, max_total=max_total,
         max_single=max_single, max_industry=max_industry, fee_rate=fee_rate,
         slippage_rate=slippage_rate, min_count=min_count, feasible=feasible,
+        shadow_budget=shadow_budget,
         quantity_budget=quantity_budget, time_limit=time_limit,
     )
     extension = search.extension(candidate)
@@ -538,6 +578,7 @@ def select_full_investment(
     max_single: Decimal, max_industry: Decimal, fee_rate: Decimal, slippage_rate: Decimal,
     epsilon_d: Decimal, min_count: int = 1,
     feasible: Callable[[Mapping[str, Decimal]], bool] | None = None,
+    shadow_budget: ShadowRiskBudget | None = None,
     subset_budget: int = 128, quantity_budget: int = 4096, time_limit: float = 10,
 ) -> SelectionResult:
     if (not capital.is_finite() or capital <= 0 or max_count < 1 or min_count < 1
@@ -554,7 +595,7 @@ def select_full_investment(
     planned = min(subset_budget, total_subsets)
     search = _Search(roster, capital, capital * max_total, capital * max_single,
                      capital * max_industry, count, fee_rate, slippage_rate,
-                     feasible, quantity_budget, monotonic() + time_limit)
+                     feasible, quantity_budget, monotonic() + time_limit, shadow_budget)
     checked = unresolved = exhausted = 0
     statuses: Counter[str] = Counter()
     verified: list[SelectionCandidate] = []
@@ -598,7 +639,8 @@ def select_full_investment(
         "schema_version": SELECTION_VERSION,
         "selected_target_budgets": continuous_cash_targets(
             {key: roster[key].industry_id for key in selected.quantities} if selected else {},
-            capital=capital, max_total=max_total, max_single=max_single, max_industry=max_industry,
+            capital=capital, max_total=min(max_total, search.nominal_limit / capital),
+            max_single=max_single, max_industry=max_industry,
         ),
         "method": "EQUAL_WEIGHT_CONSTRAINED",
         "objective": "SORTED_NOMINAL_WEIGHTS_AND_RESIDUAL_CASH_L2",
@@ -622,4 +664,35 @@ def select_full_investment(
         "global_optimality_claim": False, **indices, "alternatives": alternatives,
         "unverified_feasible": best_unverified.summary() if best_unverified else None,
     }
+    if shadow_budget is not None:
+        nominal = sum(selected.notional.values(), _ZERO) if selected else _ZERO
+        cash = selected.cash if selected else capital
+        available = shadow_budget.available_cash
+        restricted = None if available is None else max(_ZERO, capital - available)
+        policy_cash = shadow_budget.target_cash
+        policy_cash_held = (None if restricted is None
+                            else min(policy_cash, max(_ZERO, cash - restricted)))
+        audit.update({
+            "schema_version": "shadow-budget-selection-v1",
+            "shadow_budget": shadow_budget.model_dump(mode="json"),
+            "target_policy_cash": policy_cash,
+            "policy_cash_held": policy_cash_held,
+            "post_cost_nav": nominal + cash,
+            "risk_asset_notional": nominal,
+            "allocation_mode": "SHADOW",
+            "unavailable_cash": restricted,
+            "budget_utilization": nominal / search.nominal_limit if search.nominal_limit else None,
+            "budget_unspent_available_cash": (
+                None if restricted is None or policy_cash_held is None
+                else max(_ZERO, cash - restricted - policy_cash_held)
+            ),
+            "unexecutable_under_budget": [
+                key for key, asset in roster.items()
+                if search.upper({}, key) < research_buy_units(asset.rule)[0]
+                or sum(asset.cost(research_buy_units(asset.rule)[0], fee_rate, slippage_rate))
+                > search.budget
+            ],
+        })
+        if not selected and (not roster or len(audit["unexecutable_under_budget"]) == len(roster)):
+            audit["status"] = "NO_EXECUTABLE_NEW_POSITION"
     return SelectionResult(selected, audit)

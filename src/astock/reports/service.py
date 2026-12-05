@@ -75,7 +75,7 @@ class ReportService:
     ) -> None:
         self.paths = paths
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
         self.policy = policy or load_report_policy(paths.report_policy)
         self.manifests = ReportManifestRepository(state, objects)
         self.path_resolver = path_resolver or ReportPathResolver(

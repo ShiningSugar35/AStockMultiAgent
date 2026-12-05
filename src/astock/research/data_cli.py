@@ -102,7 +102,7 @@ def register_research_data_commands(
         service = OfficialMacroCaptureService(
             InvestorOrchestrationStore(paths.state_db),
             config_path=paths.root / "configs" / "macro_current_releases_v1.yaml",
-            object_store=ImmutableRawObjectStore(paths.objects),
+            object_store=ImmutableRawObjectStore(paths.objects, state=state),
         )
         emit(service.compare_tushare(
             capture_artifact_id=capture_id, metric=metric, release_family=release_family,

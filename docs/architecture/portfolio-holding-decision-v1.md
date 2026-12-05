@@ -1,8 +1,8 @@
 # Portfolio & Holding Decision Architecture v1
 
-> 状态：v0.3.0 ETF 深度事实与独立 paper policy 扩展已正式发布；release baseline 为 `5567cab46195a5073a9bf5a4fc16acfe1ff35066`，annotated tag `v0.3.0` 不移动。历史 v0.2.0 release baseline `b776d0054b60d96f5c4da41b10926c1e583bc699` 与 tag `v0.2.0` 保持不变
-> 日期：2026-09-02
-> 边界：A 股 long-only 投研、组合研究、持仓复核和模拟交易建议；真实券商执行永久关闭。ETF 已有独立、effective-dated paper execution policy，但仓库默认关闭，且绝不复用 STOCK 交易规则。
+> 状态：CURRENT｜更新日期：2026-12-05
+> 边界：A 股 long-only 投研、组合研究、持仓复核和模拟交易建议。系统不提供真实券商执行。ETF 已有独立、effective-dated paper execution policy，仓库默认关闭，按其独立证券规则验收。
+> 历史发布：v0.3.0 ETF 深度事实与独立 paper policy 扩展的 release baseline 为 `5567cab46195a5073a9bf5a4fc16acfe1ff35066`，annotated tag `v0.3.0` 不移动；v0.2.0 release baseline 为 `b776d0054b60d96f5c4da41b10926c1e583bc699`，tag `v0.2.0` 保持。
 
 ## 1. 目标
 
@@ -45,6 +45,13 @@ UserDeclaredTradeCapture
 - 旧 `trades.md` 的 `IMPORT` 可显式幂等迁移到 `default`，`PAPER_FILL` 永远留在 paper lane；legacy Markdown 刷新失败时 canonical event 仍成立，重试只补投影。
 
 `ExternalAccountProjection` 按账户确定性回放 cash-known/cash、持仓数量与平均成本，多账户不会互串；`UserPortfolioSnapshot` 继续冻结默认持仓研究边界、最近 review 与 open orders。外部现金尚未形成账户事件时 `cash_known=false`，不推断 NAV。
+
+未来一次性或按月入金保存为版本化 `ExternalAccountInflowPlan`；计划金额不进入实际现金或可买资金，只有独立、已确认的经济事件改变账户事实。发生时间保留 EXACT/DATE_ONLY/MONTH_ONLY/UNKNOWN 精度，不能把日期不明补成精确成交时刻。成交数量与价格确定毛额；净额、费用、冻结现金和可卖数量按实际声明核对。缺费用或结算事实时保留相应 pending，不把未知费用填零。
+
+可买与可取现金分别投影。股票卖出后的默认可取时点按已登记权威交易日日历确定下一交易时段；券商已明确的有效可取时间优先，日历/结算依据缺失时保留待定，不用自然日加一。公开账户陈述入口形成原有 `ExternalAccountOperationReceipt`；组合研究读取账户快照，不向 paper ledger 写真实成交。
+
+迁移 `0082_external_account_projection_watermarks.sql` 在同一 SQLite 提交中为每个账户事件分配单调 commit_seq，并保存各人类投影的水位。投影提交前冻结 intent cutoff，文件替换与数据库确认之间中断可按既有事件重建；较早快照不能覆盖较新的账户/持仓投影。重试只补投影，不追加重复经济事实；人类 Markdown 从不成为反向修账的事实源。
+
 
 ### 2.2 模拟交易
 
@@ -99,7 +106,7 @@ ex-date 的单股经济财富按正式条款计算：
 - `HIERARCHICAL_RISK`；
 - `SHRINKAGE_MIN_VARIANCE` — Ledoit-Wolf covariance。
 
-新增 `PortfolioTransitionRequest / PortfolioTransitionReport`，将静态 target 变成 current-to-target transition：
+现有 `PortfolioTransitionRequest / PortfolioTransitionReport`，将静态 target 变成 current-to-target transition：
 
 ```text
 PortfolioAnalysisReport (CURRENT)
@@ -116,6 +123,13 @@ PortfolioAnalysisReport (CURRENT)
 ```
 
 所有正式股票 target 仍由 `PortfolioConstructionReport` 的 Committee-approved candidates 提供；PortfolioDecision 不接收 Candidate/ResearchSeed 直接变权重。
+
+有实际账户上下文的实施比较在同一账户修订、持仓、报价、NAV、可买资金和费用口径下比较“不交易、仅用新钱、卖出后替换”。`transaction_cost_penalty` 与 `minimum_objective_improvement` 控制同一成本后目标，不把卖出本身记成收益，也不让每个分支各自消耗全部现金。支持一笔卖出衔接多个买入及整数交易单位；可执行的已确认卖出收入进入对应方案资金，未知成交不能预支。
+
+超过硬风险上限时仍尝试当前允许的部分降险。T+1、可卖数量等导致不能一次降到目标时，报告本次可做数量、剩余超额与下次复评条件，不把整个方案静默提前终止。
+
+部分降险只接受净卖款为正的纯卖出，并采用同一报价、协方差和限额计算三组超额：A为原持仓与原NAV，B为原持仓与扣除候选真实费用后的NAV，C为候选持仓与同一费后NAV。所有维度须满足C≤B，且至少一项C<A。手续费引起不可售腿被动越限时，真实C仍进入残余披露；卖出对冲腿引起C>B则拒绝该候选。剩余超额为零的候选仍须重新通过完整普通校验，才可标为RESEARCH_PROJECTED，其余可行部分降险保持PARTIAL_RISK_REDUCTION。该结果没有交易执行权限。影子预算的毛买入限额、净风险增加空间和新开仓金额上限分别约束；轮换并非只能使用净新增额度。影子预算的来源与启用边界见 [市场状态控制](market-regime-control-v1.md)，现役默认全额部署合格标的的策略不由这些比较自动改变。
+
 
 ## 5. Target band 与 no-trade region
 
@@ -240,6 +254,11 @@ MILP 求解调用的 P50/P95 为 1.77/2.11 ms，状态为 OPTIMAL、gap 为 0；
 
 `HoldingReviewPack / PositionActionProposal` 现在携带 current quantity/weight、target band、target quantity range、implementation cost、portfolio effects、preconditions、reversal conditions 和 event severity。
 
+风险关注项沿现有 Catalyst Registry、监控服务和调度器分两层执行。第一层按冻结规则检查证据版本、时间窗和复评到期，无新证据或到期事项时不调用 LLM；实际触发后仅重算受影响研究模块，复用已取得的原件。原件更正、重大事项与期限到达分别保留触发身份，失败重试沿同一版本去重。
+
+研究观察列表与账户持仓的 `position_scope` 分开。后者绑定 ACTUAL/PAPER lane、账户、证券及持仓 episode，关闭的旧 episode 不继续推动新的仓位动作。迁移 `0081_catalyst_monitor_scope.sql` 保留既有 rowid 次序，并以规则输入哈希区分同一时点的真实修订；同一规则版本重放不制造新复评。关注项覆盖与明确失效条件沿完整研究合同检查，不把轮询次数当作研究质量。宿主真实唤醒、取证、复评至送达仍须实际运行回执，软件场景验证不代替这项启用证据。
+
+
 ## 9. Skill / Workflow 路由
 
 新增跨 Skill Workflow：
@@ -279,3 +298,7 @@ Broad stock complements 仍从证明过的 A-share Universe/Research Team 中发
 - 新闻 sentiment 不直接产生 position action；
 - unknown cash/NAV/risk tolerance remains unknown；
 - explicit hedge/short/futures/options remain unavailable until a separate fully specified instrument/margin/settlement/ledger project is admitted。
+
+### 成交已提交后的投影重试
+
+默认账户的外部成交先沿正式事务提交或识别同一事件，再刷新兼容交易和持仓文件。重复声明仍重试尚未完成的派生投影；若交易文件已有该成交而持仓文件落后，复用已记录交易进行重建。外部声明导入者在同一账户数据库的独立写事务内串行处理这一步，范围限定于采用该路径的调用者。可读文件写入实际账户工作区，配置项目根仅用于加载配置。外部账户Markdown继续消费pending/applied水位，防止旧快照覆盖较新展示；其他账户和工作区分别保留自己的事件及文件。

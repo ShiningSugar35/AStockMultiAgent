@@ -8,6 +8,7 @@ from typing import Any
 from uuid import uuid4
 
 from astock.core.hashing import canonical_json_bytes
+from astock.core.object_lifecycle import guard_object_references
 from astock.core.state import StateStore, utc_now_text
 from astock.schemas.candidates import (
     CandidateAuditReport,
@@ -550,6 +551,9 @@ class CandidateRepository:
         object_hash: str,
         input_hashes: list[str],
     ) -> None:
+        guard_object_references(
+            connection, required_hashes=[object_hash], referenced_values=input_hashes,
+        )
         serialized = json.dumps(input_hashes, separators=(",", ":"))
         existing = connection.execute(
             "SELECT type,schema_version,object_hash,input_hashes_json FROM artifact_registry "

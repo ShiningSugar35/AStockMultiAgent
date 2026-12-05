@@ -123,7 +123,7 @@ def _record_terminal(
 
     state = StateStore(service.store.path)
     runtime = state.path.parent
-    objects = ObjectStore(runtime / "objects" / "sha256")
+    objects = ObjectStore(runtime / "objects" / "sha256", state=state)
     identity = content_hash(payload.request.request_id)
     envelope = state.artifact_record(f"InvestorRequestEnvelope:{identity}")
     if envelope is None or envelope["type"] != "InvestorRequestEnvelope" or (

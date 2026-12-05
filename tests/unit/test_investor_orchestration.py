@@ -24,7 +24,7 @@ from astock.investor_orchestration.capabilities import (
     CapabilityPlanner,
 )
 from astock.investor_orchestration.gateway import InvestorAnswerGateway
-from astock.investor_orchestration.macro import OfficialMacroCaptureService
+from astock.investor_orchestration.macro import ImmutableRawObjectStore, OfficialMacroCaptureService
 from astock.investor_orchestration.models import (
     AdmissionStatus,
     CapabilityCoverageReceipt,
@@ -604,8 +604,8 @@ def test_macro_capture_is_raw_first_and_official_host_only(
     service = OfficialMacroCaptureService(
         store,
         config_path=PROJECT_ROOT / "configs/macro_current_releases_v1.yaml",
+        object_store=ImmutableRawObjectStore(object_root),
     )
-    service.object_store.root = object_root
     spec = service.spec("NBS", "latest-statistical-releases")
     snapshot = service.capture(
         spec,
@@ -638,8 +638,8 @@ def test_macro_structured_capture_replays_first_and_latest_vintages(
     service = OfficialMacroCaptureService(
         store,
         config_path=PROJECT_ROOT / "configs/macro_current_releases_v1.yaml",
+        object_store=ImmutableRawObjectStore(tmp_path / "objects"),
     )
-    service.object_store.root = tmp_path / "objects"
     spec = service.spec("NBS", "manufacturing-pmi-current")
     first_at = datetime(2026, 8, 31, 2, 0, tzinfo=UTC)
     first = service.capture(
@@ -735,8 +735,8 @@ def test_macro_structured_pboc_and_schema_drift_fail_closed(
     service = OfficialMacroCaptureService(
         store,
         config_path=PROJECT_ROOT / "configs/macro_current_releases_v1.yaml",
+        object_store=ImmutableRawObjectStore(tmp_path / "objects"),
     )
-    service.object_store.root = tmp_path / "objects"
     pboc = service.capture(
         service.spec("PBOC", "monetary-credit-social-financing-current"),
         recorded_content=(fixture_root / "pboc_financial_2026_07.html").read_bytes(),

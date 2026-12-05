@@ -152,7 +152,7 @@ class DirectSourceDistillationService:
 
     def __init__(self, state: StateStore, object_store: ObjectStore) -> None:
         self.state = state
-        self.object_store = object_store
+        self.object_store = object_store.bind_state(state)
         self.repository = DirectSourceDistillationRepository(state)
 
     @staticmethod

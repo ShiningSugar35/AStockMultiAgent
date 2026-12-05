@@ -73,6 +73,43 @@ def test_validation_cache_reuses_only_exact_context(tmp_path: Path) -> None:
     assert calls == 2
 
 
+def test_read_only_cache_verifies_misses_and_reuses_writer_proofs(tmp_path: Path) -> None:
+    from astock.core.errors import StorageError
+
+    state, objects, writer = _service(tmp_path)
+    read_state = StateStore(state.path, read_only=True)
+    reader = ResearchValidationCache(read_state, objects)
+    calls = 0
+
+    def validate() -> None:
+        nonlocal calls
+        calls += 1
+
+    def verify(cache: ResearchValidationCache):
+        return cache.verify_once(
+            artifact_id="Dummy:1", validator_hash=_hash("validator"), policy_hash=_hash("policy"),
+            identity_scope="fixture", fact_state_hash=_hash("facts"), validate=validate,
+        )
+
+    original_files = {p for p in objects.root.rglob("*") if p.is_file()}
+    first, hit = verify(reader)
+    assert not hit and calls == 1
+    assert original_files == {p for p in objects.root.rglob("*") if p.is_file()}
+    with read_state.connect() as connection:
+        count = connection.execute(
+            "SELECT COUNT(*) FROM research_validation_proof_cache"
+        ).fetchone()
+        assert count[0] == 0
+    assert objects.state is state
+    persisted, hit = verify(writer)
+    assert not hit and calls == 2 and persisted.cache_key == first.cache_key
+    cached, hit = verify(reader)
+    assert hit and calls == 2 and cached == persisted
+    objects.path_for(first.object_hash).write_bytes(b"changed fixture bytes")
+    with pytest.raises(StorageError, match="verification failed"):
+        verify(reader)
+
+
 def test_validation_cache_never_persists_failure(tmp_path: Path) -> None:
     _state, _objects, cache = _service(tmp_path)
     attempts = 0

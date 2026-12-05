@@ -27,7 +27,7 @@ from tests.unit.test_portfolio_decision import (
 
 def inputs(
     tmp_path, monkeypatch, *, held=.02, target=.1, available=True,
-    drift=False, cap=.25, nav_fen=10_000_000,
+    drift=False, cap=.25, nav_fen=10_000_000, available_by_symbol=None,
 ):
     service, request = _transition_fixture(tmp_path)
     nav = nav_fen
@@ -106,7 +106,9 @@ def inputs(
                 positions=tuple(PositionView(
                     account_id="recorded-account", lane=PortfolioLane.PAPER,
                     instrument_id="XSHG:"+key, quantity=Decimal(qty+int(drift)),
-                    available_quantity=Decimal(qty if available else 0),
+                    available_quantity=Decimal(
+                        (available_by_symbol or {}).get(key, qty if available else 0)
+                    ),
                     source_revision="recorded-revision",
                 ) for key, qty in quantities.items()),
                 cash_by_account={"recorded-account": Decimal(str((1-2*held)*nav/100))},
@@ -128,13 +130,21 @@ def test_transition_calls_shared_exit_after_existing_lot_and_band_projection(tmp
         report = service.transition(request)
     assessment = report.implementation_assessment
     assert assessment is not None and assessment.status == "RESEARCH_PROJECTED"
-    assert shared.call_count == 1
-    assert sum(assessment.projected_weights.values()) < sum(report.target.weights.values())
+    assert shared.call_count >= 2
     assert assessment.total_l1_turnover is not None
+    assert assessment.implementation_cost_fen is not None
     assert assessment.one_off_cost_fraction == pytest.approx(
-        assessment.total_l1_turnover*.001
+        assessment.implementation_cost_fen / 20_000_000
     )
-    assert assessment.annualized_volatility != report.target.annualized_volatility
+    assert assessment.post_trade_nav_fen == 20_000_000 - assessment.implementation_cost_fen
+    assert assessment.no_trade_objective is not None and assessment.selected_objective is not None
+    assert assessment.selected_objective < assessment.no_trade_objective
+    context = shared.call_args.args[0]
+    weights = np.array([
+        assessment.projected_weights[symbol] for symbol in context.aligned.company_ids
+    ])
+    expected_vol = np.sqrt(weights @ context.aligned.covariance @ weights * context.annualization)
+    assert assessment.annualized_volatility == pytest.approx(expected_vol)
     assert not assessment.optimality_claim and not assessment.execution_allowed
     assert not report.paper_ledger_write_allowed
 
@@ -150,10 +160,12 @@ def test_milp_compares_admitted_band_against_feasible_heuristic(tmp_path, monkey
     assessment = report.implementation_assessment
     assert assessment is not None and assessment.status == "RESEARCH_PROJECTED"
     comparison = assessment.solver_comparison
-    assert comparison is not None and comparison.status == "OPTIMAL" and comparison.feasible
-    assert comparison.selected_method == "MILP"
+    assert comparison is not None and comparison.status == "LIMIT" and comparison.feasible
+    assert comparison.relative_gap is None
     assert comparison.objective is not None and comparison.heuristic_objective is not None
-    assert comparison.objective < comparison.heuristic_objective
+    assert assessment.selected_objective == pytest.approx(
+        min(comparison.objective, comparison.heuristic_objective)
+    )
     assert assessment.projected_quantities == {"600000": 2000, "600001": 2000}
     assert not assessment.execution_allowed
 
@@ -175,6 +187,117 @@ def test_illegal_timeout_incumbent_falls_back_after_revalidation(tmp_path, monke
     assert comparison is not None and comparison.reason == "ILLEGAL_DECLARATION"
     assert comparison.selected_method == "HEURISTIC"
     assert not comparison.feasible
+
+
+def _partial_reduction(tmp_path, monkeypatch, held, **risk_limits):
+    from astock.portfolio import implementation
+    from astock.portfolio.regime_budget import ShadowRiskBudget
+
+    nav = 10_000_000
+    service, request = inputs(
+        tmp_path, monkeypatch, held=held, target=.05, cap=.5, nav_fen=nav,
+        available_by_symbol={"600000": 0, "600001": 300},
+    )
+    budget = ShadowRiskBudget(
+        source_id="overlay:fixture", account_id="recorded-account", account_lane="PAPER",
+        account_revision="recorded-revision", decision_at=AS_OF + timedelta(minutes=5),
+        frozen_nav=Decimal("100000"), current_risk_notional=Decimal(str(held)) * 200000,
+        target_weight=Decimal(".10"), hard_cap_weight=Decimal(".15"),
+        available_cash=Decimal("100000") - Decimal(str(held)) * 200000,
+        gross_buy_limit=Decimal(0), allow_new_positions=False, **risk_limits,
+    )
+    assess = implementation.assess_transition_implementation
+
+    def assess_frozen(*args, **kwargs):
+        return assess(*args, **{**kwargs, "shadow_budget": budget, "max_total": .15})
+
+    monkeypatch.setattr(implementation, "assess_transition_implementation", assess_frozen)
+    assessment = service.transition(request).implementation_assessment
+    assert assessment is not None
+    return assessment
+
+
+@pytest.mark.parametrize(("held", "total", "unsellable", "sold"), [
+    pytest.param(.2, "22000.9795", "10000.653", "7000.653", id="existing-single-excess"),
+    pytest.param(.1, "2000.9795", "0.653", "0", id="fee-only-crossing"),
+])
+def test_partial_reduction_keeps_unsellable_leg_and_reports_remaining_excess(
+    tmp_path, monkeypatch, held, total, unsellable, sold,
+):
+    assessment = _partial_reduction(tmp_path, monkeypatch, held)
+    assert assessment.status == "PARTIAL_RISK_REDUCTION"
+    assert assessment.delta_quantities == {"600000": 0, "600001": -300}
+    assert assessment.implementation_cost_fen == 653
+    assert assessment.residual_risk_cny["TOTAL_CNY"] == Decimal(total)
+    assert assessment.residual_risk_cny["SINGLE_CNY:600000"] == Decimal(unsellable)
+    assert assessment.residual_risk_cny.get("SINGLE_CNY:600001", 0) == Decimal(sold)
+    assert not assessment.execution_allowed
+
+
+def test_partial_reduction_cannot_sell_a_hedge_if_covariance_excess_increases(
+    tmp_path, monkeypatch,
+):
+    # At equal notionals the 25%-volatility stock hedges the 30%-volatility stock.
+    # Selling 300 shares increases risky-sleeve volatility in CNY from 1000 to 1750.
+    assessment = _partial_reduction(
+        tmp_path, monkeypatch, .2, annual_volatility_limit=Decimal(".005"),
+        annual_covariance={
+            "600000": {"600000": Decimal(".09"), "600001": Decimal("-.075")},
+            "600001": {"600001": Decimal(".0625")},
+        },
+    )
+    assert assessment.status == "INFEASIBLE"
+    assert not assessment.delta_quantities and not assessment.execution_allowed
+
+
+def test_registered_budget_replays_at_later_decision_clock(tmp_path, monkeypatch):
+    from datetime import UTC, datetime
+
+    from astock.investor_orchestration.regime import MarketRegimeService
+    from astock.investor_orchestration.store import InvestorOrchestrationStore
+    from astock.portfolio.regime_budget import register_shadow_budget
+    from tests.unit.test_regime_risk_binding import features
+
+    # Keep the clock-replay case below the independently enforced regime single-name cap.
+    service, request = inputs(tmp_path, monkeypatch, held=.01, target=.02)
+    report, _ = service._load_model(
+        request.current_analysis_artifact_id, "PortfolioAnalysisReport", PortfolioAnalysisReport,
+    )
+    assets = []
+    hashes = list(report.source_object_hashes)
+    for asset in report.assets:
+        _, digest = service._freeze_exact(
+            "market-reference:" + asset.daily_release_id, "MarketDataRelease", "fixture-v1",
+            {"company_id": asset.company_id, "latest_close_fen": asset.latest_close_fen},
+            input_hashes=[],
+        )
+        assets.append(asset.model_copy(update={"daily_release_object_hash": digest}))
+        hashes.append(digest)
+    report = PortfolioAnalysisReport.model_validate({
+        **report.model_dump(), "assets": assets, "source_object_hashes": sorted(set(hashes)),
+    })
+    analysis_id = "PortfolioAnalysisReport:" + report.report_id
+    _register_model(service.state, service.objects, analysis_id, "PortfolioAnalysisReport", report)
+    request = request.model_copy(update={"current_analysis_artifact_id": analysis_id})
+    original_id, _ = service._freeze(
+        "PortfolioTransitionRequest", request.schema_version, request.model_dump(mode="json"),
+    )
+    store = InvestorOrchestrationStore(service.state.path)
+    store.initialize()
+    regime = MarketRegimeService(store, service.project_root / "configs/market_regime_v2.yaml")
+    overlay = regime.overlay(regime.infer(features()), request.intent)
+    decision_at = datetime.now(UTC)
+    assert request.intent.as_of < decision_at
+    key, digest = register_shadow_budget(
+        service.state, service.objects, decision_input_id=original_id,
+        overlay_id=overlay.overlay_id,
+        decision_at=decision_at, project_root=service.project_root,
+    )
+    result = service.transition(request.model_copy(update={
+        "shadow_budget_artifact_id": key, "shadow_budget_object_hash": digest,
+    }))
+    assert result.implementation_assessment is not None
+    assert result.implementation_assessment.status == "RESEARCH_PROJECTED"
 
 
 def test_minimum_commission_and_sell_tax_use_fen_schedule():

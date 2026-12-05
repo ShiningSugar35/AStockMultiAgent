@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from astock.core.hashing import canonical_json_bytes, content_hash
+from astock.core.object_lifecycle import guard_object_references
 from astock.core.state import StateStore, utc_now_text
 from astock.schemas import DocumentPage, DocumentParseReport
 
@@ -36,6 +37,9 @@ class DocumentPageRepository:
         page_json = canonical_json_bytes(page.model_dump(mode="json")).decode("utf-8")
         manifest_hash = content_hash(page)
         with self.state.transaction() as connection:
+            guard_object_references(
+                connection, required_hashes=[page.text_object_sha256], referenced_values=page_json,
+            )
             existing = connection.execute(
                 "SELECT page_manifest_hash FROM document_page WHERE snapshot_id=? "
                 "AND page_number=? AND parser_version=?",
@@ -92,6 +96,11 @@ class DocumentPageRepository:
     ) -> None:
         report_json = canonical_json_bytes(report.model_dump(mode="json")).decode("utf-8")
         with self.state.transaction() as connection:
+            guard_object_references(
+                connection,
+                required_hashes=[h for h in (report.report_object_sha256,) if h],
+                referenced_values=report_json,
+            )
             existing = connection.execute(
                 "SELECT report_object_hash FROM document_parse_run WHERE parse_run_id=?",
                 (report.parse_run_id,),

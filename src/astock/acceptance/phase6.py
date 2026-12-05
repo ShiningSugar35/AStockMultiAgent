@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 from astock.committee import CommitteeService, load_committee_rules
 from astock.core.hashing import content_hash
+from astock.core.object_lifecycle import guard_object_references
 from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore
 from astock.documents import DocumentPageRepository, DocumentRepository
@@ -167,7 +168,7 @@ class Phase6RecordedService:
     ) -> None:
         self.project_root = project_root.resolve()
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
         self.parquet_root = parquet_root.resolve()
 
     def run(self, company_id: str) -> Phase6RecordedExecution:
@@ -1002,6 +1003,9 @@ class Phase6RecordedService:
             input_hashes=report.input_object_hashes,
         )
         with self.state.transaction() as connection:
+            guard_object_references(
+                connection, required_hashes=[object_ref.sha256], referenced_values=input_hash,
+            )
             existing = connection.execute(
                 "SELECT report_object_hash,input_hash FROM phase6_run_index WHERE run_id=?",
                 (report.run_id,),

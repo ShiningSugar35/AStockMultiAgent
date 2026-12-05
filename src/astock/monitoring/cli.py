@@ -299,7 +299,7 @@ def register_continuous_monitor_commands(
             error=error,
             at=datetime.now(UTC),
         )
-        emit({"status": "FAILED" if changed else "REJECTED", "task_id": task_id})
+        emit({"status": repo.task_status(task_id) if changed else "REJECTED", "task_id": task_id})
         if not changed:
             raise typer.Exit(code=2)
 

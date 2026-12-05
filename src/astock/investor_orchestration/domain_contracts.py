@@ -189,7 +189,7 @@ class DomainContractAudit:
                 raise ValueError("holding review has unresolved evidence or rule conflicts")
             from astock.research.lifecycle_repository import LifecycleRepository
 
-            repository = LifecycleRepository(self.verifier.read_state, self.verifier.objects)
+            repository = LifecycleRepository(self.verifier.read_state, self.verifier.read_objects)
             if output.plan_id is None:
                 raise ValueError("holding review is missing its canonical monitoring plan identity")
             plan = repository.get_plan(output.plan_id)
@@ -244,7 +244,7 @@ class DomainContractAudit:
                 or artifact_id != f"DecisionPack:{decision.decision_id}"):
             raise ValueError("committee decision cannot authorize this research scope")
         self._require_company(decision.company_id, request)
-        repository = CommitteeRepository(self.verifier.read_state, self.verifier.objects)
+        repository = CommitteeRepository(self.verifier.read_state, self.verifier.read_objects)
         bundle = repository.get_bundle(decision.bundle_id)
         if bundle is None:
             raise ValueError("committee decision is missing its frozen bundle")
@@ -257,7 +257,7 @@ class DomainContractAudit:
         rules = repository.get_rules(bundle.rules_version)
         if rules is None:
             raise ValueError("committee decision has no registered rules")
-        service = CommitteeService(self.verifier.read_state, self.verifier.objects, rules)
+        service = CommitteeService(self.verifier.read_state, self.verifier.read_objects, rules)
         if service.audit(decision.decision_id)["status"] != "PASS":
             raise ValueError("committee decision failed canonical audit")
 
@@ -422,7 +422,7 @@ class DomainContractAudit:
                 "AND p.artifact_type='ResearchTeamPlan' AND p.object_hash=? ORDER BY r.bundle_id",
                 (expected["InvestorRequestEnvelope"], expected["ResearchTeamPlan"]),
             ).fetchall()
-        repository = CommitteeRepository(self.verifier.read_state, self.verifier.objects)
+        repository = CommitteeRepository(self.verifier.read_state, self.verifier.read_objects)
         for row in rows:
             bundle = repository.get_bundle(str(row["bundle_id"]))
             if bundle is None:
@@ -564,7 +564,7 @@ class DomainContractAudit:
             return False
         team = ResearchTeamService(
             project_root=Path(__file__).resolve().parents[3],
-            state=self.verifier.read_state, objects=self.verifier.objects,
+            state=self.verifier.read_state, objects=self.verifier.read_objects,
         )
         return team.reviewed_financial_member(pack, quality[0], set(output.evidence_ids))
 
@@ -578,7 +578,7 @@ class DomainContractAudit:
         service = ResearchTeamService(
             project_root=Path(__file__).resolve().parents[3],
             state=self.verifier.read_state,
-            objects=self.verifier.objects,
+            objects=self.verifier.read_objects,
         )
         plan = service.get_plan(output.plan_id)
         if plan is None or plan.scope.value != "FULL_MARKET":

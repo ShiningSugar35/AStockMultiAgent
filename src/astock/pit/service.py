@@ -24,7 +24,7 @@ class PointInTimeService:
     ) -> None:
         self.repository = repository
         self.state = state
-        self.object_store = object_store
+        self.object_store = object_store.bind_state(state) if object_store is not None else None
 
     def create(
         self,

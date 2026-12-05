@@ -210,3 +210,98 @@ def test_single_trial_identity_binds_frequency_and_return_series():
     assert daily == diagnostic("DAILY")
     assert daily.diagnostic_id != diagnostic("MONTHLY").diagnostic_id
     assert daily.diagnostic_id != diagnostic("DAILY", 0.01).diagnostic_id
+
+
+@pytest.mark.parametrize("terminal", ["FAILED", "ABORTED"])
+def test_registered_search_never_hides_a_failed_or_aborted_run(tmp_path, monkeypatch, terminal):
+    from astock.experiments.cli import run_document
+    from astock.experiments.market_evaluator import CanonicalMarketEvaluator
+    from astock.experiments.selection_seal import ExperimentRunUnavailable
+    from astock.experiments.validation import make_plan
+    from astock.shadow.registered_trials import registered_search_diagnostic
+    from tests.unit.test_strategy_validation import canonical_fixture, register_canonical
+
+    _, governance = _services(tmp_path)
+    state, objects = governance.state, governance.objects
+    release, fixture = canonical_fixture()
+    registered = register_canonical(state, objects, release)
+    request = fixture.request.model_copy(update={
+        "analysis_timing": "DECLARED_BEFORE_ANALYSIS",
+        "hypothesis": "Fixed lagged momentum rule with no fitted parameters.",
+    })
+    run_document(make_plan(request), state, objects, registered)
+    first = registered_search_diagnostic(state, objects, request.study_id, NOW)
+    assert first["status"] == "NOT_APPLICABLE"
+    assert first["attempted_candidate_count"] == first["registered_series_count"] == 1
+
+    next_request = request.model_copy(update={"run_id": "failed-attempt"})
+    if terminal == "ABORTED":
+        def abort(*args, **kwargs):
+            raise KeyboardInterrupt()
+
+        monkeypatch.setattr(CanonicalMarketEvaluator, "evaluate", abort)
+        with pytest.raises(KeyboardInterrupt):
+            run_document(make_plan(next_request), state, objects, registered)
+    else:
+        with pytest.raises(ExperimentRunUnavailable):
+            run_document(make_plan(next_request), state, objects, "missing-release")
+    diagnostic = registered_search_diagnostic(state, objects, request.study_id, NOW)
+    assert {run["status"] for run in diagnostic["runs"]} == {"SUCCEEDED", terminal}
+    assert diagnostic["planned_candidate_count"] == 2
+    assert diagnostic["registered_series_count"] == 1
+    assert diagnostic["attempted_candidate_count"] == (2 if terminal == "ABORTED" else 1)
+    assert diagnostic["raw_n_sensitivity"] is None
+    assert diagnostic["status"] == "INSUFFICIENT_INPUT"
+    assert "ALL_TRIAL_RETURN_PANEL_INCOMPLETE" in diagnostic["finding_codes"]
+
+
+@pytest.mark.parametrize("changed", ["benchmark_id", "timestamps"])
+def test_registered_search_rejects_different_dates_or_benchmark(tmp_path, changed):
+    from astock.experiments.cli import run_document
+    from astock.experiments.selection_seal import RegisteredExperimentRun
+    from astock.experiments.validation import make_plan
+    from astock.shadow.registered_trials import registered_search_diagnostic
+    from tests.unit.test_strategy_validation import canonical_fixture, register_canonical
+
+    _, governance = _services(tmp_path)
+    state, objects = governance.state, governance.objects
+    release, plan = canonical_fixture()
+    artifact = register_canonical(state, objects, release)
+    run_document(plan, state, objects, artifact)
+    diagnostic = registered_search_diagnostic(state, objects, plan.request.study_id, NOW)
+    assert diagnostic["status"] == "INSUFFICIENT_INPUT"
+    assert "SINGLE_RULE_NOT_PREREGISTERED" in diagnostic["finding_codes"]
+    alternate = "another-index" if changed == "benchmark_id" else tuple(
+        stamp + timedelta(days=1) for stamp in plan.request.timestamps
+    )
+    another = make_plan(plan.request.model_copy(update={"run_id": "another", changed: alternate}))
+    assert RegisteredExperimentRun(state, objects, another, artifact).begin() is None
+    combined = registered_search_diagnostic(state, objects, plan.request.study_id, NOW)
+    assert "INCOMPARABLE_DATES_BENCHMARK_OR_MARKET_RELEASE" in combined["finding_codes"]
+    assert combined["raw_n_sensitivity"] is None
+
+
+def test_actual_test_label_end_extends_embargo_beyond_test_start(tmp_path):
+    from astock.market_data.official_calendar import load_official_trading_calendar
+    from astock.shadow.governance import default_prospective_governance_config
+
+    _, service = _services(tmp_path)
+    config = default_prospective_governance_config(
+        study_id="holding", effective_from=NOW, shadow_policy=service.shadow_policy, created_at=NOW,
+    ).model_copy(update={"purge_horizon_sessions": 1, "embargo_sessions": 1,
+                          "walk_forward_folds": 10})
+    # Twelve consecutive Shanghai trading sessions; the August 6 label ends on August 12.
+    august = [3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 17, 18]
+    starts = {str(day): datetime(2026, 8, day, 6, tzinfo=UTC) for day in august}
+    ends = {**starts, "6": starts["12"]}
+    calendar = load_official_trading_calendar(
+        PROJECT_ROOT / "configs/official_trading_calendar.yaml"
+    )
+    folds = service._purged_folds(starts, ends, config, calendar)
+    assert folds
+    tested = next(fold for fold in folds if "6" in fold.test_independence_unit_ids)
+    assert {"7", "10", "11", "12", "13"} <= set(tested.embargoed_independence_unit_ids)
+    later = next(fold for fold in folds if "10" in fold.test_independence_unit_ids)
+    assert "6" in later.purged_independence_unit_ids
+    assert "6" not in later.train_independence_unit_ids
+

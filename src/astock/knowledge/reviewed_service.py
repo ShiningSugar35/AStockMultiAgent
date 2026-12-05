@@ -277,7 +277,7 @@ class ReviewedBookSkillService:
         if embedding_backend.dimension != embedding_asset.dimension:
             raise ValueError("reviewed embedding backend dimension mismatch")
         self.state = state
-        self.object_store = object_store
+        self.object_store = object_store.bind_state(state)
         self.repository = ReviewedKnowledgeRepository(state, object_store)
         self.parquet_store = parquet_store
         self.semantic_config = semantic_config

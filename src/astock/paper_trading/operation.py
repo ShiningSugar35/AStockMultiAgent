@@ -24,6 +24,7 @@ from pydantic import ValidationError
 
 from astock.core.errors import FailureClass, PolicyError
 from astock.core.hashing import canonical_json_bytes, content_hash, sha256_bytes
+from astock.core.object_lifecycle import guard_object_references, publication_scope
 from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore
 from astock.market_data.reference import MarketReferenceService
@@ -662,7 +663,7 @@ class PaperOperationService:
         etf_execution_policy: ETFExecutionPolicy | None = None,
     ) -> None:
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
         self.ledger = ledger
         self.references = references
         self.fee_schedule = fee_schedule
@@ -675,6 +676,7 @@ class PaperOperationService:
         )
         self.etf_execution_policy = etf_execution_policy
 
+    @publication_scope()
     def execute(
         self,
         request: PaperOperationRequest,
@@ -823,6 +825,12 @@ class PaperOperationService:
         confirmation_json = paper_confirmation_bytes(confirmation).decode()
         confirmation_hash = paper_confirmation_hash(confirmation)
         with self.ledger.transaction() as connection:
+            guard_object_references(
+                connection, required_hashes=[
+                    request_object_hash, confirmation_object_hash, authorization_key_object_hash,
+                ],
+                referenced_values=[request_json, confirmation_json],
+            )
             account = connection.execute(
                 "SELECT 1 FROM paper_account WHERE account_id=?", (request.account_id,)
             ).fetchone()
@@ -1220,8 +1228,10 @@ class PaperOperationService:
             lot_size=ledger_lot_size,
             position_identity=(payload.market, instrument.instrument_id),
         )
+        stock_unit_hash = None
         if stock_unit is not None:
             ref = self.objects.put_json(stock_unit.model_dump(mode="json"))
+            stock_unit_hash = ref.sha256
             trading_rule_version += "+unit-v2:" + ref.sha256
         expires_at = (
             datetime.combine(local.date(), time(15, 0), _SHANGHAI)
@@ -1270,6 +1280,11 @@ class PaperOperationService:
                 previous_close_milli_yuan,
                 limit_bps,
                 int(is_st),
+            )
+            guard_object_references(
+                connection,
+                required_hashes=[stock_unit_hash] if stock_unit_hash is not None else [],
+                referenced_values=values,
             )
             if row is None:
                 connection.execute(
@@ -1386,6 +1401,7 @@ class PaperOperationService:
             )
             if existing is not None and tuple(existing) != expected:
                 raise _policy("Settlement policy identity collision")
+            guard_object_references(connection, required_hashes=[policy_ref.sha256])
             if existing is None:
                 connection.execute(
                     "INSERT INTO paper_settlement_policy(operation_id,calendar_release_id,"
@@ -1508,6 +1524,10 @@ class PaperOperationService:
             )
             if existing is not None and tuple(existing) != expected:
                 raise _policy("Mark snapshot identity collision")
+            guard_object_references(
+                connection, required_hashes=[snapshot_ref.sha256],
+                referenced_values=payload.daily_release_ids,
+            )
             if existing is None:
                 connection.execute(
                     "INSERT INTO paper_mark_snapshot(mark_id,operation_id,account_id,as_of,"
@@ -1560,6 +1580,7 @@ class PaperOperationService:
                 snapshot_ref.sha256,
                 self.clock().astimezone(UTC).isoformat(),
             )
+            guard_object_references(connection, required_hashes=[snapshot_ref.sha256])
             if existing is None:
                 connection.execute(
                     "INSERT INTO paper_recovery_snapshot(recovery_id,operation_id,status,"
@@ -1738,6 +1759,7 @@ class PaperOperationService:
             ).fetchone()
             if existing is not None and tuple(existing) != values:
                 raise _policy("Fee schedule version collision")
+            guard_object_references(connection, required_hashes=[ref.sha256])
             if existing is None:
                 connection.execute(
                     "INSERT INTO paper_fee_schedule_release(rule_version,schedule_hash,"
@@ -1769,6 +1791,7 @@ class PaperOperationService:
             ).fetchone()
             if existing is not None and tuple(existing) != values:
                 raise _policy("ETF execution policy version collision")
+            guard_object_references(connection, required_hashes=[ref.sha256])
             if existing is None:
                 connection.execute(
                     "INSERT INTO etf_execution_policy_release(rule_version,policy_hash,"
@@ -1805,8 +1828,9 @@ class PaperOperationService:
                     or existing["report_object_hash"] != report_ref.sha256
                 ):
                     raise _policy("Completed operation report identity collision")
+                guard_object_references(connection, required_hashes=[report_ref.sha256])
                 return
-            connection.execute(
+            cursor = connection.execute(
                 "UPDATE paper_operation_execution SET status=?,result_json=?,result_hash=?,"
                 "report_object_hash=?,completed_at=? WHERE operation_id=?",
                 (
@@ -1817,6 +1841,11 @@ class PaperOperationService:
                     now,
                     report.operation_id,
                 ),
+            )
+            if cursor.rowcount != 1:
+                raise RuntimeError("Paper operation execution disappeared")
+            guard_object_references(
+                connection, required_hashes=[report_ref.sha256], referenced_values=report.result,
             )
             self._transition(connection, report.operation_id, PaperOperationStatus.COMPLETE, now)
 
@@ -1877,6 +1906,7 @@ class PaperOperationService:
             ).fetchone()
             if existing is None:
                 raise RuntimeError("Paper operation execution disappeared")
+            guard_object_references(connection, referenced_values=result)
             if existing["status"] in {
                 PaperOperationStatus.COMMITTED.value,
                 PaperOperationStatus.COMPLETE.value,

@@ -158,7 +158,9 @@ class ResearchSeedProviderRouter:
         )
         self.minimum_rows_by_market = dict(minimum_rows_by_market)
         self.state = state
-        self.objects = objects
+        self.objects = (
+            objects.bind_state(state) if objects is not None and state is not None else objects
+        )
         self.source_breaker = SourceCircuitBreaker(state) if state is not None else None
         normalized_coverage: dict[Market, tuple[UniverseCoverageProvider, ...]] = {}
         for market, configured_provider in (coverage_providers or {}).items():
@@ -1287,7 +1289,7 @@ class ResearchSeedService:
     ) -> None:
         self.project_root = project_root
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
         self.provider = provider
         self.provider_registry = load_provider_registry(
             project_root / "configs" / "provider_registry.yaml"

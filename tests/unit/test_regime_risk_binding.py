@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +42,118 @@ def features(**updates: Any) -> MarketRegimeFeatureSnapshot:
     }
     values.update(updates)
     return MarketRegimeFeatureSnapshot(**values)
+
+
+@pytest.mark.parametrize(("risk_vol", "expected"),
+                         [(None, ".2"), ("0.000001", ".2"), (".4", ".25")])
+def test_shadow_risk_budget_uses_undiluted_risk_asset_volatility(service, risk_vol, expected):
+    snapshot = service.infer(features(), persist=False)
+    overlay = service.overlay(snapshot, {"max_total_exposure": 1, "minimum_cash_weight": 0,
+                                        "max_single_position": 1}, persist=False)
+    inputs = dict(frozen_nav=Decimal(100000), current_risk_notional=Decimal(20000),
+                  available_cash=Decimal(80000), target_volatility=Decimal(".1"),
+                  risk_asset_volatility=Decimal(risk_vol) if risk_vol else None)
+    budget = service.shadow_budget(snapshot, overlay, decision_at=snapshot.as_of, **inputs)
+    assert budget.hard_cap_weight == Decimal(expected)
+    with pytest.raises(ValueError, match="unexpired"):
+        service.shadow_budget(snapshot, overlay, decision_at=snapshot.expires_at, **inputs)
+
+
+def test_shadow_drawdown_pressure_recovers_on_verified_units(service):
+    snapshot = service.infer(features(), persist=False)
+    overlay = service.overlay(snapshot, {"max_total_exposure": 1, "minimum_cash_weight": 0,
+                                        "max_single_position": 1}, persist=False)
+    inputs = dict(decision_at=snapshot.as_of, frozen_nav=Decimal(100000),
+                  current_risk_notional=Decimal(20000), available_cash=Decimal(80000))
+    trough = service.shadow_budget(snapshot, overlay,
+                                   verified_unit_nav=[Decimal(1), Decimal(".70")],
+                                   **inputs)
+    recovery = service.shadow_budget(snapshot, overlay,
+                                     verified_unit_nav=[Decimal(1), Decimal(".70"), Decimal(".95")],
+                                     **inputs)
+    assert trough.hard_cap_weight == Decimal(".25")
+    assert recovery.hard_cap_weight == Decimal(1)
+    assert trough.target_weight <= recovery.target_weight
+
+
+def test_stock_rotation_keeps_gross_authority_when_net_increase_is_zero(service):
+    snapshot = service.infer(features(), persist=False)
+    overlay = service.overlay(snapshot, {"max_total_exposure": 1, "minimum_cash_weight": 0,
+                                         "max_single_position": 1}, persist=False)
+    flat = service.shadow_budget(snapshot, overlay, decision_at=snapshot.as_of,
+                                 frozen_nav=Decimal(100000),
+                                 current_risk_notional=Decimal(0), available_cash=Decimal(100000))
+    deployed = service.shadow_budget(snapshot, overlay, decision_at=snapshot.as_of,
+                                 frozen_nav=Decimal(100000),
+                                     current_risk_notional=flat.target_weight * Decimal(100000),
+                                     available_cash=flat.target_cash)
+    assert deployed.net_increase_limit == 0
+    assert deployed.gross_buy_limit == flat.gross_buy_limit > 0
+
+
+def test_register_flat_budget_replays_real_overlay_receipt_and_refuses_unrelated_source(tmp_path):
+    from astock.investor_orchestration.full_research import FullResearchRecommendationService
+    from astock.portfolio.regime_budget import ShadowRiskBudget, register_shadow_budget
+    from tests.unit.test_full_research_recommendation import _build_receipt, _request
+
+    store = InvestorOrchestrationStore(tmp_path / "state.sqlite")
+    store.initialize()
+    research = FullResearchRecommendationService(store)
+    assert research.state is not None and research.objects is not None
+    receipt = _build_receipt(research, _request("本金10万元，请推荐股票"))
+    service = MarketRegimeService(store, ROOT / "configs/market_regime_v2.yaml")
+    snapshot = service.infer(features())
+    overlay = service.overlay(snapshot, None)
+    decision_at = datetime.now(UTC)
+    key, sha = register_shadow_budget(
+        research.state, research.objects, decision_input_id=receipt.receipt_id,
+        overlay_id=overlay.overlay_id, decision_at=decision_at, project_root=ROOT,
+    )
+    assert key == f"ShadowRiskBudget:{sha}"
+    budget = ShadowRiskBudget.model_validate_json(research.objects.get_bytes(sha))
+    assert budget.available_cash == budget.frozen_nav == receipt.portfolio.capital
+    assert budget.decision_input_id == receipt.receipt_id
+    selection = research.build_shadow_portfolio(receipt, budget)
+    assert selection.audit["risk_asset_notional"] <= budget.hard_notional
+    unrelated = next(iter(receipt.input_artifact_hashes))
+    with pytest.raises(ValueError, match="registered research receipt"):
+        register_shadow_budget(
+            research.state, research.objects, decision_input_id=unrelated,
+            overlay_id=overlay.overlay_id, decision_at=decision_at, project_root=ROOT,
+        )
+
+
+def test_late_registered_transition_cannot_backdate_an_account_budget(tmp_path: Path):
+    from astock.core.object_store import ObjectStore
+    from astock.core.state import StateStore
+    from astock.portfolio.regime_budget import register_shadow_budget
+    from astock.schemas.portfolio_decision import PortfolioTransitionRequest
+
+    store = InvestorOrchestrationStore(tmp_path / "state.sqlite")
+    store.initialize()
+    state = StateStore(store.path)
+    objects = ObjectStore(tmp_path / "objects" / "sha256", state=state)
+    service = MarketRegimeService(store, ROOT / "configs/market_regime_v2.yaml")
+    snapshot = service.infer(features())
+    intent = PortfolioIntentProfile(portfolio_id="sample", as_of=snapshot.as_of)
+    overlay = service.overlay(snapshot, intent)
+    decision_at = datetime.now(UTC)
+    request = PortfolioTransitionRequest(
+        current_analysis_artifact_id="analysis", target_construction_artifact_id="target",
+        intent=intent, implementation_account_id="sample", implementation_lane="ACTUAL",
+        portfolio_nav_fen=100000,
+    )
+    reference = objects.put_json(request.model_dump(mode="json"))
+    key = f"PortfolioTransitionRequest:{reference.sha256}"
+    state.register_artifact(artifact_id=key, artifact_type="PortfolioTransitionRequest",
+                            schema_version=request.schema_version, object_hash=reference.sha256,
+                            input_hashes=[])
+    record = state.artifact_record(key)
+    assert record is not None
+    assert intent.as_of <= decision_at < datetime.fromisoformat(record["created_at"])
+    with pytest.raises(ValueError, match="registered after the frozen budget decision"):
+        register_shadow_budget(state, objects, decision_input_id=key, overlay_id=overlay.overlay_id,
+                               decision_at=decision_at, project_root=ROOT)
 
 
 def test_canonical_portfolio_intent_fields_are_not_ignored(service: MarketRegimeService) -> None:

@@ -14,6 +14,7 @@ from typing import Protocol, runtime_checkable
 from uuid import uuid4
 
 from astock.core.hashing import content_hash
+from astock.core.object_lifecycle import ObjectLifecycle, guard_object_references
 from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore
 from astock.investor_orchestration.run_ownership import schedule_run_ownership
@@ -69,7 +70,7 @@ class CurrentResearchSlaService:
         clock: Clock | None = None,
     ) -> None:
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
         self.clock = clock or (lambda: datetime.now(UTC))
 
     # ------------------------------------------------------------------ targets
@@ -180,6 +181,10 @@ class CurrentResearchSlaService:
                         created_at.isoformat(),
                         now.isoformat(),
                     ),
+                )
+                guard_object_references(
+                    connection, required_hashes=[ref.sha256],
+                    referenced_values=record.model_dump(mode="json"),
                 )
             self._sync_subject_registry(record)
             return record
@@ -396,6 +401,10 @@ class CurrentResearchSlaService:
         self._validate_task_graph(tasks)
         if legacy_batch_caller is not None:
             self._batch_input_contract(tasks)
+        task_objects = [
+            (task, self.objects.put_json(task.model_dump(mode="json")).sha256)
+            for task in tasks
+        ]
         with self.state.transaction() as connection:
             existing_row = connection.execute(
                 "SELECT object_hash FROM research_scheduler_run WHERE request_id=?", (request_id,)
@@ -441,9 +450,9 @@ class CurrentResearchSlaService:
                     now.isoformat(),
                 ),
             )
-            for task in tasks:
-                ref = self.objects.put_json(task.model_dump(mode="json"))
-                self._insert_task(connection, task, ref.sha256)
+            guard_object_references(connection, required_hashes=[run_ref.sha256])
+            for task, object_hash in task_objects:
+                self._insert_task(connection, task, object_hash)
         return run
 
     @staticmethod
@@ -979,9 +988,8 @@ class CurrentResearchSlaService:
             "expected_output_schema": expected_output_schema,
             "dependency_fingerprint": dependency_fingerprint,
         }
-        # Single transaction covers current identity, pending reuse, retry count,
-        # and creation. Concurrent callers cannot allocate the same round twice.
-        with self.state.transaction() as connection:
+        # Prepare bytes without a writer lock, then recheck identity and retry state.
+        with closing(self.state.connect()) as connection:
             task_row = connection.execute(
                 "SELECT object_hash FROM research_scheduler_task WHERE task_id=?", (task_id,)
             ).fetchone()
@@ -1048,29 +1056,87 @@ class CurrentResearchSlaService:
                 deadline_at=run.deadline_at,
                 created_at=now,
             )
-            ref = self.objects.put_json(packet.model_dump(mode="json"))
-            connection.execute(
-                "INSERT INTO research_llm_takeover("
-                "packet_id,request_id,run_id,task_id,generation,round_index,status,"
-                "dependency_fingerprint,packet_object_hash,result_artifact_id,result_object_hash,"
-                "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (
-                    packet.packet_id,
-                    request_id,
-                    run.run_id,
-                    task.task_id,
-                    run.generation,
-                    round_index,
-                    "PENDING",
-                    dependency_fingerprint,
-                    ref.sha256,
-                    None,
-                    None,
-                    now.isoformat(),
-                    now.isoformat(),
-                ),
+        ref = self.objects.put_json(packet.model_dump(mode="json"))
+        with self.state.transaction() as connection:
+            stored = self._insert_takeover_packet(connection, task, run, packet, ref.sha256, rows)
+        if stored != packet and ref.publication_claim:
+            ObjectLifecycle(self.state, self.objects.root).release_publication(
+                ref.publication_claim,
             )
-            return packet
+        return stored
+
+    def _insert_takeover_packet(
+        self, connection: sqlite3.Connection, task: ResearchSchedulerTask,
+        run: ResearchSchedulerRun, packet: LlmTakeoverPacket, object_hash: str,
+        previous_rounds: Sequence[sqlite3.Row],
+    ) -> LlmTakeoverPacket:
+        task_row = connection.execute(
+            "SELECT object_hash FROM research_scheduler_task WHERE task_id=?", (task.task_id,),
+        ).fetchone()
+        rounds = connection.execute(
+            "SELECT round_index,status,packet_object_hash FROM research_llm_takeover "
+            "WHERE task_id=? AND generation=? ORDER BY round_index",
+            (task.task_id, run.generation),
+        ).fetchall()
+        if (
+            task_row is None
+            or ResearchSchedulerTask.model_validate_json(
+                self.objects.get_bytes(str(task_row["object_hash"]))
+            ) != task
+            or self._run_from_connection(connection, run.run_id) != run
+        ):
+            raise ValueError("LLM takeover identity changed during preparation")
+        if self._deadline_hit(run, self.clock()):
+            raise ValueError("LLM takeover cannot start after the request deadline")
+        if [tuple(row) for row in rounds] != [tuple(row) for row in previous_rounds]:
+            return self._reuse_concurrent_takeover(connection, packet, previous_rounds, rounds)
+        guard_object_references(
+            connection, required_hashes=[object_hash],
+            referenced_values=packet.dependency_fingerprint,
+        )
+        connection.execute(
+            "INSERT INTO research_llm_takeover("
+            "packet_id,request_id,run_id,task_id,generation,round_index,status,"
+            "dependency_fingerprint,packet_object_hash,result_artifact_id,result_object_hash,"
+            "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                packet.packet_id,
+                packet.request_id,
+                run.run_id,
+                task.task_id,
+                run.generation,
+                packet.round_index,
+                "PENDING",
+                packet.dependency_fingerprint,
+                object_hash,
+                None,
+                None,
+                packet.created_at.isoformat(),
+                packet.created_at.isoformat(),
+            ),
+        )
+        return packet
+
+    def _reuse_concurrent_takeover(
+        self, connection: sqlite3.Connection, packet: LlmTakeoverPacket,
+        previous_rounds: Sequence[sqlite3.Row], rounds: Sequence[sqlite3.Row],
+    ) -> LlmTakeoverPacket:
+        if (
+            len(rounds) != len(previous_rounds) + 1
+            or [tuple(row) for row in rounds[:-1]] != [tuple(row) for row in previous_rounds]
+            or str(rounds[-1]["status"]) != "PENDING"
+            or int(rounds[-1]["round_index"]) != packet.round_index
+        ):
+            raise ValueError("LLM takeover retry state changed during preparation")
+        object_hash = str(rounds[-1]["packet_object_hash"])
+        stored = LlmTakeoverPacket.model_validate_json(self.objects.get_bytes(object_hash))
+        if stored.model_dump(exclude={"created_at"}) != packet.model_dump(exclude={"created_at"}):
+            raise ValueError("pending LLM takeover contract has changed")
+        guard_object_references(
+            connection, required_hashes=[object_hash],
+            referenced_values=stored.dependency_fingerprint,
+        )
+        return stored
 
     def _validated_takeover_write_paths(self, paths: Sequence[str]) -> list[str]:
         project_root = self.state.migrations_dir.parent.resolve()
@@ -1137,9 +1203,29 @@ class CurrentResearchSlaService:
             self.objects.get_bytes(str(artifact["object_hash"]))
             validate_result(artifact_id)
         result_ref = self.objects.put_json(result.model_dump(mode="json"))
+        now = self.clock()
+        with closing(self.state.connect()) as preparation_connection:
+            preparation_run = self._run_from_connection(preparation_connection, packet.run_id)
+            preparation_tasks = {
+                item.task_id: item
+                for item in self._tasks_from_connection(preparation_connection, packet.run_id)
+            }
+        if preparation_run != run or preparation_tasks.get(packet.task_id) != task:
+            raise ValueError("stale LLM takeover preparation rejected")
+        resolved = result.status is LlmTakeoverResultStatus.RESOLVED
+        prepared_task = None
+        prepared_resume = None
+        if resolved:
+            prepared_task = self._prepare_task_transition(
+                run, task, ResearchSchedulerTaskStatus.COMPLETED,
+                result_artifact_id=artifact_id, at=now,
+            )
+            resumed_tasks = {**preparation_tasks, task.task_id: prepared_task[0]}
+            prepared_resume = self._prepare_takeover_resume(
+                run, packet.task_id, resumed_tasks, at=now,
+            )
         with self.state.transaction() as connection:
-            # Validation may be slow; recheck both time and persistent identities after it.
-            now = self.clock()
+            # CAS preparation is outside the write lock; recheck time and every input here.
             current_run = self._run_from_connection(connection, packet.run_id)
             current_tasks = {
                 item.task_id: item
@@ -1150,10 +1236,11 @@ class CurrentResearchSlaService:
                 "SELECT status,packet_object_hash FROM research_llm_takeover WHERE packet_id=?",
                 (packet.packet_id,),
             ).fetchone()
-            if self._deadline_hit(current_run, now):
+            if self._deadline_hit(current_run, self.clock()):
                 raise ValueError("LLM takeover result arrived after the request deadline")
             if (
                 current_run != run
+                or current_tasks != preparation_tasks
                 or current_task != task
                 or current_packet is None
                 or str(current_packet["status"]) != "PENDING"
@@ -1165,15 +1252,9 @@ class CurrentResearchSlaService:
                 ResearchSchedulerTaskStatus.CANCELLED,
             }:
                 raise ValueError("LLM takeover requires a failed or cancelled task")
-            resolved = result.status is LlmTakeoverResultStatus.RESOLVED
-            if resolved:
-                self._transition_cached_task(
-                    connection,
-                    current_run,
-                    current_task,
-                    ResearchSchedulerTaskStatus.COMPLETED,
-                    result_artifact_id=artifact_id,
-                    at=now,
+            if prepared_task is not None:
+                self._persist_task_transition(
+                    connection, current_run, current_task, *prepared_task,
                 )
             cursor = connection.execute(
                 "UPDATE research_llm_takeover SET status=?,result_artifact_id=?,"
@@ -1189,21 +1270,22 @@ class CurrentResearchSlaService:
             )
             if cursor.rowcount != 1:
                 raise ValueError("stale LLM takeover write rejected")
-            if not resolved:
-                return current_run
-            return self._resume_after_takeover(
-                current_run, packet.task_id, at=now, connection=connection
+            guard_object_references(
+                connection, required_hashes=[result_ref.sha256],
+                referenced_values=artifact_id if resolved else None,
             )
+            if prepared_resume is None:
+                return current_run
+            return self._resume_after_takeover(prepared_resume, connection=connection)
 
-    def _resume_after_takeover(
-        self,
-        run: ResearchSchedulerRun,
-        repaired_task_id: str,
-        *,
-        at: datetime,
-        connection: sqlite3.Connection,
-    ) -> ResearchSchedulerRun:
-        tasks = {task.task_id: task for task in self._tasks_from_connection(connection, run.run_id)}
+    def _prepare_takeover_resume(
+        self, run: ResearchSchedulerRun, repaired_task_id: str,
+        tasks: Mapping[str, ResearchSchedulerTask], *, at: datetime,
+    ) -> tuple[
+        ResearchSchedulerRun, str,
+        list[tuple[ResearchSchedulerTask, str, ResearchSchedulerTaskStatus]],
+    ]:
+        tasks = dict(tasks)
         reverse: dict[str, set[str]] = {}
         for task in tasks.values():
             for dependency in task.dependencies:
@@ -1260,6 +1342,18 @@ class CurrentResearchSlaService:
             ).model_dump()
         )
         run_ref = self.objects.put_json(resumed.model_dump(mode="json"))
+        return resumed, run_ref.sha256, updated_tasks
+
+    def _resume_after_takeover(
+        self,
+        prepared: tuple[
+            ResearchSchedulerRun, str,
+            list[tuple[ResearchSchedulerTask, str, ResearchSchedulerTaskStatus]],
+        ],
+        *, connection: sqlite3.Connection,
+    ) -> ResearchSchedulerRun:
+        resumed, run_object_hash, updated_tasks = prepared
+        at = resumed.updated_at
         for updated, object_hash, old_status in updated_tasks:
             cursor = connection.execute(
                 "UPDATE research_scheduler_task SET status=?,lease_owner=NULL,"
@@ -1277,13 +1371,14 @@ class CurrentResearchSlaService:
             )
             if cursor.rowcount != 1:
                 raise ValueError("stale takeover descendant write rejected")
+            guard_object_references(connection, required_hashes=[object_hash])
         cursor = connection.execute(
             "UPDATE research_scheduler_run SET status=?,finished_at=NULL,"
             "object_hash=?,updated_at=? "
             "WHERE run_id=? AND generation=?",
             (
                 ResearchSchedulerRunStatus.RUNNING.value,
-                run_ref.sha256,
+                run_object_hash,
                 at.isoformat(),
                 resumed.run_id,
                 resumed.generation,
@@ -1291,6 +1386,7 @@ class CurrentResearchSlaService:
         )
         if cursor.rowcount != 1:
             raise ValueError("stale takeover run write rejected")
+        guard_object_references(connection, required_hashes=[run_object_hash])
         return resumed
 
     def recover_expired_tasks(self, run_id: str) -> int:
@@ -1299,37 +1395,35 @@ class CurrentResearchSlaService:
             return self._recover_expired_tasks_owned(run_id)
 
     def _recover_expired_tasks_owned(self, run_id: str) -> int:
-        recovered = 0
-        with self.state.transaction() as connection:
+        with closing(self.state.connect()) as connection:
             run = self._run_from_connection(connection, run_id)
-            if run.status not in {
-                ResearchSchedulerRunStatus.PENDING,
-                ResearchSchedulerRunStatus.RUNNING,
-            }:
-                return 0
-            now = self.clock()
-            for task in self._tasks_from_connection(connection, run_id):
-                if task.status is not ResearchSchedulerTaskStatus.RUNNING:
-                    continue
-                if (
-                    not self._deadline_hit(run, now)
-                    and task.lease_expires_at is not None
-                    and task.lease_expires_at > now
-                ):
-                    continue
-                deadline_hit = self._deadline_hit(run, now)
-                self._transition_cached_task(
-                    connection,
-                    run,
-                    task,
-                    ResearchSchedulerTaskStatus.CANCELLED
-                    if deadline_hit
-                    else ResearchSchedulerTaskStatus.READY,
-                    error_code="REQUEST_DEADLINE_EXCEEDED" if deadline_hit else None,
-                    at=now,
-                )
-                recovered += 1
-        return recovered
+            tasks = self._tasks_from_connection(connection, run_id)
+        if run.status not in {
+            ResearchSchedulerRunStatus.PENDING, ResearchSchedulerRunStatus.RUNNING,
+        }:
+            return 0
+        now = self.clock()
+        prepared: list[tuple[ResearchSchedulerTask, ResearchSchedulerTask, str]] = []
+        for task in tasks:
+            if task.status is not ResearchSchedulerTaskStatus.RUNNING:
+                continue
+            deadline_hit = self._deadline_hit(run, now)
+            if (
+                not deadline_hit and task.lease_expires_at is not None
+                and task.lease_expires_at > now
+            ):
+                continue
+            updated, object_hash = self._prepare_task_transition(
+                run, task,
+                ResearchSchedulerTaskStatus.CANCELLED
+                if deadline_hit else ResearchSchedulerTaskStatus.READY,
+                error_code="REQUEST_DEADLINE_EXCEEDED" if deadline_hit else None, at=now,
+            )
+            prepared.append((task, updated, object_hash))
+        with self.state.transaction() as connection:
+            for task, updated, object_hash in prepared:
+                self._persist_task_transition(connection, run, task, updated, object_hash)
+        return len(prepared)
 
     @staticmethod
     def _task_contract(tasks: Sequence[ResearchSchedulerTask]) -> list[tuple]:
@@ -1400,6 +1494,10 @@ class CurrentResearchSlaService:
 
     @staticmethod
     def _insert_task(connection, task: ResearchSchedulerTask, object_hash: str) -> None:
+        guard_object_references(
+            connection, required_hashes=[object_hash],
+            referenced_values=[task.input_fingerprint, task.result_artifact_id],
+        )
         connection.execute(
             "INSERT INTO research_scheduler_task("
             "task_id,run_id,node_id,candidate_id,category,status,dependencies_json,input_fingerprint,"
@@ -1455,6 +1553,18 @@ class CurrentResearchSlaService:
             self.objects.get_bytes(str(row["object_hash"]))
         )
 
+    def _task_snapshot(
+        self, connection: sqlite3.Connection, task_id: str,
+    ) -> tuple[str, ResearchSchedulerTask]:
+        """Keep the exact persisted byte hash, including legacy serialized fields."""
+        row = connection.execute(
+            "SELECT object_hash FROM research_scheduler_task WHERE task_id=?", (task_id,),
+        ).fetchone()
+        if row is None:
+            raise ValueError("research scheduler task is unavailable")
+        digest = str(row["object_hash"])
+        return digest, ResearchSchedulerTask.model_validate_json(self.objects.get_bytes(digest))
+
     def _transition_tasks_running(
         self,
         tasks: Sequence[ResearchSchedulerTask],
@@ -1477,17 +1587,22 @@ class CurrentResearchSlaService:
 
         if not tasks:
             return ()
+        if connection.in_transaction:
+            raise ValueError("Task CAS preparation requires an unlocked connection")
         lease_expires_at = (
             min(run.deadline_at, at + timedelta(minutes=10))
             if run.overall_deadline_enforced
             else at + timedelta(minutes=10)
         )
-        updated_rows: list[tuple[ResearchSchedulerTask, str, ResearchSchedulerTaskStatus]] = []
+        updated_rows: list[tuple[ResearchSchedulerTask, str, ResearchSchedulerTaskStatus, str]] = []
         for task in tasks:
             if task.run_id != run.run_id or task.generation != run.generation:
                 raise ValueError("stale research task generation cannot mutate current state")
             if task.status is not ResearchSchedulerTaskStatus.READY:
                 raise ValueError("only READY research tasks may be started")
+            original_hash, original = self._task_snapshot(connection, task.task_id)
+            if original != task:
+                raise ValueError("stale research task snapshot cannot mutate current state")
             updated = ResearchSchedulerTask.model_validate(
                 task.model_copy(
                     update={
@@ -1504,15 +1619,19 @@ class CurrentResearchSlaService:
                 ).model_dump()
             )
             ref = self.objects.put_json(updated.model_dump(mode="json"))
-            updated_rows.append((updated, ref.sha256, task.status))
+            updated_rows.append((
+                updated, ref.sha256, task.status, original_hash,
+            ))
         connection.execute("BEGIN IMMEDIATE")
         try:
-            for updated, object_hash, expected_status in updated_rows:
+            for updated, object_hash, expected_status, expected_hash in updated_rows:
                 cursor = connection.execute(
                     "UPDATE research_scheduler_task SET status=?,lease_owner=?,lease_expires_at=?,"
                     "started_at=?,finished_at=NULL,result_artifact_id=NULL,"
                     "error_code=NULL,object_hash=?,updated_at=? "
-                    "WHERE task_id=? AND run_id=? AND generation=? AND status=?",
+                    "WHERE task_id=? AND run_id=? AND generation=? AND status=? AND object_hash=? "
+                    "AND EXISTS(SELECT 1 FROM research_scheduler_run "
+                    "WHERE run_id=? AND generation=? AND status=?)",
                     (
                         ResearchSchedulerTaskStatus.RUNNING.value,
                         updated.lease_owner,
@@ -1524,31 +1643,28 @@ class CurrentResearchSlaService:
                         run.run_id,
                         run.generation,
                         expected_status.value,
+                        expected_hash,
+                        run.run_id,
+                        run.generation,
+                        run.status.value,
                     ),
                 )
                 if cursor.rowcount != 1:
                     raise ValueError("stale research scheduler write rejected")
+                guard_object_references(connection, required_hashes=[object_hash])
             connection.commit()
         except Exception:
             connection.rollback()
             raise
-        return tuple(item for item, _, _ in updated_rows)
+        return tuple(item for item, _, _, _ in updated_rows)
 
-    def _transition_cached_task(
-        self,
-        connection: sqlite3.Connection,
-        run: ResearchSchedulerRun,
-        task: ResearchSchedulerTask,
-        status: ResearchSchedulerTaskStatus,
-        *,
-        result_artifact_id: str | None = None,
-        error_code: str | None = None,
-        lease_owner: str | None = None,
-        lease_expires_at: datetime | None = None,
+    def _prepare_task_transition(
+        self, run: ResearchSchedulerRun, task: ResearchSchedulerTask,
+        status: ResearchSchedulerTaskStatus, *,
+        result_artifact_id: str | None = None, error_code: str | None = None,
+        lease_owner: str | None = None, lease_expires_at: datetime | None = None,
         at: datetime,
-    ) -> ResearchSchedulerTask:
-        """Persist one task transition without reopening or rereading SQLite."""
-
+    ) -> tuple[ResearchSchedulerTask, str]:
         if task.run_id != run.run_id or task.generation != run.generation:
             raise ValueError("stale research task generation cannot mutate current state")
         started_at = task.started_at
@@ -1589,6 +1705,45 @@ class CurrentResearchSlaService:
             ).model_dump()
         )
         ref = self.objects.put_json(updated.model_dump(mode="json"))
+        return updated, ref.sha256
+
+    def _transition_cached_task(
+        self,
+        connection: sqlite3.Connection,
+        run: ResearchSchedulerRun,
+        task: ResearchSchedulerTask,
+        status: ResearchSchedulerTaskStatus,
+        *,
+        result_artifact_id: str | None = None,
+        error_code: str | None = None,
+        lease_owner: str | None = None,
+        lease_expires_at: datetime | None = None,
+        at: datetime,
+    ) -> ResearchSchedulerTask:
+        """Prepare immutable bytes before this connection's short writer transaction."""
+        if connection.in_transaction:
+            raise ValueError("Task CAS preparation requires an unlocked connection")
+        updated, object_hash = self._prepare_task_transition(
+            run, task, status, result_artifact_id=result_artifact_id, error_code=error_code,
+            lease_owner=lease_owner, lease_expires_at=lease_expires_at, at=at,
+        )
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            result = self._persist_task_transition(connection, run, task, updated, object_hash)
+            connection.commit()
+            return result
+        except BaseException:
+            connection.rollback()
+            raise
+
+    def _persist_task_transition(
+        self, connection: sqlite3.Connection, run: ResearchSchedulerRun,
+        task: ResearchSchedulerTask, updated: ResearchSchedulerTask, object_hash: str,
+    ) -> ResearchSchedulerTask:
+        if not connection.in_transaction:
+            raise ValueError("Task publication requires its writer transaction")
+        status, at = updated.status, updated.updated_at
+        result_artifact_id, error_code = updated.result_artifact_id, updated.error_code
         dependency_guard = ""
         dependency_parameters: tuple[str, ...] = ()
         if (
@@ -1604,13 +1759,22 @@ class CurrentResearchSlaService:
                 "AND dependency.status IN ('FAILED','CANCELLED'))"
             )
             dependency_parameters = tuple(task.dependencies)
+        original_hash, original = self._task_snapshot(connection, task.task_id)
+        if original != task:
+            current_run = self._run_from_connection(connection, run.run_id)
+            if dependency_guard and (
+                current_run.generation == run.generation and current_run.status is run.status
+            ):
+                return original
+            raise ValueError("stale research task snapshot cannot mutate current state")
         cursor = connection.execute(
             "UPDATE research_scheduler_task SET status=?,lease_owner=?,lease_expires_at=?,"
             "started_at=?,finished_at=?,result_artifact_id=?,error_code=?,"
             "object_hash=?,updated_at=? "
             "WHERE task_id=? AND run_id=? AND generation=? AND status=? "
             "AND lease_owner IS ? AND lease_expires_at IS ? AND result_artifact_id IS ? "
-            "AND error_code IS ? AND EXISTS(SELECT 1 FROM research_scheduler_run "
+            "AND error_code IS ? AND object_hash=? "
+            "AND EXISTS(SELECT 1 FROM research_scheduler_run "
             "WHERE run_id=? AND generation=? AND status=?)" + dependency_guard,
             (
                 status.value,
@@ -1620,7 +1784,7 @@ class CurrentResearchSlaService:
                 updated.finished_at.isoformat() if updated.finished_at else None,
                 result_artifact_id,
                 error_code,
-                ref.sha256,
+                object_hash,
                 at.isoformat(),
                 task.task_id,
                 run.run_id,
@@ -1630,6 +1794,7 @@ class CurrentResearchSlaService:
                 task.lease_expires_at.isoformat() if task.lease_expires_at else None,
                 task.result_artifact_id,
                 task.error_code,
+                original_hash,
                 run.run_id,
                 run.generation,
                 run.status.value,
@@ -1654,6 +1819,9 @@ class CurrentResearchSlaService:
                         self.objects.get_bytes(str(row["object_hash"]))
                     )
             raise ValueError("stale research scheduler write rejected")
+        guard_object_references(
+            connection, required_hashes=[object_hash], referenced_values=result_artifact_id,
+        )
         return updated
 
     def _cancel_cached_tasks(
@@ -1688,35 +1856,39 @@ class CurrentResearchSlaService:
         *,
         at: datetime,
     ) -> ResearchSchedulerRun:
-        # Finalization is infrequent. Read the authoritative task closure under a
-        # short write transaction instead of sealing the executor's cached view.
+        # Materialize the candidate outside the writer lock, then recheck the
+        # authoritative complete graph before publishing its final state.
+        current = self._run_from_connection(connection, run.run_id)
+        if current.generation != run.generation or current.status is not run.status:
+            return current
+        tasks = self._tasks_from_connection(connection, run.run_id)
+        states = {task.status for task in tasks}
+        if states & {
+            ResearchSchedulerTaskStatus.PENDING,
+            ResearchSchedulerTaskStatus.READY,
+            ResearchSchedulerTaskStatus.RUNNING,
+        }:
+            return current
+        if tasks and states == {ResearchSchedulerTaskStatus.COMPLETED}:
+            status = ResearchSchedulerRunStatus.COMPLETED
+        elif ResearchSchedulerTaskStatus.COMPLETED in states:
+            status = ResearchSchedulerRunStatus.PARTIAL
+        elif ResearchSchedulerTaskStatus.FAILED in states:
+            status = ResearchSchedulerRunStatus.FAILED
+        else:
+            status = ResearchSchedulerRunStatus.CANCELLED
+        at = max(at, self.clock(), current.updated_at)
+        updated = ResearchSchedulerRun.model_validate(
+            current.model_copy(
+                update={"status": status, "finished_at": at, "updated_at": at}
+            ).model_dump()
+        )
+        ref = self.objects.put_json(updated.model_dump(mode="json"))
         with self.state.transaction() as final_connection:
-            current = self._run_from_connection(final_connection, run.run_id)
-            if current.generation != run.generation or current.status is not run.status:
-                return current
-            tasks = self._tasks_from_connection(final_connection, run.run_id)
-            states = {task.status for task in tasks}
-            if states & {
-                ResearchSchedulerTaskStatus.PENDING,
-                ResearchSchedulerTaskStatus.READY,
-                ResearchSchedulerTaskStatus.RUNNING,
-            }:
-                return current
-            if tasks and states == {ResearchSchedulerTaskStatus.COMPLETED}:
-                status = ResearchSchedulerRunStatus.COMPLETED
-            elif ResearchSchedulerTaskStatus.COMPLETED in states:
-                status = ResearchSchedulerRunStatus.PARTIAL
-            elif ResearchSchedulerTaskStatus.FAILED in states:
-                status = ResearchSchedulerRunStatus.FAILED
-            else:
-                status = ResearchSchedulerRunStatus.CANCELLED
-            at = max(at, self.clock(), current.updated_at)
-            updated = ResearchSchedulerRun.model_validate(
-                current.model_copy(
-                    update={"status": status, "finished_at": at, "updated_at": at}
-                ).model_dump()
-            )
-            ref = self.objects.put_json(updated.model_dump(mode="json"))
+            latest = self._run_from_connection(final_connection, run.run_id)
+            latest_tasks = self._tasks_from_connection(final_connection, run.run_id)
+            if latest != current or latest_tasks != tasks:
+                return latest
             cursor = final_connection.execute(
                 "UPDATE research_scheduler_run SET status=?,finished_at=?,"
                 "object_hash=?,updated_at=? WHERE run_id=? AND generation=? AND status=?",
@@ -1732,6 +1904,7 @@ class CurrentResearchSlaService:
             )
             if cursor.rowcount != 1:
                 raise ValueError("stale research scheduler run write rejected")
+            guard_object_references(final_connection, required_hashes=[ref.sha256])
             return updated
 
     def _transition_task(
@@ -1745,17 +1918,7 @@ class CurrentResearchSlaService:
         lease_expires_at: datetime | None = None,
         at: datetime,
     ) -> ResearchSchedulerTask:
-        with self.state.transaction() as connection:
-            row = connection.execute(
-                "SELECT object_hash FROM research_scheduler_task WHERE task_id=?", (task.task_id,)
-            ).fetchone()
-            if row is None:
-                raise ValueError("research scheduler task is unavailable")
-            current = ResearchSchedulerTask.model_validate_json(
-                self.objects.get_bytes(str(row["object_hash"]))
-            )
-            if current != task:
-                raise ValueError("stale research task snapshot cannot mutate current state")
+        with closing(self.state.connect()) as connection:
             run = self._run_from_connection(connection, task.run_id)
             return self._transition_cached_task(
                 connection,
@@ -1801,10 +1964,10 @@ class CurrentResearchSlaService:
         updated = ResearchSchedulerRun.model_validate(updated.model_dump())
         ref = self.objects.put_json(updated.model_dump(mode="json"))
         with self.state.transaction() as connection:
-            connection.execute(
+            cursor = connection.execute(
                 "UPDATE research_scheduler_run SET status=?,finished_at=?,"
                 "object_hash=?,updated_at=? "
-                "WHERE run_id=? AND generation=?",
+                "WHERE run_id=? AND generation=? AND object_hash=?",
                 (
                     status.value,
                     now.isoformat(),
@@ -1812,8 +1975,12 @@ class CurrentResearchSlaService:
                     now.isoformat(),
                     run_id,
                     run.generation,
+                    content_hash(run.model_dump(mode="json")),
                 ),
             )
+            if cursor.rowcount != 1:
+                raise ValueError("stale research scheduler run write rejected")
+            guard_object_references(connection, required_hashes=[ref.sha256])
         return updated
 
 

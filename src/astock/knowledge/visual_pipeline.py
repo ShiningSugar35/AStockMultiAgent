@@ -76,7 +76,7 @@ class ZhihuVisualPipelineService:
         repository: ZhihuVisualRepository | None = None,
     ) -> None:
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
         self.repository = repository or ZhihuVisualRepository(state)
 
     def plan(self, author_source_id: str) -> ZhihuVisualInventoryManifest:

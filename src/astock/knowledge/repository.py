@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from astock.core.hashing import canonical_json_bytes, content_hash
+from astock.core.object_lifecycle import guard_object_references
 from astock.core.state import StateStore
 from astock.schemas import (
     AuthorCollectionCoverageReport,
@@ -96,6 +97,11 @@ class KnowledgeRepository:
                     now,
                 ),
             )
+            guard_object_references(
+                connection,
+                required_hashes=[h for h in (identity.profile_object_sha256,) if h],
+                referenced_values=identity_json,
+            )
         return stored_identity
 
     def get_identity(self, source_id: str) -> ZhihuAuthorIdentity | None:
@@ -121,6 +127,10 @@ class KnowledgeRepository:
                     _import_semantic(record)
                 ):
                     raise ValueError(f"Zhihu response envelope collision: {record.envelope_id}")
+                guard_object_references(
+                    connection, required_hashes=[h for h in (existing.raw_object_sha256,) if h],
+                    referenced_values=existing.model_dump(mode="json"),
+                )
                 return existing
             connection.execute(
                 "INSERT INTO zhihu_imported_response("
@@ -153,6 +163,10 @@ class KnowledgeRepository:
                     _utc_text(record.consumed_at) if record.consumed_at else None,
                     record_json,
                 ),
+            )
+            guard_object_references(
+                connection, required_hashes=[h for h in (record.raw_object_sha256,) if h],
+                referenced_values=record_json,
             )
         return record
 
@@ -278,6 +292,9 @@ class KnowledgeRepository:
                     envelope_id,
                 ),
             )
+            guard_object_references(
+                connection, referenced_values=consumed.model_dump(mode="json"),
+            )
         return consumed
 
     def register_listing_page(self, page: ZhihuListingPage) -> ZhihuListingPage:
@@ -293,6 +310,10 @@ class KnowledgeRepository:
                     _listing_semantic(page)
                 ):
                     raise ValueError(f"Zhihu listing page collision: {page.page_id}")
+                guard_object_references(
+                    connection, required_hashes=[h for h in (existing.raw_object_sha256,) if h],
+                    referenced_values=existing.model_dump(mode="json"),
+                )
                 return existing
             connection.execute(
                 "INSERT INTO zhihu_listing_page_manifest("
@@ -319,6 +340,10 @@ class KnowledgeRepository:
                     _utc_text(page.fetched_at),
                 ),
             )
+            guard_object_references(
+                connection, required_hashes=[h for h in (page.raw_object_sha256,) if h],
+                referenced_values=page_json,
+            )
         return page
 
     def register_comment_page(self, page: ZhihuCommentPage) -> ZhihuCommentPage:
@@ -334,6 +359,10 @@ class KnowledgeRepository:
                     _comment_page_semantic(page)
                 ):
                     raise ValueError(f"Zhihu comment page collision: {page.page_id}")
+                guard_object_references(
+                    connection, required_hashes=[h for h in (existing.raw_object_sha256,) if h],
+                    referenced_values=existing.model_dump(mode="json"),
+                )
                 return existing
             connection.execute(
                 "INSERT INTO zhihu_comment_page_manifest("
@@ -362,6 +391,10 @@ class KnowledgeRepository:
                     _utc_text(page.fetched_at),
                 ),
             )
+            guard_object_references(
+                connection, required_hashes=[h for h in (page.raw_object_sha256,) if h],
+                referenced_values=page_json,
+            )
         return page
 
     def get_comment_page(self, page_id: str) -> ZhihuCommentPage | None:
@@ -388,6 +421,10 @@ class KnowledgeRepository:
                     _comment_semantic(record)
                 ):
                     raise ValueError(f"Zhihu comment version collision: {record.version_id}")
+                guard_object_references(
+                    connection, required_hashes=[existing.body_object_sha256],
+                    referenced_values=existing.model_dump(mode="json"),
+                )
                 return CommentRegistration("DUPLICATE", existing)
             latest_row = connection.execute(
                 "SELECT record_json FROM zhihu_comment_version "
@@ -438,6 +475,10 @@ class KnowledgeRepository:
                     record_json,
                 ),
             )
+            guard_object_references(
+                connection, required_hashes=[stored.body_object_sha256],
+                referenced_values=record_json,
+            )
         return CommentRegistration("UPDATED" if latest else "NEW", stored)
 
     def latest_comments(
@@ -473,6 +514,9 @@ class KnowledgeRepository:
     ) -> ZhihuAuthorParticipationChain:
         chain_json = canonical_json_bytes(chain.model_dump(mode="json")).decode("utf-8")
         with self.state.transaction() as connection:
+            guard_object_references(
+                connection, required_hashes=[object_hash], referenced_values=chain_json,
+            )
             row = connection.execute(
                 "SELECT chain_json,chain_object_hash FROM zhihu_author_participation_chain "
                 "WHERE chain_id=?",
@@ -515,6 +559,10 @@ class KnowledgeRepository:
                     _content_semantic(record)
                 ):
                     raise ValueError(f"Zhihu content version collision: {record.version_id}")
+                guard_object_references(
+                    connection, required_hashes=[existing.body_object_sha256],
+                    referenced_values=existing.model_dump(mode="json"),
+                )
                 return ContentRegistration("DUPLICATE", existing)
             latest_row = connection.execute(
                 "SELECT record_json FROM zhihu_content_version "
@@ -553,6 +601,10 @@ class KnowledgeRepository:
                     stored.previous_version_id,
                     record_json,
                 ),
+            )
+            guard_object_references(
+                connection, required_hashes=[stored.body_object_sha256],
+                referenced_values=record_json,
             )
         return ContentRegistration("UPDATED" if latest is not None else "NEW", stored)
 
@@ -653,6 +705,9 @@ class KnowledgeRepository:
             raise ValueError("coverage reports require a stable report_id")
         report_json = canonical_json_bytes(report.model_dump(mode="json")).decode("utf-8")
         with self.state.transaction() as connection:
+            guard_object_references(
+                connection, required_hashes=[object_hash], referenced_values=report_json,
+            )
             row = connection.execute(
                 "SELECT report_json,report_object_hash FROM knowledge_coverage_report "
                 "WHERE report_id=?",
@@ -796,6 +851,9 @@ class KnowledgeRepository:
     ) -> None:
         report_json = canonical_json_bytes(report.model_dump(mode="json")).decode("utf-8")
         with self.state.transaction() as connection:
+            guard_object_references(
+                connection, required_hashes=[object_hash], referenced_values=report_json,
+            )
             row = connection.execute(
                 "SELECT report_json,report_object_hash FROM knowledge_local_coverage_report "
                 "WHERE report_id=?",
@@ -832,6 +890,9 @@ class KnowledgeRepository:
     ) -> None:
         report_json = canonical_json_bytes(report.model_dump(mode="json")).decode("utf-8")
         with self.state.transaction() as connection:
+            guard_object_references(
+                connection, required_hashes=[object_hash], referenced_values=report_json,
+            )
             row = connection.execute(
                 "SELECT report_json,report_object_hash FROM knowledge_coverage_audit_report "
                 "WHERE report_id=?",

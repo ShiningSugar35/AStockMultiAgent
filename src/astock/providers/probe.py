@@ -60,7 +60,7 @@ class ProviderProbeService:
         self.project_root = project_root.resolve()
         self.registry = registry
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
         self.provider_factory = ProviderFactory(
             registry,
             load_transport_profiles(self.project_root / "configs" / "transport_profiles.yaml"),

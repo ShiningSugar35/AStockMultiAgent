@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from astock.core.hashing import content_hash
+from astock.core.object_lifecycle import guard_object_references
 from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore
 from astock.schemas.agent_observability import (
@@ -99,7 +100,12 @@ class AgentObservabilityService:
         manifest_root: Path,
     ) -> None:
         self.state = state
-        self.objects = objects
+        if state.read_only:
+            if objects.state is not None and objects.state.path != state.path:
+                raise ValueError("ObjectStore is already bound to a different database")
+            self.objects = ObjectStore(objects.root, state=state)
+        else:
+            self.objects = objects.bind_state(state)
         self.project_root = project_root.resolve()
         self.manifest_root = manifest_root.resolve()
 
@@ -139,6 +145,9 @@ class AgentObservabilityService:
         precision, recall = _routing_precision_recall(observation)
         object_ref = self.objects.put_json(observation.model_dump(mode="json"))
         with self.state.transaction() as connection:
+            guard_object_references(
+                connection, required_hashes=[object_ref.sha256], referenced_values=event_hash,
+            )
             connection.execute(
                 "INSERT INTO agent_task_observation_index("
                 "observation_id,task_id,task_status,duration_ms,eligible_skill_count,"
@@ -237,6 +246,9 @@ class AgentObservabilityService:
         metrics = _trace_metrics(trace)
         object_ref = self.objects.put_json(trace.model_dump(mode="json"))
         with self.state.transaction() as connection:
+            guard_object_references(
+                connection, required_hashes=[object_ref.sha256], referenced_values=event_hash,
+            )
             connection.execute(
                 "INSERT INTO research_request_trace_index("
                 "trace_id,request_id,status,source_group,cache_mode,started_at,answer_ready_at,"

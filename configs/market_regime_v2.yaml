@@ -1,4 +1,13 @@
 version: market-regime-v2-policy-2
+shadow_risk_budget:
+  version: shadow-risk-budget-v1
+  target_weights: {OFFENSIVE: 1.00, NEUTRAL: 0.75, DEFENSIVE: 0.50}
+  tiers: {HEALTHY_BULL: OFFENSIVE, SPECULATIVE_BULL: NEUTRAL, NEUTRAL_RANGE: NEUTRAL, RISK_OFF_RANGE: DEFENSIVE, TREND_BEAR: DEFENSIVE, PANIC: DEFENSIVE, TRANSITION: DEFENSIVE, UNCLASSIFIED: DEFENSIVE}
+  no_increase_states: [PANIC, TRANSITION, UNCLASSIFIED]
+  minimum_usable_volatility: 0.0001
+  drawdown_start: 0.10
+  drawdown_full: 0.30
+  drawdown_residual_cap: 0.25
 conservative_profile_defaults:
   max_total_equity_weight: 0.50
   max_single_name_weight: 0.08

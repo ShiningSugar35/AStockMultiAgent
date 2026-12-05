@@ -26,7 +26,7 @@ class EvidenceCollectionRunExecution:
 class EvidenceCollectionRunService:
     def __init__(self, state: StateStore, objects: ObjectStore) -> None:
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
 
     def create_run(self, task_artifact_id: str) -> EvidenceCollectionRunExecution:
         task, task_object_hash = self._load_task(task_artifact_id)

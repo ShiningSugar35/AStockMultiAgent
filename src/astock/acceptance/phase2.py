@@ -38,7 +38,7 @@ def run_controlled_document_benchmark(
     root.mkdir(parents=True, exist_ok=True)
     state = StateStore(root / "state.sqlite")
     state.migrate()
-    objects = ObjectStore(root / "objects" / "sha256")
+    objects = ObjectStore(root / "objects" / "sha256", state=state)
     documents = DocumentRepository(state)
     pages = DocumentPageRepository(state)
     parser = PdfParseService(objects, state, pages)

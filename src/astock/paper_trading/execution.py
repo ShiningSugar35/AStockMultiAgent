@@ -8,6 +8,7 @@ from typing import cast
 
 from astock.committee.repository import CommitteeRepository
 from astock.core.hashing import canonical_json_bytes, content_hash, sha256_bytes
+from astock.core.object_lifecycle import guard_object_references
 from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore
 from astock.paper_trading.operation import (
@@ -153,7 +154,7 @@ class PaperExecutionService:
 
     def __init__(self, state: StateStore, objects: ObjectStore) -> None:
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
         self.committee = CommitteeRepository(state, objects)
 
     def prepare(
@@ -722,6 +723,11 @@ class PaperExecutionService:
                 if str(existing["input_hash"]) != input_hash:
                     raise ValueError("paper execution idempotency key collision")
                 return
+            guard_object_references(
+                connection, required_hashes=[
+                    execution_object_hash, committee_protocol_hash, reference_hash, operation_hash,
+                ],
+            )
             connection.execute(
                 "INSERT INTO paper_execution_request_index("
                 "execution_request_id,artifact_id,object_hash,input_hash,trade_protocol_id,"

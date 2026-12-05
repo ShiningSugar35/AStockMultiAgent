@@ -45,7 +45,7 @@ Markdown 说明目标、边界和取舍；机器合同与运行证据决定实�
 | 架构决策 | [ADR索引](adr/README.md)、[文档即代码](adr/0001-documentation-as-code-with-machine-contracts.md)、[市场状态风险覆盖层](adr/0002-market-regime-as-risk-overlay.md) |
 | 财报语义与CAS30版本路由（WP-78） | [列报语义、官方认证与逐发行人生产准入](architecture/financial-presentation-semantics-v1.md)、[Financial Integrity工作流](workflows/workflow-financial-integrity.md)；LLM原文提案仍为影子，只有独立复核的正式准则采用可选现役计算规则，不自动颁发事实/荐股权限 |
 | 作者与门控实践核查 | [作者/门控/Agent实践评审](scouting/2026-11-29-agent-architecture-review.md)，含逐篇表、政策传导、D1、全额资金及恢复；其余scouting按具体引用读取 |
-| 投资方法与Agent增量研究（12-05） | [三个方法项目、Agent实践、场景与取舍](scouting/2026-12-05-investment-agent-research-plan.md)；开发动作仅在当前计划WP-112—116，研究记录不代表功能已实现 |
+| 投资方法与Agent增量研究（12-05） | [三个方法项目、Agent实践、场景与取舍](scouting/2026-12-05-investment-agent-research-plan.md)；未完成动作以当前计划和机器索引为准，已实现合同见现役架构，实际验证见最近验收 |
 
 ## 代码合同导航
 

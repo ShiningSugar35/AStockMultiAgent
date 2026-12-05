@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import date
+from decimal import Decimal
 from enum import StrEnum
 from typing import Literal
 
@@ -99,6 +101,26 @@ class ProspectiveGovernanceConfig(AStockModel):
         return self
 
 
+class ShadowBasketProtocol(AStockModel):
+    """One precommitted, flat-start basket compared through a common final session."""
+
+    schema_version: str = Field(default="shadow-basket-protocol-v1",
+                                pattern=r"^shadow-basket-protocol-v1$")
+    receipt_artifact_id: str = Field(min_length=1)
+    regime_budget_artifact_id: str = Field(min_length=1)
+    fixed_conservative_weight: Decimal = Field(gt=0, lt=1)
+    final_session: date
+    liquidate_at_final_close: bool = Field(default=False, exclude_if=lambda value: not value)
+    # Precommit review slots, never the contents or registration times of future evidence.
+    review_events: dict[date, str] = Field(default_factory=dict, max_length=20,
+                                           exclude_if=lambda slots: not slots)
+    # Cash arrives before trading. One common scenario for every portfolio.
+    opening_flows_fen: dict[date, int] = Field(default_factory=dict)
+    benchmark_id: str = Field(min_length=1)
+    minimum_tail_improvement: Decimal = Field(ge=0)
+    maximum_return_cost: Decimal = Field(ge=0)
+
+
 class ProspectiveTrialRecordRequest(AStockModel):
     schema_version: str = "prospective-trial-record-request-v1"
     study_id: str = Field(min_length=1)
@@ -117,6 +139,9 @@ class ProspectiveTrialRecordRequest(AStockModel):
     market_regime_rule_version: str | None = None
     reason_codes: list[str] = Field(default_factory=list)
     formal_assignment_id: str | None = None
+    basket_protocol: ShadowBasketProtocol | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     formal_trade_event: Literal[False] = False
 
     @model_validator(mode="after")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from astock.core.hashing import canonical_json_bytes
+from astock.core.object_lifecycle import guard_object_references
 from astock.core.state import StateStore
 from astock.schemas import BookParseReport, BookSourceManifest
 
@@ -42,6 +43,9 @@ class BookRepository:
                         "Book source version collision: "
                         f"{manifest.source_id}:{manifest.file_version}"
                     )
+                guard_object_references(
+                    connection, referenced_values=existing["manifest_json"],
+                )
                 return BookSourceManifest.model_validate_json(existing["manifest_json"])
             connection.execute(
                 "INSERT INTO book_source_manifest(manifest_id,source_id,document_id,snapshot_id,"
@@ -58,6 +62,10 @@ class BookRepository:
                     serialized,
                     manifest.created_at.isoformat(),
                 ),
+            )
+            guard_object_references(
+                connection, required_hashes=[manifest.raw_object_sha256],
+                referenced_values=serialized,
             )
         return manifest
 
@@ -84,6 +92,10 @@ class BookRepository:
                     raise ValueError(
                         f"Book parse report collision: {report.book_parse_report_id}"
                     )
+                guard_object_references(
+                    connection, required_hashes=[report.report_object_sha256],
+                    referenced_values=existing["report_json"],
+                )
                 return BookParseReport.model_validate_json(existing["report_json"])
             connection.execute(
                 "INSERT INTO book_parse_report(book_parse_report_id,manifest_id,parser_version,"
@@ -97,5 +109,9 @@ class BookRepository:
                     serialized,
                     report.created_at.isoformat(),
                 ),
+            )
+            guard_object_references(
+                connection, required_hashes=[report.report_object_sha256],
+                referenced_values=serialized,
             )
         return report

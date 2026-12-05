@@ -46,7 +46,7 @@ class HttpProviderBase:
         client: HttpClientLike | None = None,
         timeout_seconds: float = 20.0,
     ) -> None:
-        self.object_store = object_store
+        self.object_store = object_store.bind_state(state)
         self.state = state
         self.client = client or build_provider_http_client(self.provider_id)
         self._network_timeout_seconds = float(

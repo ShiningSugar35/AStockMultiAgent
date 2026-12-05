@@ -13,6 +13,7 @@ from typing import Any, TypeVar
 from pydantic import BaseModel
 
 from astock.core.hashing import content_hash
+from astock.core.object_lifecycle import guard_object_references
 from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore
 from astock.evidence import EvidenceRepository
@@ -186,10 +187,17 @@ class InstitutionalResearchService:
         explicit_metadata = {item.snapshot_id: item for item in request.source_metadata}
         assessments: dict[str, ClaimSufficiencyAssessment] = {}
         snapshot_hashes: set[str] = set()
+        capital_claim_hashes: dict[str, str] = {}
         for claim_id in dependency_order:
             bundle = self.evidence.get_claim_bundle(claim_id)
             if bundle is None:
                 raise ValueError(f"material claim is unavailable: {claim_id}")
+            if bundle.claim.predicate == "issued_ordinary_share_capital_by_class":
+                registered = self.state.artifact_record(f"ClaimEvidenceBundle:{claim_id}")
+                if registered and bundle == ClaimEvidenceBundle.model_validate_json(
+                    self.objects.get_bytes(registered["object_hash"])
+                ):
+                    capital_claim_hashes[claim_id] = registered["object_hash"]
             links = [
                 link
                 for link in bundle.links
@@ -259,6 +267,7 @@ class InstitutionalResearchService:
         )
         identity = {
             "pack_hash": pack_hash,
+            **({"capital_claim_hashes": capital_claim_hashes} if capital_claim_hashes else {}),
             "request": request.model_dump(mode="json", exclude={"created_at"}),
             "assessments": [
                 item.model_dump(mode="json", exclude={"created_at"}) for item in ordered_assessments
@@ -273,6 +282,7 @@ class InstitutionalResearchService:
             frozen_evidence_pack_object_hash=pack_hash,
             status=status,
             material_claim_ids=request.material_claim_ids,
+            reviewed_claim_hashes=capital_claim_hashes,
             assessments=ordered_assessments,
             dependencies=request.dependencies,
             blocking_codes=blocking_codes,
@@ -837,6 +847,13 @@ class InstitutionalResearchService:
             request.evidence_sufficiency_artifact_id: sufficiency_hash,
             request.company_economics_artifact_id: company_hash,
         }
+        for expectation in driver_expectations:
+            if expectation.growth_base_release_id:
+                source_id = f"financial-source:{expectation.growth_base_release_id}"
+                row = self.state.artifact_record(source_id)
+                if row is None or row["type"] != "FinancialSourceReleaseManifest":
+                    raise ValueError("verified annual growth base is no longer registered")
+                valuation_source_bindings[source_id] = str(row["object_hash"])
         optional_bindings = (
             (market_price_source_id, market_price_source_hash),
             (entry_quality_source_id, entry_quality_source_hash),
@@ -895,6 +912,36 @@ class InstitutionalResearchService:
         validate_forecast_units(tree)
         return tree
 
+    @staticmethod
+    def _affine_fcff_driver(tree: DriverTree, node_id: str) -> bool:
+        """Prove the frozen DCF is affine in a single period's input.
+
+        FCFF and the stable-ROIC terminal bridge are linear in NOPAT,
+        depreciation, capex and working capital at fixed discount/terminal rates.
+        A variable divisor or a product of two variable factors is not certified.
+        """
+        degrees: dict[str, int] = {}
+        nodes = {node.node_id: node for node in tree.draft.nodes}
+        for key in tree.evaluation_order:
+            node = nodes[key]
+            if node.operation.value == "INPUT":
+                degrees[key] = int(key == node_id)
+                continue
+            left, right = (degrees[parent] for parent in node.input_node_ids)
+            if node.operation.value == "MULTIPLY":
+                degrees[key] = min(2, left + right)
+            elif node.operation.value == "DIVIDE":
+                if right:
+                    return False
+                degrees[key] = left
+            else:
+                degrees[key] = max(left, right)
+        binding = tree.draft.output_bindings
+        nopat_degree = sum(degrees[binding[k]] for k in ("REVENUE", "OPERATING_MARGIN", "TAX_RATE"))
+        return nopat_degree <= 1 and all(
+            degrees[binding[k]] <= 1 for k in ("D_AND_A", "CAPEX", "CHANGE_WORKING_CAPITAL")
+        )
+
     def _driver_sensitivity(
         self, request: ValuationBuildRequest, forecast: ForecastPack, tree: DriverTree
     ) -> tuple[list[DriverSensitivityPoint], list[MarketImpliedExpectation]]:
@@ -904,10 +951,31 @@ class InstitutionalResearchService:
             item for item in request.scenario_assumptions if item.scenario is ForecastScenario.BASE
         )
         if assumption.method is not ValuationMethod.DCF_FCFF:
-            raise ValueError("operating-driver inverse currently requires DCF_FCFF")
+            return [], [
+                MarketImpliedExpectation(
+                    expectation="IMPLIED_OPERATING_DRIVER", scenario=ForecastScenario.BASE,
+                    driver_node_id=spec.node_id, period_end=spec.period_end,
+                    solution_kind="METHOD_NOT_APPLICABLE",
+                    status=InstitutionalArtifactStatus.NEEDS_INFO,
+                    reason_codes=["OPERATING_FCFF_NOT_APPLICABLE"], created_at=request.as_of,
+                )
+                for spec in request.driver_sensitivity_requests
+            ]
         base = next(item for item in forecast.scenarios if item.scenario is ForecastScenario.BASE)
         if not base.driver_inputs:
             raise ValueError("driver sensitivity requires frozen driver assumptions")
+        quote_status = "MARKET_PRICE_ANCHOR_REQUIRED"
+        if request.market_price_anchor is not None:
+            from astock.research.price_pressure import registered_current_quote
+
+            try:
+                registered_current_quote(
+                    self.state, self.objects, request.company_id, request.market_price_anchor,
+                    request.as_of,
+                )
+                quote_status = "REGISTERED"
+            except (ValueError, KeyError, FileNotFoundError):
+                quote_status = "VERIFIED_CURRENT_SHARE_PRICE_REQUIRED"
         node_units = {node.node_id: node.unit for node in tree.draft.nodes}
         inputs: dict[Any, dict[str, Decimal]] = defaultdict(dict)
         for item in base.driver_inputs:
@@ -936,10 +1004,21 @@ class InstitutionalResearchService:
                 request.market_price_anchor.price if request.market_price_anchor is not None
                 else value_at(inputs[spec.period_end][spec.node_id])
             )
-            kind, roots, points = solve_bounded_driver(
-                value_at, target=target, lower=spec.lower, upper=spec.upper,
-                grid_points=spec.grid_points,
-            )
+            try:
+                kind, roots, points = solve_bounded_driver(
+                    value_at, target=target, lower=spec.lower, upper=spec.upper,
+                    grid_points=spec.grid_points,
+                )
+            except (ValueError, ArithmeticError):
+                expectations.append(MarketImpliedExpectation(
+                    expectation="IMPLIED_OPERATING_DRIVER", scenario=ForecastScenario.BASE,
+                    driver_node_id=spec.node_id, period_end=spec.period_end,
+                    unit=node_units[spec.node_id], solution_kind="INVALID_MODEL_DOMAIN",
+                    status=InstitutionalArtifactStatus.NEEDS_INFO,
+                    reason_codes=["VALUATION_UNDEFINED_WITHIN_DRIVER_DOMAIN"],
+                    created_at=request.as_of,
+                ))
+                continue
             sensitivities.extend(
                 DriverSensitivityPoint(
                     node_id=spec.node_id, period_end=spec.period_end,
@@ -948,21 +1027,72 @@ class InstitutionalResearchService:
                 )
                 for value, price in points
             )
-            anchored = request.market_price_anchor is not None
-            solved = anchored and len(roots) == 1
+            anchored = quote_status == "REGISTERED"
+            solved = False
+            affine = self._affine_fcff_driver(tree, spec.node_id)
+            if anchored and affine:
+                (lo, price_lo), (hi, price_hi) = points[0], points[-1]
+                if price_lo == price_hi:
+                    roots = []
+                    kind = (
+                        "NON_IDENTIFIABLE_FLAT" if price_lo == target else "NO_SOLUTION_IN_DOMAIN"
+                    )
+                elif min(price_lo, price_hi) <= target <= max(price_lo, price_hi):
+                    root = lo + (target - price_lo) * (hi - lo) / (price_hi - price_lo)
+                    tolerance = max(Decimal("1e-12"), abs(target) * Decimal("1e-10"))
+                    if lo <= root <= hi and abs(value_at(root) - target) <= tolerance:
+                        roots = [root]
+                        kind, solved = "UNIQUE_IN_AFFINE_DOMAIN", True
+                else:
+                    roots, kind = [], "NO_SOLUTION_IN_DOMAIN"
+
+            growth_measure = None
+            base_release = None
+            binding = tree.draft.output_bindings
+            if (
+                solved and spec.prior_financial_release_id
+                and node_units[spec.node_id].upper() == "RATIO"
+                and binding.get("REVENUE_GROWTH_YOY") == spec.node_id
+                and all(key == "REVENUE_GROWTH_YOY" or node != spec.node_id
+                        for key, node in binding.items())
+                and (spec.period_end.month, spec.period_end.day) == (12, 31)
+            ):
+                from astock.research.registered_financial_basis import registered_annual_basis
+
+                prior = registered_annual_basis(
+                    self.state, self.objects, request.company_id,
+                    spec.period_end.replace(year=spec.period_end.year - 1),
+                    request.as_of, spec.prior_financial_release_id,
+                )
+                if prior is not None:
+                    # Affinity of the revenue node was proved above. Two distinct points
+                    # prove revenue(g) = audited prior revenue * (1 + g) across the domain.
+                    if all(
+                        evaluate_driver_period(
+                            tree, {**inputs[spec.period_end], spec.node_id: x},
+                        )[binding["REVENUE"]]
+                        == prior.revenue * (Decimal(1) + x) for x in (spec.lower, spec.upper)
+                    ):
+                        growth_measure = "REVENUE_GROWTH_YOY"
+                        base_release = prior.release_id
             expectations.append(MarketImpliedExpectation(
+                growth_base_release_id=base_release, growth_measure=growth_measure,
+                research_growth_rate=(
+                    inputs[spec.period_end][spec.node_id] if growth_measure else None
+                ),
                 expectation="IMPLIED_OPERATING_DRIVER", scenario=ForecastScenario.BASE,
                 driver_node_id=spec.node_id, period_end=spec.period_end,
                 unit=node_units[spec.node_id],
-                solution_kind=kind if anchored else "MARKET_PRICE_ANCHOR_REQUIRED",
+                solution_kind=kind if anchored else quote_status,
+                candidate_values=tuple(roots) if anchored else (),
                 implied_value=roots[0] if solved else None,
                 status=(
                     InstitutionalArtifactStatus.READY if solved
                     else InstitutionalArtifactStatus.NEEDS_INFO
                 ),
                 reason_codes=(
-                    ["SAMPLED_DOMAIN_NOT_GLOBAL_UNIQUENESS"] if solved
-                    else [kind if anchored else "MARKET_PRICE_ANCHOR_REQUIRED"]
+                    [] if solved
+                    else [kind if anchored else quote_status]
                 ),
                 created_at=request.as_of,
             ))
@@ -1363,6 +1493,9 @@ class InstitutionalResearchService:
         )
         affected = {forecast_hash: forecast_artifact_id}
         with self.state.transaction() as connection:
+            guard_object_references(
+                connection, required_hashes=[ref.sha256], referenced_values=affected,
+            )
             for scope in scopes:
                 row = connection.execute(
                     "SELECT * FROM checkpoint WHERE scope_type=? AND scope_key=?",
@@ -1536,6 +1669,9 @@ class InstitutionalResearchService:
         # Immutable registration can precede this transaction. Advancing the
         # current head and checking its complete ancestry must be indivisible.
         with self.state.transaction() as connection:
+            guard_object_references(
+                connection, required_hashes=[ref.sha256], referenced_values=hashes,
+            )
             require_active_institutional_inputs(
                 self.state, [ref.sha256, *hashes], connection=connection,
             )

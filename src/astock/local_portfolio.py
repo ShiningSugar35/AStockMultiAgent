@@ -181,6 +181,9 @@ class LocalPortfolioService:
 
         existing = self.inspect_validated_external_trade(trade)
         if existing is not None:
+            # trades.md may have been published before portfolio.md failed.
+            if self.audit()["status"] != "PASS":
+                existing["positions"] = self.rebuild()["positions"]
             return existing
         result = self.record_trade(
             market=trade.market.value,
@@ -761,6 +764,8 @@ def register_local_portfolio_commands(
         price_cny: Annotated[str, typer.Argument()],
         note: Annotated[str, typer.Option()] = "",
         occurred_at: Annotated[str | None, typer.Option()] = None,
+        account_id: Annotated[str | None, typer.Option()] = None,
+        declaration_id: Annotated[str | None, typer.Option()] = None,
     ) -> None:
         timestamp = datetime.fromisoformat(occurred_at) if occurred_at else datetime.now(UTC)
         if timestamp.tzinfo is None or timestamp.utcoffset() is None:
@@ -781,14 +786,20 @@ def register_local_portfolio_commands(
         paths, state, objects = services()
         local = LocalPortfolioService(paths.root, state)
         repository = ExternalAccountRepository(state, objects)
-        repository.create_account(
-            account_id="default",
-            display_name="默认外部账户",
-            created_at=timestamp,
-        )
+        accounts = repository.list_accounts()
+        if account_id is None:
+            if len(accounts) > 1:
+                raise typer.BadParameter("select the external account for this trade")
+            account_id = accounts[0].account_id if accounts else "default"
+        if not accounts and account_id == "default":
+            repository.create_account(
+                account_id=account_id, display_name="默认外部账户", created_at=timestamp,
+            )
+        elif repository.get_account(account_id) is None:
+            raise typer.BadParameter("unknown external account")
         draft = ExternalAccountEventDraft.model_validate(
             {
-                "account_id": "default",
+                "account_id": account_id,
                 "event_type": ExternalAccountEventType.TRADE.value,
                 "occurred_at": timestamp,
                 "available_to_system_at": timestamp,
@@ -797,7 +808,10 @@ def register_local_portfolio_commands(
                 "side": normalized_side,
                 "quantity": quantity,
                 "price_cny": price,
-                "idempotency_key": f"local-portfolio-cli:{identity_hash}",
+                "idempotency_key": (
+                    f"declaration:{declaration_id}" if declaration_id
+                    else f"local-portfolio-cli:{identity_hash}"
+                ),
                 "note": note.strip(),
                 "created_at": timestamp,
             }
@@ -819,7 +833,10 @@ def register_local_portfolio_commands(
         )
         reason_codes: list[str] = []
         try:
-            compatibility = local.record_validated_external_trade(validated)
+            compatibility = (
+                local.record_validated_external_trade(validated) if account_id == "default"
+                else {"status": "ACCOUNT_SCOPED_CANONICAL_PROJECTION"}
+            )
         except (OSError, ValueError):
             compatibility = {"status": "PROJECTION_FAILED"}
             reason_codes.append("LEGACY_LOCAL_PROJECTION_REFRESH_FAILED")

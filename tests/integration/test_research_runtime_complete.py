@@ -45,6 +45,7 @@ from astock.schemas.research_runtime import (
     ResearchRunFrozenInputs,
     ResearchRunMode,
     ResearchRunRequest,
+    ResearchRunRouteDraft,
     ResearchRunStatus,
     TradingClassificationCorporateActionBaseline,
     TradingClassificationDraft,
@@ -378,6 +379,42 @@ def test_recorded_inputs_drive_generic_runtime_to_classified_protocol(tmp_path: 
         reference_parquet_root=parquet,
         knowledge_provider=provider,
     )
+
+    assert "research_question" not in request.model_dump(mode="json")
+    contextual = request.model_copy(update={
+        "research_question": "负极材料的价格能持续吗？",
+        "route_draft": ResearchRunRouteDraft(industry_tags=["负极材料"]),
+    })
+    explicit = service.input_resolver.resolve(
+        contextual, run_id="explicit-query", for_execution=False,
+    )
+    assert explicit.knowledge_query == request.knowledge_query
+    automatic = service.input_resolver.resolve(
+        contextual.model_copy(update={
+            "auto_resolve_inputs": True, "knowledge_run_id": None, "knowledge_query": None,
+        }),
+        run_id="automatic-query", for_execution=False,
+    )
+    assert automatic.knowledge_query is not None
+    assert automatic.knowledge_query.top_k == 8
+    assert "负极材料的价格能持续吗？" in automatic.knowledge_query.query
+    assert "行业 负极材料" in automatic.knowledge_query.query
+    with pytest.raises(ValueError, match="research_question"):
+        ResearchRunRequest.model_validate(
+            {**request.model_dump(), "research_question": "长" * 4097}
+        )
+    for no_signal in ("  ", "？！？", "___"):
+        neutral = service.input_resolver.resolve(
+            request.model_copy(update={
+                "auto_resolve_inputs": True, "knowledge_run_id": None, "knowledge_query": None,
+                "research_question": no_signal,
+                "route_draft": ResearchRunRouteDraft(industry_tags=["？"], thesis_tags=[" "]),
+            }),
+            run_id="no-signal", for_execution=False,
+        )
+        assert neutral.knowledge_query == KnowledgeSkillQuery(
+            query="基本面 行业 估值 风险 反证 持仓 退出", top_k=8,
+        )
 
     missing_institutional = service.run(
         request.model_copy(update={"institutional_research_required": True})

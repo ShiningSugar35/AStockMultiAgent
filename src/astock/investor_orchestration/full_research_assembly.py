@@ -152,7 +152,7 @@ class FullResearchReceiptAssembler:
         self.store = store
         self.project_root = resolve_project_root(module_file=Path(__file__))
         self.state = StateStore(store.path)
-        self.objects = ObjectStore(store.path.parent / "objects" / "sha256")
+        self.objects = ObjectStore(store.path.parent / "objects" / "sha256", state=self.state)
         self.verifier = RegisteredOutputVerifier(store, self.objects)
         self.research = FullResearchRecommendationService(store, objects=self.objects)
         self.evidence = EvidenceRepository(self.state)
@@ -1150,10 +1150,14 @@ class FullResearchReceiptAssembler:
             dimensions=dimensions,
             industry_catalysts=(self._statement(draft.market_size_growth),),
             industry_risks=(self._statement(draft.regulation_external_drivers),),
-            peer_set=(),
+            peer_bindings=draft.peer_bindings,
+            peer_set=tuple(sorted(p.issuer_id for p in draft.peer_bindings)),
             peer_set_exception_reason=(
                 "canonical IndustryProfile does not carry an explicit five-name peer set; "
                 "valuation remains bound to the upstream ValuationPack"
+                if not draft.peer_bindings else
+                "fewer than five distinct competitors have bound business evidence"
+                if len(draft.peer_bindings) < 5 else None
             ),
             evidence_ids=evidence_ids,
         )

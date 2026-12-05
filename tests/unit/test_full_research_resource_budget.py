@@ -91,6 +91,15 @@ def test_request_diagnostics_is_read_only_and_rejects_missing_registration(tmp_p
         StateStore(state.path, read_only=True), objects,
         project_root=ROOT, manifest_root=tmp_path,
     )
+    assert reader.objects is not objects
+    assert objects.state is state
+    with pytest.raises(ValueError, match="different database"):
+        AgentObservabilityService(
+            StateStore(tmp_path / "other.sqlite", read_only=True), objects,
+            project_root=ROOT, manifest_root=tmp_path,
+        )
+    with pytest.raises(PermissionError, match="READ_ONLY_STATE"):
+        reader.objects.put_json({"diagnostic_write": "forbidden"})
     diagnostics = reader.request_diagnostics(frozen.request_id)
     assert diagnostics["trace_id"] == frozen.trace_id
     assert diagnostics["object_hash"] == row["object_hash"]

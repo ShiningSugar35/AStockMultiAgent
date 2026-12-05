@@ -542,7 +542,15 @@ def test_owner_unconfirmed_descendants_protect_when_result_was_not_written(
     assert not any(candidate.eligible for candidate in service.automatic_plan().candidates)
 
 
-def test_nested_redirect_is_removed_without_traversing_target(tmp_path: Path) -> None:
+@pytest.mark.parametrize("junction", [
+    pytest.param(False, id="directory-symlink"),
+    pytest.param(True, id="protected-junction", marks=pytest.mark.skipif(
+        os.name != "nt", reason="Windows junction",
+    )),
+])
+def test_nested_redirect_is_removed_without_traversing_target(
+    tmp_path: Path, junction: bool,
+) -> None:
     service = service_at(tmp_path)
     target = tmp_path / "scratch" / "reviewed"
     outside = tmp_path / "protected"
@@ -550,7 +558,7 @@ def test_nested_redirect_is_removed_without_traversing_target(tmp_path: Path) ->
     write(outside / "original", b"preserve")
     link = target / "current"
     try:
-        if os.name == "nt":
+        if junction:
             subprocess.run(
                 ["cmd", "/c", "mklink", "/J", str(link), str(outside)],
                 check=True, capture_output=True, timeout=5,
@@ -567,7 +575,11 @@ def test_nested_redirect_is_removed_without_traversing_target(tmp_path: Path) ->
     plan = service.automatic_plan()
     service.run(plan, confirm=True)
     assert (outside / "original").read_bytes() == b"preserve"
-    assert not target.exists()
+    assert not (target / "temporary").exists()
+    if junction:
+        assert link.is_junction() and (target / ".cleanup-ready").is_file()
+    else:
+        assert not target.exists()
 
 
 

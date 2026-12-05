@@ -80,6 +80,8 @@ automation:
   enabled: true
   interval_hours: 6
   max_delete_bytes_per_run: 21474836480
+  # Bound the original entry/proof manifest persisted before any tree deletion.
+  tree_recovery_max_bytes: 33554432
 
 watermarks:
   runtime_warning_bytes: 17179869184

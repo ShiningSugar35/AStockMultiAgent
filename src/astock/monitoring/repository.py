@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from astock.core.hashing import content_hash
+from astock.core.object_lifecycle import guard_object_references
 from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore
 from astock.schemas.continuous_monitoring import (
@@ -70,7 +71,7 @@ def _process_is_alive(pid: int) -> bool:
 class ContinuousMonitorRepository:
     def __init__(self, state: StateStore, objects: ObjectStore) -> None:
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
 
     def enroll(self, request: MonitorTargetEnrollRequest) -> ContinuousMonitorTarget:
         target_id = f"monitor-target:{request.market.value}:{request.symbol}"
@@ -106,6 +107,7 @@ class ContinuousMonitorRepository:
         reasons_json = json.dumps([item.value for item in target.reasons], separators=(",", ":"))
         aliases_json = json.dumps(target.aliases, ensure_ascii=False, separators=(",", ":"))
         with self.state.transaction() as connection:
+            guard_object_references(connection, required_hashes=[ref.sha256])
             connection.execute(
                 "INSERT INTO continuous_monitor_target("
                 "target_id,market,symbol,company_id,display_name,reasons_json,aliases_json,status,"
@@ -234,6 +236,7 @@ class ContinuousMonitorRepository:
             existing = connection.execute(
                 "SELECT object_hash FROM continuous_monitor_rule WHERE rule_id=?", (rule_id,)
             ).fetchone()
+            guard_object_references(connection, required_hashes=[ref.sha256])
             if existing is None:
                 connection.execute(
                     "INSERT INTO continuous_monitor_rule("
@@ -305,6 +308,10 @@ class ContinuousMonitorRepository:
                     self.objects.get_bytes(str(existing["object_hash"]))
                 )
                 return stored, False
+            guard_object_references(
+                connection, required_hashes=[ref.sha256],
+                referenced_values=[event.source_ref, event.payload_hash],
+            )
             connection.execute(
                 "INSERT INTO continuous_monitor_event("
                 "event_id,target_id,event_type,severity,observed_at,available_at,source,source_ref,"
@@ -344,6 +351,29 @@ class ContinuousMonitorRepository:
             return None, False
         priority = _priority_for_event(event)
         task_id = "monitor-task:" + content_hash({"event_id": event.event_id})
+        with closing(self.state.connect()) as connection:
+            existing = connection.execute(
+                "SELECT object_hash FROM continuous_monitor_task WHERE event_id=?",
+                (event.event_id,),
+            ).fetchone()
+            if existing is not None:
+                stored = MonitorResearchTask.model_validate_json(
+                    self.objects.get_bytes(str(existing["object_hash"]))
+                )
+                return stored, False
+        now = datetime.now(UTC)
+        task = MonitorResearchTask(
+            task_id=task_id,
+            event_id=event.event_id,
+            target_id=event.target_id,
+            company_id=event.company_id,
+            requested_modules=event.affected_modules,
+            priority=priority,
+            available_at=event.available_at,
+            created_at=now,
+            updated_at=now,
+        )
+        ref = self.objects.put_json(task.model_dump(mode="json"))
         with self.state.transaction() as connection:
             existing = connection.execute(
                 "SELECT object_hash FROM continuous_monitor_task WHERE event_id=?",
@@ -354,19 +384,7 @@ class ContinuousMonitorRepository:
                     self.objects.get_bytes(str(existing["object_hash"]))
                 )
                 return stored, False
-            now = datetime.now(UTC)
-            task = MonitorResearchTask(
-                task_id=task_id,
-                event_id=event.event_id,
-                target_id=event.target_id,
-                company_id=event.company_id,
-                requested_modules=event.affected_modules,
-                priority=priority,
-                available_at=event.available_at,
-                created_at=now,
-                updated_at=now,
-            )
-            ref = self.objects.put_json(task.model_dump(mode="json"))
+            guard_object_references(connection, required_hashes=[ref.sha256])
             connection.execute(
                 "INSERT INTO continuous_monitor_task("
                 "task_id,event_id,target_id,company_id,requested_modules_json,priority,status,"
@@ -475,6 +493,13 @@ class ContinuousMonitorRepository:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def task_status(self, task_id: str) -> str | None:
+        with closing(self.state.connect()) as connection:
+            row = connection.execute(
+                "SELECT status FROM continuous_monitor_task WHERE task_id=?", (task_id,),
+            ).fetchone()
+        return str(row["status"]) if row else None
+
     def claim_next_task(
         self,
         *,
@@ -530,11 +555,31 @@ class ContinuousMonitorRepository:
     ) -> bool:
         now = at.astimezone(UTC).isoformat()
         status = "COMPLETED" if succeeded else "FAILED"
+        retry_at = None
         with self.state.transaction() as connection:
+            if not succeeded:
+                row = connection.execute(
+                    "SELECT t.attempts,e.object_hash FROM continuous_monitor_task t "
+                    "JOIN continuous_monitor_event e ON e.event_id=t.event_id "
+                    "WHERE t.task_id=? AND t.status='CLAIMED' AND t.claimed_by=?",
+                    (task_id, owner_id),
+                ).fetchone()
+                if row:
+                    event = MonitorEvent.model_validate_json(
+                        self.objects.get_bytes(row["object_hash"])
+                    )
+                    delays = event.payload.get("retry_backoff_seconds")
+                    attempt = int(row["attempts"])
+                    if isinstance(delays, (tuple, list)) and 1 <= attempt <= len(delays):
+                        delay = delays[attempt - 1]
+                        if isinstance(delay, int) and delay > 0:
+                            retry_at = (at.astimezone(UTC) + timedelta(seconds=delay)).isoformat()
+                            status = "PENDING"
             changed = connection.execute(
                 "UPDATE continuous_monitor_task SET status=?,claimed_by=NULL,claim_expires_at=NULL,"
-                "last_error=?,updated_at=? WHERE task_id=? AND status='CLAIMED' AND claimed_by=?",
-                (status, None if succeeded else error, now, task_id, owner_id),
+                "last_error=?,updated_at=?,available_at=COALESCE(?,available_at) "
+                "WHERE task_id=? AND status='CLAIMED' AND claimed_by=?",
+                (status, None if succeeded else error, now, retry_at, task_id, owner_id),
             ).rowcount
         return changed == 1
 
@@ -623,6 +668,13 @@ class ContinuousMonitorRepository:
     def record_run(self, report: MonitorRunReport) -> None:
         ref = self.objects.put_json(report.model_dump(mode="json"))
         with self.state.transaction() as connection:
+            existing = connection.execute(
+                "SELECT object_hash FROM continuous_monitor_run WHERE run_id=?",
+                (report.run_id,),
+            ).fetchone()
+            if existing is not None and str(existing["object_hash"]) != ref.sha256:
+                raise ValueError("continuous monitor run identity collision")
+            guard_object_references(connection, required_hashes=[ref.sha256])
             connection.execute(
                 "INSERT OR IGNORE INTO continuous_monitor_run("
                 "run_id,owner_id,started_at,ended_at,status,live,target_count,event_count,task_count,"

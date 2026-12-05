@@ -34,7 +34,7 @@ class EvidencePackService:
 
     def __init__(self, state: StateStore, objects: ObjectStore) -> None:
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
 
     def create_pack(self, run_artifact_id: str) -> EvidencePackExecution:
         run, run_object_hash = self._load_run(run_artifact_id)

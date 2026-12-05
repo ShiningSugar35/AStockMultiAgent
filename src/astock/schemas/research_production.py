@@ -9,6 +9,7 @@ from typing import Literal
 from pydantic import AwareDatetime, Field, model_validator
 
 from astock.schemas.base import AStockModel
+from astock.schemas.market import Market
 from astock.schemas.research import ResearchCostClass, ResearchSkillKind
 
 
@@ -363,11 +364,22 @@ class CatalystKPIRule(AStockModel):
         return self
 
 
+class CatalystPositionScope(AStockModel):
+    account_lane: Literal["ACTUAL", "PAPER"]
+    account_id: str = Field(min_length=1)
+    market: Market
+    episode_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
 class CatalystRecordRequest(AStockModel):
     schema_version: str = "catalyst-record-request-v1"
     company_id: str = Field(min_length=1)
     thesis_id: str = Field(min_length=1)
     catalyst_type: str = Field(min_length=1)
+    position_scope: CatalystPositionScope | None = Field(
+        default=None, exclude_if=lambda v: v is None,
+    )
+    issue_refs: tuple[str, ...] = Field(default=(), exclude_if=lambda v: not v)
     expected_from: AwareDatetime
     expected_to: AwareDatetime
     status: CatalystStatus = CatalystStatus.EXPECTED
@@ -467,6 +479,9 @@ class CatalystMonitorReport(AStockModel):
     triggered_kpi_ids: list[str]
     missing_kpi_ids: list[str]
     rerun_modules: list[ResearchModule]
+    review_status: Literal["EXPIRED_NEEDS_REVIEW"] | None = Field(
+        default=None, exclude_if=lambda v: v is None,
+    )
     economic_event_id: str | None = Field(default=None, exclude_if=lambda v: v is None)
     observation_status: dict[str, str] = Field(default_factory=dict, exclude_if=lambda v: not v)
     availability_reason_codes: list[str] = Field(default_factory=list, exclude_if=lambda v: not v)

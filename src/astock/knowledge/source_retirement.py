@@ -48,7 +48,7 @@ class KnowledgeSourceRetirementService:
     def __init__(
         self, paths: ProjectPaths, state: StateStore, objects: ObjectStore,
     ) -> None:
-        self.paths, self.state, self.objects = paths, state, objects
+        self.paths, self.state, self.objects = paths, state, objects.bind_state(state)
         self.methods = KnowledgeMethodAbsorptionService(state, objects)
         self.archive = KnowledgeColdArchiveService(
             state, objects, runtime_root=paths.runtime,
@@ -512,62 +512,98 @@ class KnowledgeSourceRetirementService:
             elif isinstance(value, list):
                 stack.extend(value)
 
+    def _retirement_snapshot(
+        self, connection: sqlite3.Connection, source_ids: tuple[str, ...], *, confirm: bool,
+    ) -> tuple[dict[str, str], dict[str, object], set[str]]:
+        release = self._active_release(connection)
+        scopes, protected = self._prepare(
+            connection, source_ids, str(release["source_run_id"]),
+        )
+        # Rights and capture details belong to any exact private snapshot still
+        # needed by live research, including one kept through a PIT foreign key.
+        kept_captures = protected.get("source_snapshot_index", set())
+        for capture_row, detail_row in connection.execute(
+            "SELECT i.rowid,d.rowid FROM temp.knowledge_disposal_private_snapshot p "
+            "JOIN source_snapshot_index i ON i.snapshot_id=p.identity "
+            "JOIN source_snapshot_detail d ON d.snapshot_id=i.snapshot_id"
+        ):
+            if capture_row in kept_captures:
+                protected.setdefault("source_snapshot_detail", set()).add(detail_row)
+        self.archive._install_protected_temp(connection, protected)
+        removable: dict[str, int] = {}
+        candidates: set[str] = set()
+        for table in scopes:
+            count = 0
+            for row in connection.execute(
+                f'SELECT * FROM "{table}" WHERE rowid NOT IN '
+                "(SELECT protected_rowid FROM temp.cold_archive_protected "
+                "WHERE table_name=?)",
+                (table,),
+            ):
+                count += 1
+                candidates.update(self._hashes(row))
+            removable[table] = count
+        # Scope-external rows stay protected for deletion but do not describe
+        # this retirement. Its own publication coordination must not change the
+        # semantic snapshot used to detect new business dependencies.
+        protected_counts: dict[str, int] = {}
+        for table, predicate in scopes.items():
+            count = int(connection.execute(
+                f'SELECT COUNT(*) FROM "{table}" WHERE ({predicate}) AND rowid IN '
+                "(SELECT protected_rowid FROM temp.cold_archive_protected "
+                "WHERE table_name=?)", (table,),
+            ).fetchone()[0])
+            if count:
+                protected_counts[table] = count
+        report: dict[str, object] = {
+            "schema_version": "knowledge-source-purge-v1",
+            "status": "RETIRED" if confirm else "PLANNED",
+            "active_release_id": str(release["release_id"]),
+            "active_release_hash": str(release["release_object_hash"]),
+            "retirement_basis": "OWNER_AUTHORIZED_RETIRED_SOURCE_PIPELINES",
+            "explicit_private_source_ids": list(source_ids),
+            "row_counts": removable,
+            "deleted_row_count": sum(removable.values()) if confirm else 0,
+            "protected_row_counts": protected_counts,
+            "candidate_object_count": len(candidates),
+            "candidate_object_set_hash": content_hash(sorted(candidates)),
+        }
+        return scopes, report, candidates
+
     def retire(
         self, *, confirm: bool = False, source_ids: tuple[str, ...] = (),
     ) -> dict[str, object]:
         source_ids = tuple(sorted(set(source_ids)))
         with closing(self.state.connect()) as connection:
             connection.execute("PRAGMA foreign_keys=OFF")
-            # WAL readers do not block research writers. SQLite upgrades this exact
-            # snapshot at the first main-database DELETE, rejecting a stale view.
             connection.execute("BEGIN")
             try:
-                release = self._active_release(connection)
-                scopes, protected = self._prepare(
-                    connection, source_ids, str(release["source_run_id"]),
+                _, report, candidates = self._retirement_snapshot(
+                    connection, source_ids, confirm=confirm,
                 )
-                # Rights and capture details belong to any exact private snapshot still
-                # needed by live research, including one kept through a PIT foreign key.
-                kept_captures = protected.get("source_snapshot_index", set())
-                for capture_row, detail_row in connection.execute(
-                    "SELECT i.rowid,d.rowid FROM temp.knowledge_disposal_private_snapshot p "
-                    "JOIN source_snapshot_index i ON i.snapshot_id=p.identity "
-                    "JOIN source_snapshot_detail d ON d.snapshot_id=i.snapshot_id"
-                ):
-                    if capture_row in kept_captures:
-                        protected.setdefault("source_snapshot_detail", set()).add(detail_row)
-                self.archive._install_protected_temp(connection, protected)
-                removable: dict[str, int] = {}
-                candidates: set[str] = set()
-                for table in scopes:
-                    count = 0
-                    for row in connection.execute(
-                        f'SELECT * FROM "{table}" WHERE rowid NOT IN '
-                        "(SELECT protected_rowid FROM temp.cold_archive_protected "
-                        "WHERE table_name=?)",
-                        (table,),
-                    ):
-                        count += 1
-                        candidates.update(self._hashes(row))
-                    removable[table] = count
-                report = {
-                    "schema_version": "knowledge-source-purge-v1",
-                    "status": "RETIRED" if confirm else "PLANNED",
-                    "active_release_id": str(release["release_id"]),
-                    "active_release_hash": str(release["release_object_hash"]),
-                    "retirement_basis": "OWNER_AUTHORIZED_RETIRED_SOURCE_PIPELINES",
-                    "explicit_private_source_ids": list(source_ids),
-                    "row_counts": removable,
-                    "deleted_row_count": sum(removable.values()) if confirm else 0,
-                    "protected_row_counts": {
-                        table: len(rows) for table, rows in protected.items() if rows
-                    },
-                    "candidate_object_count": len(candidates),
-                    "candidate_object_set_hash": content_hash(sorted(candidates)),
-                }
-                if not confirm:
-                    connection.execute("ROLLBACK")
-                    return report
+            finally:
+                connection.execute("ROLLBACK")
+        if not confirm:
+            return report
+
+        # Publication uses its own short write transactions. Finish the planning
+        # snapshot first, then revalidate a fresh snapshot before deleting rows.
+        receipt_ref = self.objects.put_json(report)
+        # This object list is disposal metadata, not a retained input dependency.
+        disposal_ref = self.objects.put_json({
+            "receipt_hash": receipt_ref.sha256, "objects": sorted(candidates),
+        })
+        with closing(self.state.connect()) as connection:
+            connection.execute("PRAGMA foreign_keys=OFF")
+            connection.execute("BEGIN")
+            try:
+                scopes, current, current_candidates = self._retirement_snapshot(
+                    connection, source_ids, confirm=True,
+                )
+                if current != report or current_candidates != candidates:
+                    raise ValueError("knowledge retirement changed while preparing its receipt")
+                # SQLite upgrades this exact snapshot at the first DELETE;
+                # a concurrent committed reference makes that upgrade fail.
                 for table in self.archive._delete_order(connection, tuple(scopes)):
                     connection.execute(
                         f'DELETE FROM "{table}" WHERE rowid NOT IN '
@@ -576,11 +612,6 @@ class KnowledgeSourceRetirementService:
                     )
                 if connection.execute("PRAGMA foreign_key_check").fetchall():
                     raise ValueError("knowledge retirement would break a surviving foreign key")
-                receipt_ref = self.objects.put_json(report)
-                # The object list is disposal metadata, not an input dependency or a raw backup.
-                disposal_ref = self.objects.put_json({
-                    "receipt_hash": receipt_ref.sha256, "objects": sorted(candidates),
-                })
                 _register_artifact(
                     connection, artifact_id=f"knowledge-source-purge:{receipt_ref.sha256}",
                     artifact_type="KnowledgeSourcePurgeReceipt", schema_version="v1",

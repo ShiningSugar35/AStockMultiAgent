@@ -89,10 +89,12 @@ class PositionDocumentProjector:
         self._research_snapshot_cache.clear()
         active = self._active(preflight, previous)
         store = getattr(self.subjects, "store", None)
+        history_available = True
         try:
             histories = position_trade_history(store, as_of=preflight.as_of) if store else {}
         except (OSError, ValueError, sqlite3.Error, StorageError):
             histories = {}
+            history_available = False
         active, closed = apply_trade_history(
             active,
             previous,
@@ -131,22 +133,40 @@ class PositionDocumentProjector:
                 "closed": closed,
             }
         )
-        if previous.get("fingerprint") == fingerprint:
-            # A missing or interrupted readable file can still be repaired from
-            # the committed generation; a normal no-change activation writes zero bytes.
-            self._publish(previous)
-            return {"changed": False, "fingerprint": fingerprint}
-        state = {
-            "version": 2,
-            "fingerprint": fingerprint,
-            "active": active,
-            "watch": watch,
-            "closed": closed,
-            "as_of": preflight.as_of.isoformat(),
-            "monitor_plan": plan_text,
+        state = previous if previous.get("fingerprint") == fingerprint else {
+            "version": 2, "fingerprint": fingerprint, "active": active, "watch": watch,
+            "closed": closed, "as_of": preflight.as_of.isoformat(), "monitor_plan": plan_text,
         }
-        self._commit(state)
-        return {"changed": True, "fingerprint": fingerprint}
+
+        def publish():
+            if state is previous:
+                self._publish(previous)
+            else:
+                self._commit(state)
+            return {"changed": state is not previous, "fingerprint": fingerprint}
+
+        if store is None or not isinstance(store, InvestorOrchestrationStore):
+            return publish()
+        from astock.investor_orchestration.canonical_state import CanonicalStateProjectionReader
+
+        with store.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if not history_available or (
+                CanonicalStateProjectionReader(store).revision_vector()["actual"]
+                != preflight.context.actual.source_revision
+            ):
+                return {"changed": False, "deferred": True, "reason": "ACCOUNT_HISTORY_NOT_CURRENT"}
+            published = publish()
+            for account in preflight.context.actual.account_ids:
+                connection.execute(
+                    "INSERT INTO external_account_projection_watermark "
+                    "SELECT ?, 'position_documents',COALESCE(MAX(commit_seq),0),? "
+                    "FROM external_account_commit WHERE account_id=? "
+                    "ON CONFLICT(account_id,projection) DO UPDATE SET "
+                    "applied_seq=excluded.applied_seq,as_of=excluded.as_of",
+                    (account, preflight.as_of.isoformat(), account),
+                )
+            return published
 
     @staticmethod
     def _material(active: dict[str, Any]) -> dict[str, Any]:
@@ -622,7 +642,9 @@ class PositionDocumentProjector:
 
     def _verified_research(self, row, instrument, account, lane, start, as_of) -> dict[str, object]:
         store = self.subjects.store
-        objects = ObjectStore(store.path.parent / "objects" / "sha256")
+        objects = ObjectStore(
+            store.path.parent / "objects" / "sha256", state=StateStore(store.path)
+        )
         raw = json.loads(objects.get_bytes(row["object_hash"]))
         contract = raw.get("request_contract") or {}
         if (

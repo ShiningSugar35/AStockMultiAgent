@@ -55,7 +55,7 @@ class FinancialProviderBase:
         client: httpx.Client | None = None,
         dialect: ProviderDialect | None = None,
     ) -> None:
-        self.objects = objects
+        self.objects = objects.bind_state(state)
         self.state = state
         self.fixture_root = fixture_root.resolve()
         if dialect is None:

@@ -42,7 +42,7 @@ class PrivatePdfIngestService:
         maximum_pdf_bytes: int = 500 * 1024 * 1024,
         maximum_sample_pages: int = 12,
     ) -> None:
-        self.object_store = object_store
+        self.object_store = object_store.bind_state(state)
         self.state = state
         self.documents = documents or DocumentRepository(state)
         self.pages = pages or DocumentPageRepository(state)

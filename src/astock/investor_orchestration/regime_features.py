@@ -229,7 +229,7 @@ class RegimeFeatureBuilder:
         self, state: StateStore, objects: ObjectStore, policy: RegimeFeaturePolicy
     ) -> None:
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
         self.policy = RegimeFeaturePolicy.model_validate(policy.model_dump())
         self.policy_hash = content_hash(self.policy)
 

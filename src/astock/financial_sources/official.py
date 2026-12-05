@@ -86,7 +86,7 @@ class OfficialFinancialReportService:
         provider_factory: ProviderFactory,
     ) -> None:
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
         self.fixture_path = fixture_path.resolve()
         self.provider_factory = provider_factory
         self.documents = DocumentRepository(state)

@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from astock.core.object_lifecycle import ObjectLifecycle
 from astock.knowledge.absorption import KnowledgeMethodAbsorptionService
 from astock.knowledge.completion_repository import KnowledgeCompletionRepository
 from astock.knowledge.provider import RepositoryKnowledgeSkillProvider
@@ -66,7 +67,36 @@ def test_active_method_survives_without_raw_lineage(state, object_store, tmp_pat
     assert skill.applicable_conditions
     assert skill.invalidation_conditions
     assert skill.method_limits
+    # A query found only in a limitation must expose the limitation with its polarity.
+    limited_method = provider.select(release.source_run_id, KnowledgeSkillQuery(query="财政出资人"))
+    assert [item.final_skill_id for item in limited_method.skills] == [skill.final_skill_id]
+    assert "不能把发文机关名称永久等同财政出资人" in limited_method.skills[0].method_limits
     assert service.publish(review).release_id == release.release_id
+
+
+def test_condition_moves_relevant_method_into_same_release_top_eight(state, object_store, tmp_path):
+    batch = _batch()
+    target = batch["methods"][0]
+    target["applies_when"] = ["exports backlog"]
+    target["falsifiers"] = ["订单撤销后不得把意向订单计入积压"]
+    for index in range(8):
+        key = f"exports-{index}"
+        batch["methods"].append({
+            **target, "method_key": key, "title": f"exports tariff {index}",
+            "applies_when": ["tariff amendment"], "falsifiers": ["tariff suspension"],
+        })
+        batch["item_reviews"][0]["method_keys"].append(key)
+    release = KnowledgeMethodAbsorptionService(state, object_store).publish(
+        _write(tmp_path, batch), inherit_existing=False,
+    )
+    provider = RepositoryKnowledgeSkillProvider(KnowledgeCompletionRepository(state), object_store)
+    query = KnowledgeSkillQuery(query="exports backlog", top_k=8)
+    # The prior name/question/principle fields contain only the eight tariff matches.
+    assert "exports" not in (target["title"] + target["method_text"])
+    result = provider.select(release.source_run_id, query)
+    assert (result.candidate_count, result.selected_count) == (9, 8)
+    assert result.skills[0].skill_name == target["title"]
+    assert result.skills[0].invalidation_conditions == target["falsifiers"]
 
 
 @pytest.mark.parametrize("mutation", [
@@ -213,6 +243,7 @@ def test_retirement_deletes_raw_objects_but_keeps_active_methods_and_research_pa
         return original_audit(plan)
 
     monkeypatch.setattr(service.lifecycle, "audit", count_audit)
+    ObjectLifecycle(state, object_store.root).bind()
     result = service.retire(confirm=True)
     assert _row_counts(result)["private_retirement_fixture"] == 1
     gc = result["gc"]
@@ -249,6 +280,7 @@ def test_retired_legacy_inputs_need_no_second_semantic_review(state, object_stor
             "INSERT INTO private_retired_pipeline_fixture VALUES('NEEDS_REVIEW',?)",
             (raw.sha256,),
         )
+    ObjectLifecycle(state, object_store.root).bind()
     result = service.retire(confirm=True)
     assert _row_counts(result)["private_retired_pipeline_fixture"] == 1
     assert not object_store.verify(raw.sha256)
@@ -272,6 +304,7 @@ def test_retirement_requires_registered_intact_disposal_manifest(
 def test_explicit_disposal_rechecks_new_references(state, object_store, tmp_path):
     service = _retirement_service(tmp_path, state, object_store)
     raw = object_store.put_bytes(b"about to become research evidence")
+    ObjectLifecycle(state, object_store.root).bind()
     plan = service.lifecycle.plan_object_disposal({raw.sha256}, reason="fixture retirement")
     assert plan.eligible_file_count == 1
     with state.transaction() as connection:
@@ -295,6 +328,7 @@ def test_disposal_preserves_live_digest_and_nested_json_references(
     with state.transaction() as connection:
         connection.execute(f"CREATE TABLE current_report_fixture({column} TEXT)")
         connection.execute("INSERT INTO current_report_fixture VALUES(?)", (value,))
+    ObjectLifecycle(state, object_store.root).bind()
     plan = service.lifecycle.plan_object_disposal({raw.sha256}, reason="retired duplicate")
     assert plan.eligible_file_count == 0
     assert object_store.verify(raw.sha256)
@@ -312,6 +346,7 @@ def test_retirement_never_expands_ownership_by_equal_bytes(state, object_store, 
             "VALUES('official-kept','sse-official-web',?,'2026-01-01','2026-01-01','SUCCEEDED')",
             (shared.sha256,),
         )
+    ObjectLifecycle(state, object_store.root).bind()
     result = service.retire(confirm=True)
     assert _row_counts(result)["source_snapshot_index"] == 0
     with state.connect() as connection:
@@ -368,6 +403,7 @@ def test_private_family_selection_requires_identity_even_when_bytes_match(
     for unsupported in ("public", "nonexistent"):
         with pytest.raises(ValueError, match="unknown or non-private"):
             service.retire(source_ids=(unsupported,))
+    ObjectLifecycle(state, object_store.root).bind()
     result = service.retire(confirm=True, source_ids=("chosen",))
     assert _row_counts(result)["source_document"] == 1
     assert _row_counts(result)["source_snapshot_index"] == 1
@@ -389,6 +425,7 @@ def test_retirement_preserves_unrelated_private_document(state, object_store, tm
             "'2026-01-01','2026-01-01','unrelated','private://unrelated',"
             "'PRIVATE_INTERNAL','2026-01-01')"
         )
+    ObjectLifecycle(state, object_store.root).bind()
     result = service.retire(confirm=True)
     assert _row_counts(result)["source_document"] == 0
     with state.connect() as connection:
@@ -428,6 +465,7 @@ def test_shared_headers_keep_only_explicitly_referenced_source_identity(
             artifact_type="ResearchMemoArtifact", schema_version="v1",
             object_hash=research.sha256, input_hashes=[headers.sha256],
         )
+    ObjectLifecycle(state, object_store.root).bind()
     result = service.retire(confirm=True)
     assert _row_counts(result)["private_identity_fixture"] == 1
     with state.connect() as connection:
@@ -478,6 +516,7 @@ def test_legacy_method_source_locator_and_retired_cursor_do_not_pin_raw(
                 "committed_at) VALUES(?,?,'namespace','{}','COMPLETE','2026-01-01')",
                 (scope, scope),
             )
+    ObjectLifecycle(state, object_store.root).bind()
     result = service.retire(confirm=True)
     assert _row_counts(result)["checkpoint"] == 3
     with state.connect() as connection:
@@ -526,6 +565,7 @@ def test_self_contained_method_provenance_is_not_a_raw_dependency(
             artifact_type="ResearchMemoArtifact", schema_version=schema,
             object_hash=envelope.sha256, input_hashes=[],
         )
+    ObjectLifecycle(state, object_store.root).bind()
     result = service.retire(confirm=True)
     assert _row_counts(result)["private_lineage_fixture"] == expected_deleted
     assert object_store.verify(originals["required-source"].sha256)
@@ -575,6 +615,7 @@ def test_finalized_sources_retire_after_migration_without_error_tombstones(tmp_p
     plan = service.retire()
     assert plan["deleted_row_count"] == 0
     assert _row_counts(plan)["knowledge_direct_final_source_ref"] == 2
+    ObjectLifecycle(state, object_store.root).bind()
     result = service.retire(confirm=True)
     assert _row_counts(result) == _row_counts(plan)
     for table in ("knowledge_direct_final_source_ref", "knowledge_direct_final_skill",
@@ -620,6 +661,7 @@ def test_visual_pack_retirement_requires_exact_ownership_and_preserves_live_inpu
             )
             connection.execute("INSERT INTO private_arguments VALUES(?)", (argument_id,))
         connection.execute("INSERT INTO research_visual_evidence VALUES(?)", (prefix + "current",))
+    ObjectLifecycle(state, object_store.root).bind()
     result = service.retire(confirm=True)
     assert _row_counts(result)["private_arguments"] == 1
     with state.connect() as connection:
@@ -633,8 +675,9 @@ def test_visual_pack_retirement_requires_exact_ownership_and_preserves_live_inpu
         assert not connection.execute("PRAGMA foreign_key_check").fetchall()
 
 
+@pytest.mark.parametrize("race_phase", ["receipt_preparation", "final_delete"])
 def test_retirement_rejects_snapshot_changed_by_concurrent_research(
-    state, object_store, tmp_path, monkeypatch,
+    state, object_store, tmp_path, monkeypatch, race_phase,
 ):
     import sqlite3
 
@@ -645,17 +688,29 @@ def test_retirement_rejects_snapshot_changed_by_concurrent_research(
         c.execute("INSERT INTO private_snapshot_race VALUES('input',?)", (body.sha256,))
         c.execute("CREATE TABLE research_snapshot_race("
                   "input_id REFERENCES private_snapshot_race(input_id))")
+    ObjectLifecycle(state, object_store.root).bind()
     install = service.archive._install_protected_temp
+    snapshot_count = 0
 
     def concurrent_consumer(connection, protected):
+        nonlocal snapshot_count
         install(connection, protected)
+        snapshot_count += 1
+        race_at = 1 if race_phase == "receipt_preparation" else 2
+        if snapshot_count != race_at:
+            return
         with state.transaction() as writer:
             writer.execute("INSERT INTO research_snapshot_race VALUES('input')")
 
     monkeypatch.setattr(service.archive, "_install_protected_temp", concurrent_consumer)
-    with pytest.raises(sqlite3.OperationalError) as busy:
-        service.retire(confirm=True)
-    assert busy.value.sqlite_errorcode == sqlite3.SQLITE_BUSY_SNAPSHOT
+    if race_phase == "receipt_preparation":
+        with pytest.raises(ValueError, match="knowledge retirement changed while preparing"):
+            service.retire(confirm=True)
+    else:
+        with pytest.raises(sqlite3.OperationalError) as busy:
+            service.retire(confirm=True)
+        assert busy.value.sqlite_errorcode == sqlite3.SQLITE_BUSY_SNAPSHOT
+    assert snapshot_count == 2
     assert object_store.verify(body.sha256)
     with state.connect() as c:
         assert c.execute("SELECT input_id FROM private_snapshot_race").fetchone()[0] == "input"
@@ -706,6 +761,7 @@ def test_old_research_reads_frozen_method_without_training_rows(state, object_st
         ):
             _register_artifact(c, artifact_id=identity, artifact_type=kind, schema_version=schema,
                                object_hash=obj.sha256, input_hashes=inputs)
+    ObjectLifecycle(state, object_store.root).bind()
     result = service.retire(confirm=True)
     assert _row_counts(result)["private_training_fixture"] == 1
     assert not object_store.verify(source.sha256)
@@ -853,6 +909,7 @@ def test_retry_retires_only_owner_authorized_private_ingestion_metadata(
             artifact_type="Phase2AcceptanceReport", schema_version="1.0",
             object_hash=report.sha256, input_hashes=[pdf_b.sha256, external.sha256],
         )
+    ObjectLifecycle(state, object_store.root).bind()
     result = service.retire(confirm=True, source_ids=sources)
     assert not object_store.verify(report.sha256)
     assert _row_counts(result)["point_in_time_metadata"] == 2

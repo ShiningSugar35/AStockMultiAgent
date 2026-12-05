@@ -83,7 +83,7 @@ class CurrentResearchAcquisitionService:
     ) -> None:
         self.paths = paths
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
         self.clock = clock or (lambda: datetime.now(UTC))
         self.policy = load_default_current_research_policy(paths.root)
         self.provider_registry = load_default_provider_registry(paths.root)

@@ -49,7 +49,7 @@ class SemanticFunnelService:
     ) -> None:
         self.knowledge_repository = knowledge_repository
         self.semantic_repository = semantic_repository
-        self.object_store = object_store
+        self.object_store = object_store.bind_state(semantic_repository.state)
         self.config = config
         if config.embedding_contract_version is not (
             SemanticEmbeddingContract.PARAGRAPH_AUX_ARGUMENT_FINAL_V3

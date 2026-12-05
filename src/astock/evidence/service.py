@@ -39,7 +39,7 @@ class ClaimEvidenceService:
         repository: EvidenceRepository,
         blocks: DocumentBlockRepository | None = None,
     ) -> None:
-        self.object_store = object_store
+        self.object_store = object_store.bind_state(state)
         self.state = state
         self.pages = pages
         self.documents = documents

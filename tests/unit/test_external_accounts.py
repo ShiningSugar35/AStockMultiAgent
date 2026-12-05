@@ -128,6 +128,37 @@ def test_migration_is_append_only_and_account_creation_is_idempotent(
             )
 
 
+def test_fee_settlement_and_future_plan_are_distinct(tmp_path: Path) -> None:
+    from astock.schemas.external_accounts import ExternalAccountInflowPlan
+
+    repo, _ = _repository(tmp_path)
+    repo.create_account(account_id="alpha", display_name="账户甲", created_at=NOW)
+    repo.save_inflow_plan(ExternalAccountInflowPlan(
+        account_id="alpha", plan_id="salary", revision=1, frequency="MONTHLY",
+        effective_at=NOW + timedelta(days=30), amount_cny=Decimal("5000"), created_at=NOW,
+    ))
+    deposit = _draft("alpha", ExternalAccountEventType.CASH_DEPOSIT, "fund", amount_cny="2000")
+    bought = _buy("alpha", "buy", occurred_at=NOW + timedelta(minutes=1)).model_copy(
+        update={"trade_fee_cny": Decimal("5"), "sellable_quantity_after": 0}
+    )
+    sold = _draft(
+        "alpha", ExternalAccountEventType.TRADE, "sell", occurred_at=NOW + timedelta(days=1),
+        market=Market.XSHG, symbol="600519", side="SELL", quantity=50, price_cny="12",
+    ).model_copy(update={
+        "net_cash_cny": Decimal("593"), "sellable_quantity_after": 50,
+        "withdrawable_at": NOW + timedelta(days=4),
+    })
+    repo.append_drafts([deposit, bought, sold])
+    replay = repo.projection("alpha", as_of=NOW + timedelta(days=2))
+    assert replay.cash_cny == replay.buying_power_cny == Decimal("1588")
+    assert replay.withdrawable_cash_cny == Decimal("995")
+    assert replay.positions[0].average_cost_cny == Decimal("10.05")
+    assert replay.positions[0].sellable_quantity == 50
+    settled = repo.projection("alpha", as_of=NOW + timedelta(days=4))
+    assert settled.withdrawable_cash_cny == Decimal("1588")
+    assert len(replay.planned_inflows) == 1
+
+
 def test_same_instrument_is_isolated_between_accounts(tmp_path: Path) -> None:
     repository, _ = _repository(tmp_path)
     repository.create_account(account_id="alpha", display_name="账户甲", created_at=NOW)
@@ -311,6 +342,74 @@ def test_event_reappend_is_idempotent_but_key_drift_fails_closed(tmp_path: Path)
     drifted = bind_external_account_event(_buy("default", "stable-key", quantity=200))
     with pytest.raises(ExternalAccountConflictError, match="idempotency conflict"):
         repository.append_events([drifted])
+
+
+def test_concurrent_account_declaration_is_applied_once(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    repository, state = _repository(tmp_path)
+    for account in ("alpha", "beta"):
+        repository.create_account(account_id=account, display_name=account, created_at=NOW)
+    funding = _draft("alpha", ExternalAccountEventType.CASH_DEPOSIT, "fund", amount_cny="5000")
+    repository.append_drafts([funding])
+    buy = _buy("alpha", "declaration:shared", occurred_at=NOW + timedelta(minutes=1)).model_copy(
+        update={"trade_fee_cny": Decimal("5")}
+    )
+    barrier = Barrier(2)
+
+    def append() -> tuple[list[str], list[str]]:
+        worker = ExternalAccountRepository(
+            StateStore(state.path), ObjectStore(tmp_path / "objects")
+        )
+        barrier.wait(timeout=10)
+        return worker.append_drafts([buy])
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = [pool.submit(append) for _ in range(2)]
+        counts = sorted(len(task.result(timeout=20)[0]) for task in results)
+    assert counts == [0, 1]
+    assert repository.projection("alpha", as_of=NOW + timedelta(days=1)).cash_cny == Decimal("3995")
+    assert repository.list_events("beta") == []
+    with pytest.raises(ExternalAccountConflictError):
+        repository.append_drafts([buy.model_copy(update={"trade_fee_cny": Decimal("6")})])
+    with closing(state.connect()) as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM external_account_commit WHERE account_id='alpha'"
+        ).fetchone()[0] == 2
+
+
+def test_publish_interruption_replays_new_cutoff_on_older_retry(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    repository, state = _repository(tmp_path)
+    repository.create_account(account_id="alpha", display_name="alpha", created_at=NOW)
+    repository.append_drafts([
+        _draft("alpha", ExternalAccountEventType.CASH_DEPOSIT, "fund", amount_cny="5000")
+    ])
+    later = NOW + timedelta(days=1)
+    publish = ExternalAccountRepository._publish_markdown
+
+    def interrupted(*args):
+        publish(*args)
+        raise RuntimeError("fault after atomic publish")
+
+    with monkeypatch.context() as context:
+        context.setattr(ExternalAccountRepository, "_publish_markdown", staticmethod(interrupted))
+        with pytest.raises(RuntimeError, match="fault after atomic publish"):
+            repository.write_markdown_projection(tmp_path, as_of=later)
+    reopened = ExternalAccountRepository(StateStore(state.path), ObjectStore(tmp_path / "objects"))
+    reopened.write_markdown_projection(tmp_path, as_of=NOW)
+    with closing(state.connect()) as connection:
+        row = connection.execute(
+            "SELECT applied_seq,as_of FROM external_account_projection_watermark "
+            "WHERE account_id='alpha' AND projection='external_accounts.md'"
+        ).fetchone()
+        assert row["applied_seq"] == 1
+        assert datetime.fromisoformat(row["as_of"]) == later
+    assert later.isoformat() in (tmp_path / "user_state/external_accounts.md").read_text("utf-8")
+    retry = reopened.write_markdown_projection(tmp_path, as_of=NOW)
+    assert retry["status"] == "NEWER_PROJECTION_RETAINED"
 
 
 def test_csv_import_is_atomic_and_confirm_is_idempotent(tmp_path: Path) -> None:

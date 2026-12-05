@@ -14,6 +14,7 @@ from typing import Any
 import yaml
 
 from astock.core.hashing import canonical_json_bytes, content_hash, sha256_bytes
+from astock.core.object_lifecycle import guard_object_references
 from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore, utc_now_text
 from astock.knowledge.completion_repository import KnowledgeCompletionRepository
@@ -233,7 +234,7 @@ class KnowledgeSkillAuditRepository:
 class KnowledgeSkillAuditService:
     def __init__(self, state: StateStore, objects: ObjectStore, project_root: Path) -> None:
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
         self.root = project_root.resolve()
         self.completion = KnowledgeCompletionRepository(state)
         self.visual = VisualSkillRepository(state)
@@ -1173,24 +1174,11 @@ class KnowledgeSkillAuditService:
                     "DELETE FROM artifact_registry WHERE artifact_id=?", (artifact_id,)
                 )
 
-        removed_bytes = 0
-        removed_objects = 0
-        removed_sizes: dict[str, int] = {}
-        with closing(self.state.connect()) as connection:
-            for object_hash in sorted(object_hashes):
-                still_registered = connection.execute(
-                    "SELECT 1 FROM artifact_registry WHERE object_hash=? LIMIT 1", (object_hash,)
-                ).fetchone()
-                if still_registered is not None:
-                    continue
-                path = self.objects.path_for(object_hash)
-                if not path.exists():
-                    continue
-                size = path.stat().st_size
-                path.unlink()
-                removed_sizes[object_hash] = size
-                removed_bytes += size
-                removed_objects += 1
+        removed_sizes, retained_objects, disposal_plan_id = self._dispose_retired_objects(
+            object_hashes,
+        )
+        removed_objects = len(removed_sizes)
+        removed_bytes = sum(removed_sizes.values())
         with self.state.transaction() as connection:
             for item in retire_rows:
                 skill_id = str(item["source_skill_id"])
@@ -1202,16 +1190,62 @@ class KnowledgeSkillAuditService:
                 )
 
         return {
-            "status": "COMPACTED",
+            "status": "COMPACTED_WITH_RETAINED_OBJECTS" if retained_objects else "COMPACTED",
             "audit_run_id": run_id,
             "retired_skill_count": len(retire_rows),
             "removed_direct_skill_rows": removed_direct,
             "removed_visual_skill_rows": removed_visual,
             "removed_object_count": removed_objects,
             "removed_object_bytes": removed_bytes,
+            "retained_objects": retained_objects,
+            "disposal_plan_id": disposal_plan_id,
             "active_skill_count": int(release["active_skill_count"]),
             "database_vacuum_required_to_reclaim_free_pages": True,
         }
+
+    def _dispose_retired_objects(
+        self, hashes: set[str],
+    ) -> tuple[dict[str, int], list[dict[str, str]], str | None]:
+        """Use the single reference-aware GC and count only its observed removals."""
+        from astock.operations import StorageLifecycleService
+        from astock.settings import ProjectPaths
+
+        if not self.objects.root.is_relative_to(self.root):
+            return {}, [
+                {"object_hash": digest, "reason": "UNBOUND_RETIREMENT_SCOPE"}
+                for digest in sorted(hashes)
+            ], None
+        runtime = self.state.path.parent
+        paths = ProjectPaths(
+            root=self.root, runtime=runtime, objects=self.objects.root,
+            parquet=runtime / "data" / "parquet", manifests=runtime / "manifests",
+            state_db=self.state.path,
+        )
+        lifecycle = StorageLifecycleService(paths, self.state, self.objects)
+        plan = lifecycle.plan_object_disposal(hashes, reason="VERIFIED_SKILL_RETIREMENT")
+        lifecycle.persist_plan(plan)
+        result = lifecycle.run(plan, confirm=True, record_audit=True)
+        lifecycle.record_run(result)
+        removed: dict[str, int] = {}
+        retained: list[dict[str, str]] = []
+        for candidate in plan.candidates:
+            digest = Path(candidate.relative_path).name
+            failure = next((
+                reason for reason in result.skip_reasons
+                if reason.endswith(":" + candidate.relative_path)
+            ), None)
+            if candidate.eligible and failure is None:
+                removed[digest] = candidate.byte_size
+            else:
+                retained.append({
+                    "object_hash": digest,
+                    "reason": failure or candidate.reason,
+                })
+        if len(removed) != result.deleted_file_count or (
+            sum(removed.values()) != result.deleted_bytes
+        ):
+            raise ValueError("Retired-object removal receipt does not match its exact plan")
+        return removed, retained, plan.plan_id
 
     def status(self, audit_run_id: str | None = None) -> dict[str, object]:
         return self.repository.status(audit_run_id)
@@ -1414,6 +1448,9 @@ def _register_artifact(
     object_hash: str,
     input_hashes: list[str],
 ) -> None:
+    guard_object_references(
+        connection, required_hashes=[object_hash], referenced_values=input_hashes,
+    )
     encoded_inputs = _json(sorted(set(input_hashes)))
     existing = connection.execute(
         "SELECT type,schema_version,object_hash,input_hashes_json FROM artifact_registry "

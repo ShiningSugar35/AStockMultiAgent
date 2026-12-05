@@ -28,7 +28,7 @@ work_packages:
   - id: WP-105
     order: 2
     title: 完整研究公开表达与报告交付
-    status: REVIEW
+    status: BLOCKED
     priority: P0
     owner_lane: public_presentation
     depends_on: [WP-104]
@@ -36,7 +36,7 @@ work_packages:
   - id: WP-107
     order: 3
     title: 物理目录契约、单一卫生守卫与安全清理
-    status: IN_PROGRESS
+    status: BLOCKED
     priority: P1
     owner_lane: storage_lifecycle
     depends_on: []
@@ -44,71 +44,7 @@ work_packages:
   - id: WP-108
     order: 4
     title: 风险关注项的两层执行、作用域和复评期限
-    status: PLANNED
+    status: BLOCKED
     priority: P1
     owner_lane: research_monitoring
     depends_on: [WP-104, WP-105]
-
-  - id: WP-109
-    order: 5
-    title: 账户事件、可用资金口径与交易增量优化
-    status: PLANNED
-    priority: P1
-    owner_lane: account_portfolio
-    depends_on: [WP-107, WP-108]
-
-  - id: WP-110
-    order: 6
-    title: 现有市场状态到三档风险预算的真实组合消费
-    status: PLANNED
-    priority: P1
-    owner_lane: regime_portfolio
-    depends_on: [WP-109]
-
-  - id: WP-111
-    order: 7
-    title: 统一影子验证、DSR/PBO复用与停止无证据的模型扩张
-    status: PLANNED
-    priority: P1
-    owner_lane: strategy_validation
-    depends_on: [WP-109, WP-110]
-
-  - id: WP-112
-    order: 8
-    title: 投资方法按缺口吸收与行业可比修正
-    status: PLANNED
-    priority: P1
-    owner_lane: investment_methods
-    depends_on: [WP-104, WP-105]
-
-  - id: WP-113
-    order: 9
-    title: 股价隐含经营条件的可复算反演
-    status: PLANNED
-    priority: P1
-    owner_lane: valuation_expectations
-    depends_on: [WP-104, WP-105]
-
-  - id: WP-114
-    order: 10
-    title: 问题驱动的方法召回与冻结证据定位
-    status: PLANNED
-    priority: P1
-    owner_lane: research_context
-    depends_on: [WP-104, WP-105]
-
-  - id: WP-115
-    order: 11
-    title: 个人投资场景、多轮纠正与证据表达验收
-    status: PLANNED
-    priority: P1
-    owner_lane: research_experience
-    depends_on: [WP-104, WP-105]
-
-  - id: WP-116
-    order: 12
-    title: 开发文档与计划合同去重
-    status: PLANNED
-    priority: P1
-    owner_lane: development_contracts
-    depends_on: []

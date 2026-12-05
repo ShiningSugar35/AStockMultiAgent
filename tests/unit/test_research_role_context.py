@@ -95,6 +95,19 @@ def test_frozen_role_material_and_measured_host_retrieval(tmp_path: Path) -> Non
     assert json.loads(member_view["segments"][0]["excerpt"])["artifact_id"] == "frozen-intent"
     evidence_view = team.task_context(plan.plan_id, "macro-regime", evidence_id=ids[0])
     assert "stable_method" not in evidence_view
+    original = originals[ids[0]]
+    needle = original[len(original) // 2:][:5]
+    located = team.task_context(
+        plan.plan_id, "macro-regime", evidence_id=ids[0], literal_query=needle,
+    )["evidence"]["items"][0]
+    start = original.index(needle)
+    assert located["match_start"] == start
+    assert located["match_end"] == start + len(needle)
+    assert located["object_hash"] == evidence_view["evidence"]["items"][0]["object_hash"]
+    with pytest.raises(ValueError, match="bound evidence"):
+        team.task_context(plan.plan_id, "macro-regime", literal_query=needle)
+    with pytest.raises(ValueError, match="outside this task"):
+        team.task_context(plan.plan_id, "bear-case", evidence_id=ids[0], literal_query=needle)
     repeated = team.task_context(plan.plan_id, "macro-regime")
     assert context["stable_method"] == repeated["stable_method"]
     status = team.status(plan.plan_id)
@@ -173,6 +186,21 @@ def test_many_summaries_and_members_are_bounded_and_seekable(tmp_path, monkeypat
     assert team.task_context(
         plan.plan_id, "macro-regime", output_artifact_id=target, member_artifact_id=member_ids[-1],
     )["artifact_id"] == member_ids[-1]
+
+
+def test_literal_lookup_replays_overlapping_matches_and_falls_back_to_offset() -> None:
+    raw = "附注：金额（万元）" + "无" * 100 + "未达标 abaaba" + "无" * 100
+    window = evidence_window(raw, 12, literal_query="aa")
+    assert window["match_start"] == raw.index("aa")
+    span, = window["segments"]
+    assert span["excerpt"] == raw[span["start"]:span["end"]]
+    assert len(span["excerpt"]) <= 12
+    first = evidence_window("aaaa", 3, literal_query="aa")
+    second = evidence_window("aaaa", 3, first["next_match_offset"], literal_query="aa")
+    assert (first["match_start"], second["match_start"]) == (0, 1)
+    missing = evidence_window(raw, 12, 5, literal_query=".*")
+    assert missing["match_start"] is None
+    assert missing["segments"] == evidence_window(raw, 12, 5)["segments"]
 
 
 def test_long_source_exposes_polarity_and_replays_every_character() -> None:

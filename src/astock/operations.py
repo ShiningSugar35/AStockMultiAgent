@@ -11,19 +11,41 @@ import re
 import shutil
 import sqlite3
 import stat as stat_module
-from contextlib import closing
+from bisect import bisect_left, bisect_right
+from collections.abc import Callable
+from contextlib import ExitStack, closing, nullcontext
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import cmp_to_key
 from itertools import islice
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from astock.core.errors import StorageError
 from astock.core.hashing import content_hash
+from astock.core.native_files import (
+    MutationAbortedError,
+    NativeTree,
+    windows_filename_comparator,
+)
+from astock.core.object_lifecycle import (
+    COORDINATION_SCOPES,
+    ObjectLifecycle,
+    object_reference_hashes,
+)
 from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore
 from astock.settings import ProjectPaths
+from astock.storage_recovery import (
+    TREE_AUTHORIZATION_SCOPE,
+    TREE_REMOVAL_SCOPE,
+    PreparedTreeRemoval,
+    TreeRecoveryError,
+    TreeRemovalJournal,
+)
 from astock.storage_retention import (
     TreeFileBatch,
     TreeSnapshot,
@@ -40,6 +62,28 @@ from astock.storage_retention import (
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _REFERENCE_SCAN_LIMIT = 100_000
+
+@dataclass(slots=True)
+class _ObjectReferenceSnapshot:
+    """Reuse only an unchanged snapshot on one connection across GC's own commits."""
+    connection: sqlite3.Connection
+    version: int | None = None
+    references: set[str] | None = None
+
+    def read(self, collect: Callable[[sqlite3.Connection], set[str]]) -> set[str]:
+        observed = int(self.connection.execute("PRAGMA data_version").fetchone()[0])
+        if self.references is None or observed != self.version:
+            self.connection.execute("BEGIN")
+            try:
+                references = collect(self.connection)
+            finally:
+                self.connection.rollback()
+            # If another connection committed during the read, the final mutation
+            # check will reject this version. Never just advance a cached version.
+            self.references = references
+            self.version = observed
+        return self.references
+
 _StorageCategory = Literal[
     "TASK_SCRATCHPAD",
     "OBJECT_STORE",
@@ -48,6 +92,7 @@ _StorageCategory = Literal[
     "REPORT_OUTPUT",
     "LOG_BACKUP",
     "QUALITY_RUN_TMP",
+    "QUALITY_RUN_CACHE",
     "LONGRUN_SCRATCH",
     "STALE_WORKTREE",
     "RUNTIME_TEST_SCRATCH",
@@ -61,6 +106,7 @@ _FileCategory = Literal[
 _AUTO_TREE_CATEGORIES = {
     "TASK_SCRATCHPAD",
     "QUALITY_RUN_TMP",
+    "QUALITY_RUN_CACHE",
     "LONGRUN_SCRATCH",
     "STALE_WORKTREE",
     "RUNTIME_TEST_SCRATCH",
@@ -70,7 +116,7 @@ _AUTO_TREE_CATEGORIES = {
 }
 # Evidence/worktree/explicit knowledge trees keep their existing whole-tree semantics.
 _BATCHABLE_SCRATCH = {
-    "TASK_SCRATCHPAD", "QUALITY_RUN_TMP", "LONGRUN_SCRATCH",
+    "TASK_SCRATCHPAD", "QUALITY_RUN_TMP", "QUALITY_RUN_CACHE", "LONGRUN_SCRATCH",
     "RUNTIME_TEST_SCRATCH", "AI_BRIDGE_TMP",
 }
 _KNOWLEDGE_REVIEW_ROOTS = (
@@ -80,7 +126,7 @@ _KNOWLEDGE_REVIEW_ROOTS = (
     "runtime/knowledge_semantic_packets", "runtime/knowledge_semantic_reviews",
 )
 _REVIEWED_SCRATCH_ROOTS = (
-    "scratch", ".scratchpad", ".ai-bridge/reviews", "runtime/longrun",
+    "scratch", ".scratchpad", "runtime/runs", ".ai-bridge/reviews", "runtime/longrun",
     "runtime/acceptance", "runtime/baseline-gate-check", "runtime/validation",
     "runtime/pytest", "runtime/tool-cache", "runtime/owner-override",
     "runtime/live-validation-v2", "runtime/phase6-evidence-run", "runtime/workers",
@@ -136,6 +182,7 @@ class StorageAutomationPolicy(_Model):
     enabled: bool
     interval_hours: int = Field(ge=1, le=168)
     max_delete_bytes_per_run: int = Field(ge=1)
+    tree_recovery_max_bytes: int = Field(default=32 * 1024**2, ge=1)
 
 
 class StorageWatermarks(_Model):
@@ -249,6 +296,7 @@ class StorageCandidate(_Model):
     referenced: bool = False
     tree_fingerprint: str | None = None
     tree_root_identity: tuple[int, int] | None = Field(default=None, exclude_if=lambda v: v is None)
+    file_identity: tuple[int, int] | None = Field(default=None, exclude_if=lambda v: v is None)
     reviewed_marker_hash: str | None = Field(default=None, exclude_if=lambda v: v is None)
     tree_file_batch: TreeFileBatchPlan | None = Field(
         default=None, exclude_if=lambda value: value is None,
@@ -373,6 +421,10 @@ class StorageLifecycleService:
         self.objects = objects
         self.policy = policy or load_storage_lifecycle_policy(
             paths.root / "configs" / "storage_lifecycle.yaml"
+        )
+        self.objects.bind_state(state)
+        self.tree_recovery = TreeRemovalJournal(
+            state, paths.root, max_bytes=self.policy.automation.tree_recovery_max_bytes,
         )
 
     def plan(
@@ -782,113 +834,141 @@ class StorageLifecycleService:
             raise ValueError("storage lifecycle plan failed audit")
         eligible = [item for item in plan.candidates if item.eligible]
         selected = {item.category for item in eligible}
-        referenced = self._cleanup_reference_hashes() if "OBJECT_STORE" in selected else set()
-        referenced_reports = self._referenced_report_output_names({
-            Path(item.relative_path).name for item in eligible if item.category == "REPORT_OUTPUT"
-        })
-        active_staging_keys = self._active_report_staging_keys({
-            self._report_staging_key(self.paths.root / item.relative_path)
-            for item in eligible if item.category == "REPORT_STAGING"
-        })
-        retention_refs, refs_complete = self._retention_references()
-        deleted_count = 0
-        deleted_directories = 0
-        deleted_bytes = 0
-        skipped: list[str] = []
-        for item in eligible:
-            path = self.paths.root / item.relative_path
-            if not self._allowed_candidate_path(path, item.category):
-                skipped.append(f"OUTSIDE_ALLOWED_ROOT:{item.relative_path}")
-                continue
-            reference_reason = self._file_reference_skip_reason(
-                item, path, referenced, referenced_reports, active_staging_keys,
+        with ExitStack() as resources:
+            snapshot = (
+                _ObjectReferenceSnapshot(resources.enter_context(closing(self.state.connect())))
+                if "OBJECT_STORE" in selected else None
             )
-            if reference_reason:
-                skipped.append(f"{reference_reason}:{item.relative_path}")
-                continue
-            if item.entry_type == "TREE":
-                owner_reason = self._ancestor_owner_protection(path)
-                if owner_reason:
-                    skipped.append(f"{owner_reason}:{item.relative_path}")
+            try:
+                referenced = snapshot.read(self.reference_hashes) if snapshot is not None else set()
+            except _ReferenceScanLimitExceeded:
+                referenced = None
+            referenced_reports = self._referenced_report_output_names({
+                Path(item.relative_path).name for item in eligible
+                if item.category == "REPORT_OUTPUT"
+            })
+            active_staging_keys = self._active_report_staging_keys({
+                self._report_staging_key(self.paths.root / item.relative_path)
+                for item in eligible if item.category == "REPORT_STAGING"
+            })
+            retention_refs, refs_complete = self._retention_references()
+            deleted_count = 0
+            deleted_directories = 0
+            deleted_bytes = 0
+            skipped: list[str] = []
+            for item in eligible:
+                path = self.paths.root / item.relative_path
+                if not self._allowed_candidate_path(path, item.category):
+                    skipped.append(f"OUTSIDE_ALLOWED_ROOT:{item.relative_path}")
                     continue
-                if item.category in {
-                    "TASK_SCRATCHPAD", "REVIEWED_SCRATCH", "STALE_WORKTREE",
-                } and not (
-                    self._task_scratchpad_terminal(path)
-                ):
-                    skipped.append(f"TASK_NOT_DISPOSABLE:{item.relative_path}")
+                reference_reason = self._file_reference_skip_reason(
+                    item, path, referenced, referenced_reports, active_staging_keys,
+                )
+                if reference_reason:
+                    skipped.append(f"{reference_reason}:{item.relative_path}")
                     continue
-                if not path.exists():
+                if item.entry_type == "TREE":
+                    if not path.exists():
+                        try:
+                            reconciled = os.name == "nt" and self._resolve_absent_tree(
+                                path, plan.plan_id,
+                            )
+                        except (OSError, sqlite3.Error) as exc:
+                            reason = self._object_removal_failure(exc)
+                            skipped.append(f"{reason}:{item.relative_path}")
+                        else:
+                            reason = (
+                                "ALREADY_REMOVED_RECONCILED" if reconciled else "ALREADY_MISSING"
+                            )
+                            skipped.append(f"{reason}:{item.relative_path}")
+                        continue
+                    owner_reason = self._ancestor_owner_protection(path)
+                    if owner_reason:
+                        skipped.append(f"{owner_reason}:{item.relative_path}")
+                        continue
+                    if item.category in {
+                        "TASK_SCRATCHPAD", "REVIEWED_SCRATCH", "STALE_WORKTREE",
+                    } and not (
+                        self._task_scratchpad_terminal(path)
+                    ):
+                        skipped.append(f"TASK_NOT_DISPOSABLE:{item.relative_path}")
+                        continue
+                    if not path.exists():
+                        skipped.append(f"ALREADY_MISSING:{item.relative_path}")
+                        continue
+                    if item.category == "STALE_WORKTREE" and path in active_linked_worktree_roots(
+                        self.paths.root
+                    ):
+                        skipped.append(f"BECAME_ACTIVE_WORKTREE:{item.relative_path}")
+                        continue
+                    if item.category in {
+                        "QUALITY_RUN_TMP", "QUALITY_RUN_CACHE", "QUALITY_RUN_EVIDENCE",
+                    }:
+                        run_root = path.parent if item.category == "QUALITY_RUN_TMP" else path
+                        quality_state = (
+                            self._quality_cache_state(path) if item.category == "QUALITY_RUN_CACHE"
+                            else self._quality_run_state(run_root)
+                        )
+                        if quality_state not in {"TERMINAL", "ORPHAN"}:
+                            skipped.append(f"QUALITY_RUN_OWNER_UNVERIFIED:{item.relative_path}")
+                            continue
+                        if item.category in {"QUALITY_RUN_CACHE", "QUALITY_RUN_EVIDENCE"} and (
+                            not refs_complete or self._reference_mentions(run_root, retention_refs)
+                        ):
+                            skipped.append(f"BECAME_REFERENCED_QUALITY_RUN:{item.relative_path}")
+                            continue
+                    reason, files, directories, byte_size = self._remove_verified_tree(
+                        path, item, retention_refs, refs_complete, plan_id=plan.plan_id,
+                    )
+                    if reason:
+                        skipped.append(f"{reason}:{item.relative_path}")
+                    deleted_count += files
+                    deleted_directories += directories
+                    deleted_bytes += byte_size
+                    continue
+                try:
+                    stat = path.stat()
+                except FileNotFoundError:
                     skipped.append(f"ALREADY_MISSING:{item.relative_path}")
                     continue
-                if item.category == "STALE_WORKTREE" and path in active_linked_worktree_roots(
-                    self.paths.root
-                ):
-                    skipped.append(f"BECAME_ACTIVE_WORKTREE:{item.relative_path}")
-                    continue
-                if item.category in {"QUALITY_RUN_TMP", "QUALITY_RUN_EVIDENCE"}:
-                    run_root = path.parent if item.category == "QUALITY_RUN_TMP" else path
-                    if self._quality_run_state(run_root) not in {"TERMINAL", "ORPHAN"}:
-                        skipped.append(f"QUALITY_RUN_OWNER_UNVERIFIED:{item.relative_path}")
-                        continue
-                    if item.category == "QUALITY_RUN_EVIDENCE" and (
-                        not refs_complete or self._reference_mentions(run_root, retention_refs)
-                    ):
-                        skipped.append(f"BECAME_REFERENCED_QUALITY_RUN:{item.relative_path}")
-                        continue
-                reason, files, directories, byte_size = self._remove_verified_tree(
-                    path, item, retention_refs, refs_complete,
-                )
-                if reason:
-                    skipped.append(f"{reason}:{item.relative_path}")
-                deleted_count += files
-                deleted_directories += directories
-                deleted_bytes += byte_size
-                continue
-            try:
-                stat = path.stat()
-            except FileNotFoundError:
-                skipped.append(f"ALREADY_MISSING:{item.relative_path}")
-                continue
-            except OSError as exc:
-                reason = self._filesystem_failure_reason(exc, fallback="STAT_FAILED")
-                skipped.append(f"{reason}:{item.relative_path}")
-                continue
-            if stat.st_mtime_ns != item.mtime_ns or stat.st_size != item.byte_size:
-                skipped.append(f"CHANGED_SINCE_PLAN:{item.relative_path}")
-                continue
-            if item.category == "OBJECT_STORE":
-                reason = self._verify_object_removal(path, stat)
-                if reason:
+                except OSError as exc:
+                    reason = self._filesystem_failure_reason(exc, fallback="STAT_FAILED")
                     skipped.append(f"{reason}:{item.relative_path}")
                     continue
-            try:
-                path.unlink()
-            except FileNotFoundError:
-                skipped.append(f"ALREADY_MISSING:{item.relative_path}")
-                continue
-            except OSError as exc:
-                reason = self._filesystem_failure_reason(exc, fallback="DELETE_FAILED")
-                skipped.append(f"{reason}:{item.relative_path}")
-                continue
-            deleted_count += 1
-            deleted_bytes += item.byte_size
-        return StorageLifecycleRun(
-            plan_id=plan.plan_id,
-            confirmed=True,
-            deleted_file_count=deleted_count,
-            deleted_bytes=deleted_bytes,
-            deleted_directory_count=deleted_directories,
-            skipped_file_count=len(skipped),
-            skip_reasons=sorted(skipped),
-        )
+                if stat.st_mtime_ns != item.mtime_ns or stat.st_size != item.byte_size:
+                    skipped.append(f"CHANGED_SINCE_PLAN:{item.relative_path}")
+                    continue
+                if item.category == "OBJECT_STORE":
+                    assert snapshot is not None
+                    reason = self._remove_object_candidate(path, stat, snapshot=snapshot)
+                    if reason:
+                        skipped.append(f"{reason}:{item.relative_path}")
+                        continue
+                else:
+                    reason = self._remove_file_candidate(path, item, stat)
+                    if reason:
+                        skipped.append(f"{reason}:{item.relative_path}")
+                        continue
+                deleted_count += 1
+                deleted_bytes += item.byte_size
+            return StorageLifecycleRun(
+                plan_id=plan.plan_id,
+                confirmed=True,
+                deleted_file_count=deleted_count,
+                deleted_bytes=deleted_bytes,
+                deleted_directory_count=deleted_directories,
+                skipped_file_count=len(skipped),
+                skip_reasons=sorted(skipped),
+            )
 
     def _batchable_scratch(self, item: StorageCandidate) -> bool:
         # A direct task scratch can also be selected by the reviewed-scratch
         # route. Deduplication preserves that category, not a new disposal scope.
         return item.category in _BATCHABLE_SCRATCH or (
             item.category == "REVIEWED_SCRATCH"
-            and (self.paths.root / item.relative_path).parent == self.paths.root / ".scratchpad"
+            and (self.paths.root / item.relative_path).parent in {
+                self.paths.root / ".scratchpad", self.paths.runs,
+            }
         )
 
     def _valid_tree_file_batch(self, item: StorageCandidate) -> bool:
@@ -923,6 +1003,7 @@ class StorageLifecycleService:
 
     def _remove_verified_tree(
         self, path: Path, item: StorageCandidate, retention_refs: str, refs_complete: bool,
+        *, plan_id: str,
     ) -> tuple[str | None, int, int, int]:
         current = snapshot_tree(path, capture_entries=True)
         if item.category == "REVIEWED_SCRATCH" and self._reviewed_extension_target(path):
@@ -946,7 +1027,9 @@ class StorageLifecycleService:
             root_stat = path.lstat()
             if (root_stat.st_dev, root_stat.st_ino) != item.tree_root_identity:
                 return "CHANGED_SINCE_PLAN", 0, 0, 0
-            if batch is None:
+            if os.name == "nt":
+                self._remove_tree_with_recovery(path, item, current, batch, plan_id)
+            elif batch is None:
                 remove_tree(path, current)
             else:
                 remove_tree(path, current, file_batch=batch)
@@ -970,10 +1053,202 @@ class StorageLifecycleService:
             return None, len(batch.names), 0, batch.byte_size
         return None, item.file_count, item.dir_count + 1, item.byte_size
 
+    def _resolve_absent_tree(self, path: Path, plan_id: str) -> bool:
+        def confirm(ancestors: tuple[tuple[str, int, int, int, int], ...]) -> bool:
+            if len(ancestors) < 2 or Path(ancestors[-1][0]) != path.absolute():
+                raise TreeRecoveryError("TREE_RECOVERY_ANCESTOR_CHANGED")
+            parent = ancestors[-2]
+            if Path(parent[0]) != path.parent.absolute():
+                raise TreeRecoveryError("TREE_RECOVERY_PARENT_CHANGED")
+            with NativeTree(
+                self.paths.root, path.parent, expected_root=(parent[1], parent[2]),
+                expected_entries={},
+            ) as native:
+                if native.ancestor_identities != ancestors[:-1]:
+                    raise TreeRecoveryError("TREE_RECOVERY_ANCESTOR_CHANGED")
+                absent = native.confirm_absent((path.name,))
+            return absent
+
+        return self.tree_recovery.resolve_absent(
+            path, plan_id=plan_id, confirm_absent=confirm,
+        )
+
+    def _remove_tree_with_recovery(
+        self, path: Path, item: StorageCandidate, current: TreeSnapshot,
+        batch: TreeFileBatch | None, plan_id: str,
+    ) -> None:
+        if current.root_identity is None:
+            raise TreeRecoveryError("TREE_RECOVERY_ROOT_UNKNOWN")
+        prepared: PreparedTreeRemoval | None = None
+        failure: OSError | None = None
+        try:
+            with NativeTree(
+                self.paths.root, path, expected_root=current.root_identity,
+                expected_entries={
+                    PurePosixPath(name).parts: info for name, info in current.entries
+                },
+            ) as native:
+                proofs: dict[str, bytes] = {}
+                remaining = self.policy.automation.tree_recovery_max_bytes // 2
+                for name, info in current.entries:
+                    if (
+                        PurePosixPath(name).name.casefold()
+                        not in {".cleanup-ready", "owner.json", "result.json"}
+                        or not stat_module.S_ISREG(info.st_mode)
+                    ):
+                        continue
+                    raw = native.read_bytes(
+                        PurePosixPath(name).parts, expected=info,
+                        max_bytes=min(65_536, remaining),
+                    )
+                    remaining -= len(raw)
+                    proofs[name] = raw
+                self._validate_pinned_tree_proofs(path, item, proofs)
+                prepared = self.tree_recovery.prepare(
+                    path, plan_id=plan_id, candidate=item.model_dump(mode="json"),
+                    snapshot=current, ancestors=native.ancestor_identities, proofs=proofs,
+                )
+                try:
+                    remove_tree(
+                        path, current, file_batch=batch, native_tree=native,
+                        mutation_guard=prepared.mutate,
+                    )
+                except MutationAbortedError:
+                    # A fence/commit/close uncertainty is not a normal release.
+                    raise
+                except OSError as exc:
+                    # Let the context close every retained handle before permitting
+                    # an explicit handoff. A close error escapes with PREPARED intact.
+                    failure = exc
+            prepared.finish(removed=failure is None and batch is None)
+        except sqlite3.Error as exc:
+            # The filesystem mutation is not rolled back by a SQLite failure.
+            # The durable original authorization remains available after owner death.
+            raise TreeRecoveryError("TREE_RECOVERY_COMMIT_UNCONFIRMED") from exc
+        if failure is not None:
+            raise failure
+
+    def _validate_pinned_tree_proofs(
+        self, path: Path, item: StorageCandidate, proofs: dict[str, bytes],
+    ) -> None:
+        """Recheck authorization after pinning the actual first-attempt proof bytes."""
+        record = self.tree_recovery.record(path)
+
+        def raw_control(control: Path) -> bytes | None:
+            if not control.is_relative_to(path):
+                return None
+            name = control.relative_to(path).as_posix()
+            if name in proofs:
+                return proofs[name]
+            return self.tree_recovery.proof_bytes(record, name) if record is not None else None
+
+        def read_control(control: Path) -> dict[str, object] | None:
+            if not control.is_relative_to(path):
+                return self._tree_control_json(control)
+            raw = raw_control(control)
+            try:
+                value = json.loads(raw) if raw is not None else None
+            except (ValueError, UnicodeError):
+                return None
+            return value if isinstance(value, dict) else None
+
+        for name in proofs:
+            if PurePosixPath(name).name.casefold() != "owner.json":
+                continue
+            owner = read_control(path / name)
+            if owner is None or owner.get("schema_version") != "astock-owned-run-v1":
+                raise TreeRecoveryError("OWNER_IDENTITY_UNVERIFIED")
+            identity = self._owner_identity_state(owner)
+            if identity != "DEAD":
+                raise TreeRecoveryError(
+                    "ACTIVE_OWNER_PROTECTED" if identity == "ACTIVE"
+                    else "OWNER_IDENTITY_UNVERIFIED",
+                )
+
+        marker_bytes = raw_control(path / ".cleanup-ready")
+        marker = self._parse_disposal_marker(path, marker_bytes) if marker_bytes else None
+        if marker_bytes is not None and marker is None:
+            raise TreeRecoveryError("CHANGED_REVIEW_MARKER")
+        if item.category == "REVIEWED_SCRATCH" and (
+            marker is None or content_hash(marker) != item.reviewed_marker_hash
+        ):
+            raise TreeRecoveryError("CHANGED_REVIEW_MARKER")
+        quality_root: Path | None = None
+        if item.category == "QUALITY_RUN_CACHE":
+            if self._quality_cache_state(path, read_control=read_control) not in {
+                "TERMINAL", "ORPHAN",
+            }:
+                raise TreeRecoveryError("QUALITY_RUN_OWNER_UNVERIFIED")
+            return
+        if item.category in {"QUALITY_RUN_TMP", "QUALITY_RUN_EVIDENCE"}:
+            quality_root = path.parent if item.category == "QUALITY_RUN_TMP" else path
+        elif (
+            path.parent in {self.paths.root / ".scratchpad", self.paths.runs}
+            and path.name.startswith("quality-")
+        ):
+            quality_root = self.paths.root / ".ai-bridge" / "quality-runs" / (
+                path.name.removeprefix("quality-")
+            )
+        if quality_root is not None:
+            if self._quality_run_state(quality_root, read_control=read_control) not in {
+                "TERMINAL", "ORPHAN",
+            }:
+                raise TreeRecoveryError("QUALITY_RUN_OWNER_UNVERIFIED")
+        elif item.category in {"TASK_SCRATCHPAD", "REVIEWED_SCRATCH", "STALE_WORKTREE"}:
+            if marker is None or (
+                not self._reviewed_extension_target(path)
+                and raw_control(path / "owner.json") is not None
+            ):
+                raise TreeRecoveryError("TASK_NOT_DISPOSABLE")
+
+    def _recovery_proof(self, path: Path, name: str) -> bytes | None:
+        record = self.tree_recovery.record(path)
+        if record is None:
+            return None
+        snapshot = snapshot_tree(path, capture_entries=True)
+        record = self.tree_recovery.recoverable(path, snapshot)
+        if record is None or snapshot.root_identity is None:
+            raise TreeRecoveryError("TREE_RECOVERY_AUTHORIZATION_CHANGED")
+        raw = self.tree_recovery.proof_bytes(record, name)
+        if raw is None:
+            return None
+        if os.name != "nt":
+            raise TreeRecoveryError("TREE_RECOVERY_NATIVE_IDENTITY_REQUIRED")
+        with NativeTree(
+            self.paths.root, path, expected_root=snapshot.root_identity,
+            expected_entries={
+                PurePosixPath(entry).parts: info for entry, info in snapshot.entries
+            },
+        ) as native:
+            self.tree_recovery.check_remaining(record, snapshot, native.ancestor_identities)
+            present = dict(snapshot.entries).get(name)
+            if present is not None and native.read_bytes(
+                PurePosixPath(name).parts, expected=present, max_bytes=65_536,
+            ) != raw:
+                raise TreeRecoveryError("TREE_RECOVERY_PROOF_CHANGED")
+        # This is a virtual proof for fresh planning. It never recreates a file.
+        return raw
+
+    def _tree_control_json(self, path: Path) -> dict[str, object] | None:
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            try:
+                raw = self._recovery_proof(path.parent, path.name)
+                value = json.loads(raw) if raw is not None else None
+                return value if isinstance(value, dict) else None
+            except (OSError, ValueError):
+                return None
+        except OSError:
+            return None
+        return self._read_control_json(path)
+
     @staticmethod
     def _filesystem_failure_reason(exc: OSError, *, fallback: str) -> str:
         # Windows sharing/lock violations are retryable after the owner releases
         # its handle. Access denied alone is not evidence of a file lock.
+        if isinstance(exc, TreeRecoveryError):
+            return str(exc)
         if getattr(exc, "winerror", None) in {32, 33}:
             return "LOCKED_SKIPPED"
         if isinstance(exc, PermissionError):
@@ -1251,6 +1526,174 @@ class StorageLifecycleService:
             path.absolute() == self.objects.path_for(path.name)
         )
 
+    def _remove_file_candidate(
+        self, path: Path, item: StorageCandidate, planned: os.stat_result,
+    ) -> str | None:
+        """Delete the planned ordinary file under the existing identity/reference fence."""
+        if item.file_identity is None:
+            return "FILE_IDENTITY_REPLAN_REQUIRED"
+        if (
+            item.file_identity != (planned.st_dev, planned.st_ino)
+            or not stat_module.S_ISREG(planned.st_mode)
+            or path_has_redirect(self.paths.root, path)
+        ):
+            return "CHANGED_SINCE_PLAN"
+        if self.state.current_transaction() is not None:
+            return "GC_REQUIRES_COMMITTED_STATE"
+        reason: str | None = None
+
+        def mutate(action: Callable[[], None]) -> None:
+            nonlocal reason
+            # A report may become referenced after the initial bulk inventory.
+            # The short write fence keeps that final check stable through deletion.
+            with self.state.transaction():
+                report_names = self._referenced_report_output_names(
+                    {path.name} if item.category == "REPORT_OUTPUT" else set(),
+                )
+                staging_keys = self._active_report_staging_keys(
+                    {self._report_staging_key(path)}
+                    if item.category == "REPORT_STAGING" else set(),
+                )
+                reason = self._file_reference_skip_reason(
+                    item, path, set(), report_names, staging_keys,
+                )
+                if reason is not None:
+                    raise TreeRecoveryError(reason)
+                action()
+
+        try:
+            if os.name == "nt":
+                parent = path.parent.lstat()
+                with NativeTree(
+                    self.paths.root, path.parent,
+                    expected_root=(parent.st_dev, parent.st_ino),
+                    expected_entries={(path.name,): planned},
+                ) as native:
+                    native.remove((path.name,), expected=planned, mutation_guard=mutate)
+            else:
+                # No retained Windows HANDLE guarantee is claimed on this branch.
+                observed = path.lstat()
+                if (
+                    not os.path.samestat(planned, observed)
+                    or observed.st_size != item.byte_size
+                    or observed.st_mtime_ns != item.mtime_ns
+                ):
+                    return "CHANGED_SINCE_PLAN"
+                mutate(path.unlink)
+        except (OSError, sqlite3.Error, ValueError, StorageError) as exc:
+            return reason or self._object_removal_failure(exc)
+        return None
+
+    def _remove_object_candidate(
+        self, path: Path, planned: os.stat_result, *, snapshot: _ObjectReferenceSnapshot,
+    ) -> str | None:
+        """Fence the canonical object's publication, reference scan and final deletion."""
+        if not self._canonical_object_path(path):
+            return "INVALID_OBJECT_STORE_ENTRY_PROTECTED"
+        lifecycle = ObjectLifecycle(self.state, self.objects.root)
+        try:
+            # Only an explicitly bound production store can authorize formal GC.
+            claim = lifecycle.claim_gc(path.name, connection=snapshot.connection)
+        except (OSError, sqlite3.Error, ValueError, StorageError) as exc:
+            return self._object_removal_failure(exc)
+        if claim is None:
+            return "OBJECT_PUBLICATION_OR_GC_PROTECTED"
+        mutation_started = False
+        mutation_confirmed = False
+        deleted = False
+        handles_closed = True
+        reason: str | None = None
+        try:
+            with nullcontext(snapshot.connection) as connection:
+                references = snapshot.read(self.reference_hashes)
+                version = snapshot.version
+                if path.name in references:
+                    return "BECAME_REFERENCED"
+
+                def mutate(action: Callable[[], None]) -> None:
+                    nonlocal mutation_started, mutation_confirmed
+                    connection.execute("BEGIN IMMEDIATE")
+                    try:
+                        if connection.execute("PRAGMA data_version").fetchone()[0] != version:
+                            raise TreeRecoveryError("OBJECT_REFERENCE_SNAPSHOT_CHANGED")
+                        lifecycle.assert_gc_claim(connection, claim)
+                        mutation_started = True
+                        action()
+                        # Keep the GC intent until the retained ancestor handles
+                        # have also closed; absence of the leaf alone is insufficient.
+                        connection.commit()
+                        mutation_confirmed = True
+                    except BaseException:
+                        connection.rollback()
+                        raise
+
+                if os.name == "nt":
+                    parent = path.parent.lstat()
+                    handles_closed = False
+                    with NativeTree(
+                        self.paths.root, path.parent,
+                        expected_root=(parent.st_dev, parent.st_ino),
+                        expected_entries={(path.name,): planned},
+                    ) as native:
+                        reason = self._native_object_hash_reason(native, path, planned)
+                        if reason is None:
+                            try:
+                                native.remove(
+                                    (path.name,), expected=planned, mutation_guard=mutate,
+                                )
+                            except (OSError, sqlite3.Error, ValueError, StorageError) as exc:
+                                reason = self._object_removal_failure(exc)
+                    handles_closed = True
+                else:
+                    # Preserve the existing POSIX path API. The Windows retained-
+                    # HANDLE guarantee is not claimed for this compatibility branch.
+                    reason = self._verify_object_removal(path, planned)
+                    if reason is None:
+                        mutate(path.unlink)
+                if mutation_confirmed and handles_closed and reason is None:
+                    connection.execute("BEGIN IMMEDIATE")
+                    try:
+                        lifecycle.assert_gc_claim(connection, claim)
+                        lifecycle.finish_gc(connection, claim, deleted=True)
+                        connection.commit()
+                        deleted = True
+                    except BaseException:
+                        connection.rollback()
+                        raise
+        except (OSError, sqlite3.Error, ValueError, StorageError) as exc:
+            reason = self._object_removal_failure(exc)
+        finally:
+            # A failed/uncertain close or filesystem action keeps the durable GC
+            # intent. A later owner must prove this process dead before recovery.
+            if handles_closed and not mutation_started:
+                try:
+                    lifecycle.release_gc(claim, connection=snapshot.connection)
+                except (OSError, sqlite3.Error, ValueError, StorageError) as exc:
+                    reason = reason or self._object_removal_failure(exc)
+        return None if deleted and reason is None else reason or "OBJECT_DELETE_UNCONFIRMED"
+
+    def _native_object_hash_reason(
+        self, native: NativeTree, path: Path, planned: os.stat_result,
+    ) -> str | None:
+        try:
+            digest = native.hash_file((path.name,), expected=planned)
+        except OSError as exc:
+            return self._filesystem_failure_reason(exc, fallback="OBJECT_HASH_READ_FAILED")
+        return None if digest == path.name else "OBJECT_HASH_MISMATCH_PROTECTED"
+
+    def _object_removal_failure(self, exc: Exception) -> str:
+        if isinstance(exc, MutationAbortedError) and isinstance(exc.__cause__, Exception):
+            return self._object_removal_failure(exc.__cause__)
+        if isinstance(exc, _ReferenceScanLimitExceeded):
+            return "OBJECT_REFERENCE_INVENTORY_INCOMPLETE"
+        if isinstance(exc, OSError):
+            return self._filesystem_failure_reason(exc, fallback="DELETE_FAILED")
+        if isinstance(exc, sqlite3.Error):
+            return "OBJECT_GC_COMMIT_UNCONFIRMED"
+        if isinstance(exc, StorageError):
+            return str(exc.details.get("reason_code", "OBJECT_GC_PROTECTED"))
+        return "OBJECT_GC_BINDING_OR_CLAIM_INVALID"
+
     def _verify_object_removal(self, path: Path, planned: os.stat_result) -> str | None:
         """Verify immutable bytes and the observed file identity before unlink."""
         if not self._canonical_object_path(path):
@@ -1340,10 +1783,19 @@ class StorageLifecycleService:
                     str(row[1]) for row in connection.execute(f'PRAGMA table_info("{table}")')
                 ]
                 predicate = f" AND NOT ({exclusions[table]})" if table in exclusions else ""
+                if table == "checkpoint":
+                    # Only lifecycle coordination is excluded. Business checkpoint
+                    # hashes and nested payload references continue to retain objects.
+                    scopes = sorted(COORDINATION_SCOPES | {
+                        TREE_REMOVAL_SCOPE, TREE_AUTHORIZATION_SCOPE,
+                    })
+                    quoted = ",".join("'" + scope.replace("'", "''") + "'" for scope in scopes)
+                    predicate += f" AND scope_type NOT IN ({quoted})"
                 for column in columns:
                     if not (
                         "hash" in column.lower() or "sha256" in column.lower()
                         or column.endswith("_json")
+                        or (table, column) == ("paper_order_rule_binding", "trading_rule_version")
                     ):
                         continue
                     lineage_filter = self._knowledge_lineage_filter(table, column)
@@ -1389,31 +1841,7 @@ class StorageLifecycleService:
 
     @staticmethod
     def _collect_hashes(value: object, target: set[str]) -> None:
-        if value is None:
-            return
-        if isinstance(value, bytes):
-            try:
-                value = value.decode("utf-8")
-            except UnicodeDecodeError:
-                return
-        text = str(value)
-        if _SHA256.fullmatch(text):
-            target.add(text)
-            return
-        if text[:1] in "[{":
-            try:
-                parsed = json.loads(text)
-            except json.JSONDecodeError:
-                return
-            stack = [parsed]
-            while stack:
-                current = stack.pop()
-                if isinstance(current, dict):
-                    stack.extend(current.values())
-                elif isinstance(current, list):
-                    stack.extend(current)
-                elif isinstance(current, str) and _SHA256.fullmatch(current):
-                    target.add(current)
+        target.update(object_reference_hashes(value))
 
     def _ephemeral_tree_candidates(self, instant: datetime) -> list[StorageCandidate]:
         candidates: list[StorageCandidate] = []
@@ -1422,10 +1850,12 @@ class StorageLifecycleService:
 
         # A task explicitly marks disposable scratch after its work has completed.
         # Unknown or active directories remain untouched regardless of age.
-        for target in iter_matching_tree_roots(
-            self.paths.root / ".scratchpad",
-            self.policy.task_scratchpad.patterns,
-            max_depth=self.policy.task_scratchpad.max_depth,
+        task_roots = (self.paths.root / ".scratchpad", self.paths.runs)
+        for target in (
+            child for base in task_roots for child in iter_matching_tree_roots(
+                base, self.policy.task_scratchpad.patterns,
+                max_depth=self.policy.task_scratchpad.max_depth,
+            )
         ):
             ready = self._task_scratchpad_terminal(target)
             scratch_policy = self.policy.task_scratchpad
@@ -1457,6 +1887,9 @@ class StorageLifecycleService:
             ):
                 quality_roots.append(linked / ".ai-bridge" / "quality-runs")
         for quality_root in quality_roots:
+            candidates.extend(self._quality_cache_candidates(
+                quality_root.parents[1], instant, retention_refs, refs_complete,
+            ))
             bridge_root = quality_root.parent
             if (
                 not quality_root.is_dir()
@@ -1647,14 +2080,58 @@ class StorageLifecycleService:
                     )
         return None
 
-    def _quality_run_state(self, run_root: Path) -> str:
+    def _quality_cache_state(
+        self, path: Path, *,
+        read_control: Callable[[Path], dict[str, object] | None] | None = None,
+    ) -> str:
+        read_control = read_control or self._tree_control_json
+        owner = read_control(path / "owner.json")
+        if owner is None or Path(str(owner.get("cache_dir"))) != path:
+            return "UNKNOWN"
+        evidence = path.parents[3] / ".ai-bridge" / "quality-runs" / path.name
+
+        def evidence_control(control: Path) -> dict[str, object] | None:
+            return owner if control == evidence / "owner.json" else read_control(control)
+
+        return self._quality_run_state(evidence, read_control=evidence_control)
+
+    def _quality_cache_candidates(
+        self, base: Path, instant: datetime, references: str, refs_complete: bool,
+    ) -> list[StorageCandidate]:
+        rows = []
+        for path in iter_matching_tree_roots(
+            base / "runtime" / "cache" / "quality", ["*"], max_depth=1,
+        ):
+            state = self._quality_cache_state(path)
+            policy = self.policy.quality_run_tmp
+            if state == "ORPHAN" and policy.orphan_retention_hours is not None:
+                policy = policy.model_copy(update={
+                    "retention_hours": policy.orphan_retention_hours,
+                })
+            protected = (
+                state not in {"TERMINAL", "ORPHAN"} or not refs_complete
+                or self._reference_mentions(path, references)
+                or (state == "ORPHAN" and policy.orphan_retention_hours is None)
+            )
+            rows.append(self._tree_candidate(
+                "QUALITY_RUN_CACHE", path, policy, instant, referenced=protected,
+                protected_reason="QUALITY_CACHE_OWNER_OR_REFERENCE_UNVERIFIED",
+            ))
+        return rows
+
+    def _quality_run_state(
+        self, run_root: Path, *,
+        read_control: Callable[[Path], dict[str, object] | None] | None = None,
+    ) -> str:
         """Unknown owner/permissions never become an age-only orphan deletion."""
         if path_has_redirect(self.paths.root, run_root):
             return "UNKNOWN"
         owner_path = run_root / "owner.json"
-        owner: dict[str, object] | None = None
-        if owner_path.exists() or owner_path.is_symlink() or owner_path.is_junction():
-            owner = self._read_control_json(owner_path)
+        read_control = read_control or self._tree_control_json
+        owner = read_control(owner_path)
+        if owner is not None or (
+            owner_path.exists() or owner_path.is_symlink() or owner_path.is_junction()
+        ):
             if (
                 owner is None or owner.get("schema_version") != "astock-owned-run-v1"
                 or owner.get("owned_worker_reaped") is False
@@ -1672,6 +2149,7 @@ class StorageLifecycleService:
                 expected_scratch = {
                     run_root / "tmp",
                     run_root.parents[2] / ".scratchpad" / f"quality-{run_root.name}",
+                    run_root.parents[2] / "runtime" / "runs" / f"quality-{run_root.name}",
                 }
                 if scratch not in expected_scratch or path_has_redirect(self.paths.root, scratch):
                     return "UNKNOWN"
@@ -1680,7 +2158,7 @@ class StorageLifecycleService:
                     return identity
             except (OSError, ValueError, TypeError):
                 return "UNKNOWN"
-        result = self._read_control_json(run_root / "result.json")
+        result = read_control(run_root / "result.json")
         if result is not None and (
             result.get("owned_worker_reaped") is False
             or result.get("failure_reason") == "TERMINATION_UNCONFIRMED"
@@ -1697,24 +2175,30 @@ class StorageLifecycleService:
 
     def _disposal_marker(self, path: Path) -> dict[str, object] | None:
         marker = path / ".cleanup-ready"
-        if path_has_redirect(self.paths.root, marker) or not marker.is_file():
-            return None
         try:
-            if marker.stat().st_size > 65_536:
-                return None
-        except OSError:
+            raw = self._recovery_proof(path, ".cleanup-ready")
+            if raw is None:
+                if path_has_redirect(self.paths.root, marker) or not marker.is_file():
+                    return None
+                if marker.stat().st_size > 65_536:
+                    return None
+                raw = marker.read_bytes()
+        except (OSError, ValueError, TypeError):
             return None
-        value = self._read_control_json(marker)
-        if value is None:
-            # Existing plain terminal markers remain compatible, without immediate bypass.
+        return self._parse_disposal_marker(path, raw)
+
+    def _parse_disposal_marker(self, path: Path, raw: bytes) -> dict[str, object] | None:
+        """Validate retained proof bytes without reopening their locked pathname."""
+        try:
+            text = raw.decode("utf-8")
             try:
-                raw = marker.read_text(encoding="utf-8")
-                if raw.strip() and not raw.lstrip().startswith("{"):
-                    return {"legacy": True}
+                value = json.loads(text)
+            except ValueError:
+                return (
+                    {"legacy": True} if text.strip() and not text.lstrip().startswith("{") else None
+                )
+            if not isinstance(value, dict):
                 return None
-            except (OSError, UnicodeError):
-                return None
-        try:
             if (
                 value.get("schema_version") != "astock-disposable-scratch-v1"
                 or Path(str(value.get("project_root"))).resolve() != self.paths.root.resolve()
@@ -1732,7 +2216,10 @@ class StorageLifecycleService:
 
     def _task_scratchpad_terminal(self, path: Path) -> bool:
         """A matching terminal/dead-owner receipt or explicit review proves disposal."""
-        if path.parent == self.paths.root / ".scratchpad" and path.name.startswith("quality-"):
+        if (
+            path.parent in {self.paths.root / ".scratchpad", self.paths.runs}
+            and path.name.startswith("quality-")
+        ):
             run_id = path.name.removeprefix("quality-")
             root = self.paths.root / ".ai-bridge" / "quality-runs" / run_id
             return bool(run_id) and self._quality_run_state(root) in {"TERMINAL", "ORPHAN"}
@@ -1760,8 +2247,11 @@ class StorageLifecycleService:
         self, path: Path, category: _StorageCategory, snapshot: TreeSnapshot,
     ) -> str | None:
         # A terminal quality sandbox can contain disposable database fixtures.
-        quality_fixture = category in {"QUALITY_RUN_TMP", "QUALITY_RUN_EVIDENCE"} or (
-            path.parent == self.paths.root / ".scratchpad" and path.name.startswith("quality-")
+        quality_fixture = category in {
+            "QUALITY_RUN_TMP", "QUALITY_RUN_CACHE", "QUALITY_RUN_EVIDENCE",
+        } or (
+            path.parent in {self.paths.root / ".scratchpad", self.paths.runs}
+            and path.name.startswith("quality-")
             and self._task_scratchpad_terminal(path)
         )
         if category in {"LONGRUN_SCRATCH", "RUNTIME_TEST_SCRATCH"}:
@@ -1838,10 +2328,9 @@ class StorageLifecycleService:
                         ),
                         protected_reason="SCRATCH_REFERENCED_OR_UNVERIFIED",
                     )
-                    if self._reviewed_extension_target(path):
-                        candidate = candidate.model_copy(update={
-                            "reviewed_marker_hash": content_hash(marker),
-                        })
+                    candidate = candidate.model_copy(update={
+                        "reviewed_marker_hash": content_hash(marker),
+                    })
                     if (
                         marker.get("allow_immediate") is True and candidate.scan_complete
                         and not candidate.referenced
@@ -1987,6 +2476,12 @@ class StorageLifecycleService:
             referenced = True
             protected_reason = owner_reason
         snapshot = snapshot_tree(path)
+        try:
+            if self.tree_recovery.record(path) is not None:
+                snapshot = snapshot_tree(path, capture_entries=True)
+                self.tree_recovery.recoverable(path, snapshot)
+        except TreeRecoveryError as exc:
+            referenced, protected_reason = True, str(exc)
         reason = self._nested_tree_protection(path, category, snapshot)
         if reason and not referenced:
             referenced, protected_reason = True, reason
@@ -2128,6 +2623,7 @@ class StorageLifecycleService:
             relative_path=relative,
             byte_size=stat.st_size,
             mtime_ns=stat.st_mtime_ns,
+            file_identity=(stat.st_dev, stat.st_ino),
             referenced=referenced,
             eligible=eligible,
             reason=reason,
@@ -2185,15 +2681,32 @@ class StorageLifecycleService:
         with closing(self.state.connect()) as connection:
             if not self._table_exists(connection, table):
                 return set()
-            rows = connection.execute(query, (json.dumps(sorted(names)),))
-            return {str(row[0]) for row in rows if row[0]}
+            collation = "BINARY"
+            if os.name == "nt":
+                connection.create_collation("ASTOCK_FILE_NAME", windows_filename_comparator())
+                collation = "ASTOCK_FILE_NAME"
+            rows = connection.execute(
+                query.format(file_name_collation=collation), (json.dumps(sorted(names)),),
+            )
+            matched = {str(row[0]) for row in rows if row[0]}
+            if os.name != "nt":
+                return matched
+            # Return candidate spellings, including Unicode/case-only aliases.
+            # Ordered lookup avoids a references-by-candidates quadratic pass.
+            key = cmp_to_key(windows_filename_comparator())
+            ordered = sorted(names, key=key)
+            keys = [key(name) for name in ordered]
+            return {
+                name for stored in matched
+                for name in ordered[bisect_left(keys, key(stored)):bisect_right(keys, key(stored))]
+            }
 
     def _active_report_staging_keys(self, keys: set[str]) -> set[str]:
         return self._selected_reference_names(
             "checkpoint",
             "SELECT DISTINCT scope_key FROM checkpoint WHERE scope_type='report' "
             "AND status IN ('PENDING','STAGED') "
-            "AND scope_key IN (SELECT value FROM json_each(?))",
+            "AND scope_key COLLATE {file_name_collation} IN (SELECT value FROM json_each(?))",
             keys,
         )
 
@@ -2202,7 +2715,8 @@ class StorageLifecycleService:
             "report_manifest",
             "SELECT DISTINCT output_file_name FROM report_manifest "
             "WHERE publish_status IN ('STAGED','PUBLISHED','DEGRADED') "
-            "AND output_file_name IN (SELECT value FROM json_each(?))",
+            "AND output_file_name COLLATE {file_name_collation} "
+            "IN (SELECT value FROM json_each(?))",
             names,
         )
 
@@ -2271,7 +2785,7 @@ class StorageLifecycleService:
                 for pattern in patterns
             )
 
-        if category in {"QUALITY_RUN_TMP", "QUALITY_RUN_EVIDENCE"}:
+        if category in {"QUALITY_RUN_TMP", "QUALITY_RUN_CACHE", "QUALITY_RUN_EVIDENCE"}:
             roots = [self.paths.root]
             worktree_parent = (self.paths.runtime / "worktrees").resolve()
             roots.extend(
@@ -2280,6 +2794,11 @@ class StorageLifecycleService:
                 and not linked.is_symlink() and not linked.is_junction()
             )
             for base in roots:
+                if category == "QUALITY_RUN_CACHE":
+                    cache = base / "runtime" / "cache" / "quality"
+                    if direct_child(cache):
+                        return not path_has_redirect(self.paths.root, path)
+                    continue
                 quality_root = base / ".ai-bridge" / "quality-runs"
                 try:
                     relative = path.relative_to(quality_root.resolve())
@@ -2316,14 +2835,14 @@ class StorageLifecycleService:
                 self.policy.runtime_test_scratch.patterns
             )
         if category == "TASK_SCRATCHPAD":
-            scratch_root = self.paths.root / ".scratchpad"
+            scratch_roots = (self.paths.root / ".scratchpad", self.paths.runs)
             marker = path / ".cleanup-ready"
             return (
-                direct_child(scratch_root)
+                any(direct_child(root) for root in scratch_roots)
                 and matches(self.policy.task_scratchpad.patterns)
                 and not any(
                     item.is_symlink() or item.is_junction()
-                    for item in (scratch_root, path, marker)
+                    for item in (path.parent, path, marker)
                 )
                 and (path.is_dir() or not path.exists())
             )

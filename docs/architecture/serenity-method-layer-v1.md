@@ -2,7 +2,7 @@
 
 > 状态：CURRENT
 > 是否已经实现：是
-> 更新日期：2026-11-29
+> 更新日期：2026-12-05
 > 活动注册表：`configs/research_skills.yaml` / `research-skills-v4`
 
 ## 1. 定位
@@ -56,3 +56,25 @@ Forecast/Valuation 的唯一数值账本仍是 Phase 9 Python deterministic arti
 ## 8. 验收入口
 
 核心回归覆盖 `tests/unit/test_open_source_audits.py`、`tests/integration/test_research_core.py`、`tests/integration/test_research_diagnostics.py`、`tests/integration/test_research_runtime_complete.py`。验收服从 `AGENTS.md` 的影响分级：在冻结输入上完成实际受影响专业测试、Ruff、Pyright、文档合同、差异卫生与独立缺陷审查；只有共享基础、迁移/依赖或未解释跨域影响等条件才扩大至全仓测试。
+
+## 9. 投资方法选型与本地消费（2026-12-05）
+
+本轮主源、固定版本、许可边界和独立反例归档在 [投资与 Agent 研究记录](../scouting/2026-12-05-investment-agent-research-plan.md)。选择 `investment-skills` 的方法提问、FinRobot 的可复算财务/同行分工，以及 `implied-expectations` 的价格条件问题。适配沿当前方法、行业、估值与诊断入口完成，不复制其 Agent 栈或把人格相似性当作研究质量。
+
+### 方法增量先核实际 release
+
+`planning/reviews/investment_methods_20261205.json` 绑定实际 ACTIVE release、检索到的现有方法和原始文献。所有者收益、营运资本、维护投入与区间反证已被现有方法覆盖，本轮裁决复用，新增发布为零。维护性资本开支未拆分时保持有依据的区间或定性；CFO 已含营运资本变化时不得重复扣减，也不令维护投入机械等于折旧、全部资本开支或固定 min 函数。1186 是该次实际 release 的清点值，不是运行时要求凑齐的方法数量。
+
+### 竞争身份与估值可比性分别判断
+
+`research/enterprise_intelligence.py` 及原行业合同按发行人归并经营身份。确实竞争但亏损的公司保留为竞争者，其不适用的 P/E 不进入倍数中位数；同一发行人的 A/H 等上市证券不重复增加产业样本。每个发行人在一次可比倍数计算中只使用预先选定的一个证券口径，避免输入顺序决定结果。
+
+新增认证 P/S 从已登记、同年度、同发行人、合并口径的 CNY 收入出发。报价与有效普通股股本必须匹配证券、股类、单位和时点；有效股本可来自独立公告，经 ClaimEvidenceBundle 与冻结 EvidenceSufficiency 证明，不要求机械地出现在同一份年报。缺少这一证明只降级对应倍数，旧供应商历史倍数仍保留其原标签，不能伪装成本轮认证值。政策研究继续区分政策发布、获单、收入确认和现金到账，未兑现传导不自动进入盈利事实。
+
+### 股价隐含条件的受限反演
+
+`research/price_pressure.py` 复用原 ValuationPack、DriverTree 和正式价格来源；只对有界、单驱动、已证明非平坦仿射的 FCFF 前向图证明唯一解，并以同一前向模型往返核对。非线性有限采样、多解、平坦、无解或证明不足保留对应解释，不任选一根或填零进入标量诊断。预测与折现、税率、股本及企业至股权价值桥仍由原合同约束。
+
+向 `market_implied_growth_rate` 提供新增认证值的正向语义桥目前限年度收入同比：核已登记上一年度收入，以及同主体、期间、单位下 `R_previous * (1 + growth)` 的图端点。净利润、EPS 与稀释 EPS 没有同等已实现的正向认证桥，不能因数值看起来相近而混用。条件反演用于解释“在这些假设下价格要求企业做到什么”，不自动改目标价、账户或风险预算。未采用上游通用端点求根器和固定美股税率/折现默认值。
+
+上述机制和归档来源对照验证本地计算与证据口径；实际投资收益、用户偏好和宿主 token/费用改善须另有对应观测，不能从软件测试推导。

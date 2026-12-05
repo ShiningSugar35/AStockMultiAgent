@@ -6,11 +6,14 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
+from astock.core.hashing import content_hash
+from astock.core.object_store import ObjectStore
+from astock.core.state import StateStore
+from astock.external_accounts import ExternalAccountRepository
+from astock.investor_orchestration.canonical_state import CanonicalStateProjectionReader
 from astock.investor_orchestration.models import (
     InvestorSessionPreflightReceipt,
-    LaneSnapshot,
     PortfolioLane,
-    PositionView,
     RegimeAvailability,
     UnifiedPortfolioContext,
 )
@@ -23,56 +26,84 @@ from astock.research.presentation import (
     classify_response_mode,
 )
 from astock.research.presentation_policy import load_presentation_policy
+from astock.schemas.external_accounts import ExternalAccountEventDraft, ExternalAccountEventType
+from astock.schemas.market import Market
 from astock.schemas.presentation import ResearchNarrativeBundle, ResponseMode, ResponseTaskType
 
 NOW = datetime(2026, 9, 14, 8, 0, tzinfo=UTC)
 
 
-def _receipt(*, empty: bool = False) -> InvestorSessionPreflightReceipt:
-    actual = LaneSnapshot(
-        lane=PortfolioLane.ACTUAL, account_ids=("test-account",),
-        positions=() if empty else (PositionView(
-            account_id="test-account", lane=PortfolioLane.ACTUAL,
-            instrument_id="XSHG:600000", quantity=Decimal("100"),
-            average_cost=Decimal("10"), cost_status="EXACT", source_revision="r1",
-        ),),
-        source_revision="r2" if empty else "r1", audit_status="PASS",
+def _transfer(
+    store: InvestorOrchestrationStore, account: str, at: datetime, *, incoming: bool,
+) -> None:
+    objects = ObjectStore(store.path.parent / "objects" / "sha256")
+    repo = ExternalAccountRepository(StateStore(store.path), objects)
+    if incoming:
+        repo.create_account(account_id=account, display_name=account, created_at=at)
+    kind = (
+        ExternalAccountEventType.SECURITY_TRANSFER_IN if incoming
+        else ExternalAccountEventType.SECURITY_TRANSFER_OUT
     )
-    paper = LaneSnapshot(lane=PortfolioLane.PAPER, source_revision="p1", audit_status="PASS")
-    at = NOW + timedelta(minutes=1) if empty else NOW
+    repo.append_drafts([ExternalAccountEventDraft(
+        account_id=account, event_type=kind, occurred_at=at, available_to_system_at=at,
+        created_at=at, market=Market.XSHG, symbol="600000", quantity=100,
+        price_cny=Decimal("10") if incoming else None, idempotency_key=f"{account}:{kind}",
+    )])
+
+
+def _receipt(
+    store: InvestorOrchestrationStore, at: datetime, *, observed_price: Decimal | None = None,
+) -> InvestorSessionPreflightReceipt:
+    reader = CanonicalStateProjectionReader(store)
+    revisions = reader.revision_vector()
+    healthy, reason = reader.bounded_health_check()
+    actual, paper = (
+        reader.lane_snapshot(
+            lane, revisions[lane.value.lower()], health_ok=healthy, health_reason=reason, as_of=at,
+        )
+        for lane in (PortfolioLane.ACTUAL, PortfolioLane.PAPER)
+    )
+    if observed_price is not None:
+        actual = actual.model_copy(update={"positions": tuple(
+            item.model_copy(update={"market_value": observed_price * item.quantity})
+            for item in actual.positions
+        )})
     return InvestorSessionPreflightReceipt(
-        receipt_id="test-receipt-empty" if empty else "test-receipt-held",
-        request_id="test-request", as_of=at,
-        source_revision_vector={"actual": actual.source_revision, "paper": "p1"},
+        receipt_id=f"test-receipt:{at.isoformat()}", request_id="test-request", as_of=at,
+        source_revision_vector=revisions,
         context=UnifiedPortfolioContext(as_of=at, actual=actual, paper=paper,
-                                        aggregate_revision=actual.source_revision),
+                                        aggregate_revision=content_hash(revisions)),
         regime=RegimeAvailability(), freshness="FRESH", receipt_hash="test-receipt-hash",
     )
 
 
-def _projector(tmp_path: Path) -> PositionDocumentProjector:
+def _projector(tmp_path: Path) -> tuple[PositionDocumentProjector, InvestorOrchestrationStore]:
     store = InvestorOrchestrationStore(tmp_path / "state.sqlite")
     store.initialize()
-    return PositionDocumentProjector(tmp_path, ResearchSubjectRegistryService(store))
+    _transfer(store, "test-account", NOW, incoming=True)
+    return PositionDocumentProjector(tmp_path, ResearchSubjectRegistryService(store)), store
 
 
 def test_wp24_missing_derived_markdown_is_repaired_from_valid_projection(tmp_path: Path) -> None:
-    projector = _projector(tmp_path)
-    projector.update(_receipt())
+    projector, store = _projector(tmp_path)
+    receipt = _receipt(store, NOW)
+    projector.update(receipt)
     target = projector.root / "当前持仓.md"
     expected = target.read_bytes()
     target.unlink()
-    projector.update(_receipt())
+    projector.update(receipt)
     assert target.exists(), "An unchanged fingerprint must not hide a missing user document"
     assert target.read_bytes() == expected
 
 
 def test_wp24_empty_scope_does_not_leave_a_stale_active_monitor_plan(tmp_path: Path) -> None:
-    projector = _projector(tmp_path)
-    projector.update(_receipt())
+    projector, store = _projector(tmp_path)
+    projector.update(_receipt(store, NOW))
     plan = projector.root / "主动跟踪计划.md"
     assert "600000" in plan.read_text(encoding="utf-8")
-    projector.update(_receipt(empty=True))
+    closed_at = NOW + timedelta(minutes=1)
+    _transfer(store, "test-account", closed_at, incoming=False)
+    projector.update(_receipt(store, closed_at))
     assert not plan.exists() or "600000" not in plan.read_text(encoding="utf-8"), (
         "An empty confirmed scope must retire the old generated plan, not retain held subjects"
     )

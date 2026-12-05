@@ -114,6 +114,69 @@ def test_retired_parent_cannot_fork_two_active_versions(tmp_path):
         ))
 
 
+def test_scope_migration_preserves_old_report_order_and_foreign_key():
+    import sqlite3
+    from pathlib import Path
+
+    migrations = Path(__file__).resolve().parents[2] / "migrations"
+    with sqlite3.connect(":memory:") as db:
+        db.execute("PRAGMA foreign_keys=ON")
+        db.executescript((migrations / "0053_research_production_governance.sql").read_text())
+        db.execute(
+            "INSERT INTO catalyst_registry_index VALUES(?,?,?,?,?,?,?,?,?,?)",
+            ("c", "issuer", "thesis", "risk", "before", "after", "EXPECTED", "h", "c", "now"),
+        )
+        db.execute(
+            "INSERT INTO catalyst_monitor_index VALUES(?,?,?,?,?,?,?,?,?)",
+            ("m", "c", "now", "EXPECTED", "EXPECTED", 0, "object", "input", "now"),
+        )
+        db.executescript((migrations / "0081_catalyst_monitor_scope.sql").read_text())
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert db.execute("SELECT scope_key,thesis_id FROM catalyst_registry_index").fetchone() == (
+            "RESEARCH_WATCHLIST", "thesis",
+        )
+        row = db.execute("SELECT rowid,catalyst_id,monitor_id FROM catalyst_monitor_index")
+        assert row.fetchone() == (
+            1, "c", "m",
+        )
+
+
+def test_same_period_concurrent_revisions_have_one_winner_per_position(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from astock.schemas.market import Market
+    from astock.schemas.research_production import CatalystPositionScope
+
+    service, _, _ = _service(tmp_path)
+    shared = service.register_catalyst(_record())
+    scope = CatalystPositionScope(account_lane="ACTUAL", account_id="one",
+                                 market=Market.XSHG, episode_id="a" * 64)
+    scoped = service.register_catalyst(_record(position_scope=scope))
+    second = service.register_catalyst(_record(position_scope=scope.model_copy(
+        update={"account_id": "two"},
+    )))
+    barrier = Barrier(2)
+
+    def revise(version):
+        request = _record(
+            position_scope=scope, supersedes_catalyst_id=scoped.catalyst_id,
+            kpi_rules=[_rule().model_copy(update={"rule_version": version})],
+        )
+        barrier.wait(timeout=10)
+        try:
+            return service.register_catalyst(request)
+        except ValueError as exc:
+            assert "sole active thesis" in str(exc)
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(revise, ["v2", "v3"]))
+    assert sum(result is not None for result in results) == 1
+    assert service.register_catalyst(_record()).catalyst_id == shared.catalyst_id
+    assert len({shared.catalyst_id, scoped.catalyst_id, second.catalyst_id}) == 3
+
+
 def test_catalyst_registration_retry_repairs_interrupted_artifact(tmp_path, monkeypatch):
     service, state, objects = _service(tmp_path)
     original_register = state.register_artifact

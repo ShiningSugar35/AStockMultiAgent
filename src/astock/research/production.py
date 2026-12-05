@@ -11,6 +11,7 @@ from typing import Any
 import yaml
 
 from astock.core.hashing import content_hash
+from astock.core.object_lifecycle import guard_object_references
 from astock.core.object_store import ObjectStore
 from astock.core.project_root import resolve_project_root
 from astock.core.state import StateStore
@@ -119,7 +120,7 @@ class ResearchProductionService:
         policy: ResearchProductionPolicy | None = None,
     ) -> None:
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
         self.registry = registry
         self.policy = policy or default_research_production_policy(created_at=registry.created_at)
         self.research = ResearchRepository(state, objects)
@@ -137,6 +138,9 @@ class ResearchProductionService:
             )
         object_ref = self.objects.put_json(self.policy.model_dump(mode="json"))
         with self.state.transaction() as connection:
+            guard_object_references(
+                connection, required_hashes=[object_ref.sha256], referenced_values=config_hash,
+            )
             connection.execute(
                 "INSERT INTO research_production_policy_index("
                 "policy_version,policy_id,object_hash,config_hash,created_at) VALUES(?,?,?,?,?)",
@@ -450,6 +454,9 @@ class ResearchProductionService:
                 self.objects.get_bytes(str(existing["object_hash"]))
             )
         with self.state.transaction() as connection:
+            guard_object_references(
+                connection, required_hashes=[object_ref.sha256], referenced_values=input_hash,
+            )
             connection.execute(
                 "INSERT INTO research_production_route_index("
                 "route_plan_id,policy_version,registry_version,need_id,base_case_id,company_id,"
@@ -524,6 +531,9 @@ class ResearchProductionService:
             )
         object_ref = self.objects.put_json(event.model_dump(mode="json"))
         with self.state.transaction() as connection:
+            guard_object_references(
+                connection, required_hashes=[object_ref.sha256], referenced_values=event_hash,
+            )
             connection.execute(
                 "INSERT INTO skill_usage_event_index("
                 "usage_event_id,route_plan_id,company_id,skill_id,skill_version,corrected_claim,"
@@ -661,11 +671,18 @@ class ResearchProductionService:
         return report
 
     def register_catalyst(self, request: CatalystRecordRequest) -> CatalystRecord:
-        from astock.research.catalyst_observations import semantic_payload
+        from astock.research.catalyst_observations import catalyst_request_hash
 
         self._verify_artifact_sets(request.source_artifact_ids, request.source_object_hashes)
-        catalyst_hash = content_hash(semantic_payload(request.model_dump(mode="json")))
+        catalyst_hash = catalyst_request_hash(request)
         catalyst_id = f"catalyst:{catalyst_hash}"
+        scope_key = "RESEARCH_WATCHLIST"
+        if scope := request.position_scope:
+            scope_key = "ACCOUNT_POSITION:" + content_hash({
+                "account_lane": scope.account_lane, "account_id": scope.account_id,
+                "market": scope.market.value, "symbol": request.company_id,
+                "episode": scope.episode_id,
+            })
         existing = self._catalyst_row(catalyst_id)
         registered = self.state.artifact_record(catalyst_id)
         previous = existing if existing is not None else registered
@@ -693,8 +710,8 @@ class ResearchProductionService:
                 return record
             active = connection.execute(
                 "SELECT catalyst_id FROM catalyst_registry_index WHERE company_id=? "
-                "AND thesis_id=? AND status NOT IN ('CLOSED','INVALIDATED')",
-                (request.company_id, request.thesis_id),
+                "AND thesis_id=? AND scope_key=? AND status NOT IN ('CLOSED','INVALIDATED')",
+                (request.company_id, request.thesis_id, scope_key),
             ).fetchall()
             active_ids = {str(row["catalyst_id"]) for row in active}
             if request.supersedes_catalyst_id:
@@ -702,8 +719,10 @@ class ResearchProductionService:
                     raise ValueError("revision must supersede the sole active thesis version")
                 changed = connection.execute(
                     "UPDATE catalyst_registry_index SET status='CLOSED' WHERE catalyst_id=? "
-                    "AND company_id=? AND thesis_id=? AND status NOT IN ('CLOSED','INVALIDATED')",
-                    (request.supersedes_catalyst_id, request.company_id, request.thesis_id),
+                    "AND company_id=? AND thesis_id=? AND scope_key=? "
+                    "AND status NOT IN ('CLOSED','INVALIDATED')",
+                    (request.supersedes_catalyst_id, request.company_id,
+                     request.thesis_id, scope_key),
                 ).rowcount
                 if changed != 1:
                     raise ValueError("catalyst predecessor changed during registration")
@@ -711,16 +730,19 @@ class ResearchProductionService:
                 raise ValueError(
                     "an active thesis version exists; name it in supersedes_catalyst_id"
                 )
+            guard_object_references(
+                connection, required_hashes=[stored_hash], referenced_values=record.catalyst_sha256,
+            )
             connection.execute(
                 "INSERT INTO catalyst_registry_index("
                 "catalyst_id,company_id,thesis_id,catalyst_type,expected_from,expected_to,status,"
-                "object_hash,catalyst_hash,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                "object_hash,catalyst_hash,created_at,scope_key) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     record.catalyst_id, record.company_id, record.thesis_id, record.catalyst_type,
                     record.expected_from.astimezone(UTC).isoformat(),
                     record.expected_to.astimezone(UTC).isoformat(), record.status.value,
                     stored_hash, record.catalyst_sha256,
-                    record.created_at.astimezone(UTC).isoformat(),
+                    record.created_at.astimezone(UTC).isoformat(), scope_key,
                 ),
             )
         return record
@@ -738,6 +760,16 @@ class ResearchProductionService:
         assert row is not None
         if str(row["status"]) in {CatalystStatus.CLOSED.value, CatalystStatus.INVALIDATED.value}:
             raise ValueError("retired catalyst cannot consume new observations")
+        if catalyst.position_scope:
+            from astock.investor_orchestration.position_trade_history import position_trade_history
+            from astock.investor_orchestration.store import InvestorOrchestrationStore
+            from astock.research.catalyst_observations import position_episode_closed
+
+            history = position_trade_history(
+                InvestorOrchestrationStore(self.state.path), as_of=request.as_of,
+            )
+            if position_episode_closed(catalyst, history):
+                raise ValueError("closed position episode cannot consume new observations")
         previous = self._latest_catalyst_report(catalyst.catalyst_id)
         if previous is not None and request.as_of < previous.as_of:
             raise ValueError("catalyst observations must advance the monitor checkpoint")
@@ -775,7 +807,14 @@ class ResearchProductionService:
             else:
                 evaluated = request.observed_status
         economic_event_id = None
-        if decisive and not missing:
+        versioned = any(rule.rule_version for rule in rules.values())
+        if versioned and triggered:
+            decisive = [item for item in decisive if item.kpi_id in triggered]
+        withdrawn = bool(previous and set(previous.triggered_kpi_ids) & {
+            kpi for kpi, status in statuses.items() if status == "NOT_TRIGGERED"
+        })
+        dispatchable = bool(triggered or withdrawn) if versioned else not missing
+        if decisive and dispatchable:
             economic_event_id = "thesis-event:" + content_hash({
                 "catalyst": catalyst.catalyst_sha256,
                 "facts": [observation_identity(item) for item in decisive],
@@ -817,6 +856,11 @@ class ResearchProductionService:
             as_of=request.as_of,
             prior_status=prior_status,
             evaluated_status=evaluated,
+            review_status=(
+                "EXPIRED_NEEDS_REVIEW"
+                if request.as_of >= catalyst.expected_to and versioned
+                else None
+            ),
             triggered_kpi_ids=triggered,
             missing_kpi_ids=missing,
             rerun_modules=rerun_modules,
@@ -859,6 +903,9 @@ class ResearchProductionService:
                 raise ValueError(
                     "catalyst checkpoint changed; retry against its latest observations"
                 )
+            guard_object_references(
+                connection, required_hashes=[object_ref.sha256], referenced_values=input_hash,
+            )
             connection.execute(
                 "INSERT INTO catalyst_monitor_index("
                 "monitor_id,catalyst_id,as_of,prior_status,evaluated_status,rerun_module_count,"
@@ -1006,10 +1053,13 @@ class ResearchProductionService:
         repository = ContinuousMonitorRepository(self.state, self.objects)
         targets = repository.active_targets(company_id=catalyst.company_id)
         for target in targets:
+            if catalyst.position_scope and target.market != catalyst.position_scope.market:
+                continue
             payload = {
                 "catalyst_id": catalyst.catalyst_id,
                 "economic_event_id": report.economic_event_id,
                 "evaluated_status": report.evaluated_status.value,
+                "issue_refs": catalyst.issue_refs,
                 "triggered_kpi_ids": report.triggered_kpi_ids,
                 "observation_status": report.observation_status,
             }

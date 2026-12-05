@@ -128,7 +128,7 @@ class SemanticAdmissionService:
         objects: ObjectStore,
     ) -> None:
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
         self.repository = SemanticAdmissionRepository(state)
         self.audit_repository = KnowledgeSkillAuditRepository(state)
         self.completion = KnowledgeCompletionRepository(state)

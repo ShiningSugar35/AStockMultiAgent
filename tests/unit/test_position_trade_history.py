@@ -240,23 +240,12 @@ def test_real_ledger_fill_history_has_exact_times_and_known_fees(tmp_path: Path)
     assert result["net_pnl"] == "985"
     assert Decimal(result["net_return"]) == Decimal("985") / Decimal("10005")
 
-    from astock.investor_orchestration.models import LaneSnapshot, PortfolioLane
     from astock.investor_orchestration.position_documents import PositionDocumentProjector
     from astock.investor_orchestration.subjects import ResearchSubjectRegistryService
     from tests.unit.test_wp24_tracking_edges import _receipt
 
-    receipt = _receipt(empty=True)
-    context = receipt.context.model_copy(
-        update={
-            "paper": LaneSnapshot(
-                lane=PortfolioLane.PAPER,
-                account_ids=("account",),
-                source_revision="after-sale",
-                audit_status="PASS",
-            ),
-        }
-    )
-    receipt = receipt.model_copy(update={"context": context})
+    # The compatibility order and funding journal also recorded their submission times.
+    receipt = _receipt(store, max(datetime.now(UTC), NOW + timedelta(days=3)))
     projector = PositionDocumentProjector(tmp_path, ResearchSubjectRegistryService(store))
     projector.update(receipt)
     document = (projector.root / "已结束交易.md").read_text(encoding="utf-8")

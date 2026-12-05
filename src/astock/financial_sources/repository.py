@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from astock.core.hashing import canonical_json_bytes, content_hash, sha256_bytes
+from astock.core.object_lifecycle import guard_object_references
 from astock.core.state import StateStore, utc_now_text
 from astock.schemas import FinancialSourceReleaseManifest
 
@@ -70,6 +71,10 @@ class FinancialSourceReleaseRepository:
         )
         now = utc_now_text()
         with self.state.transaction() as connection:
+            guard_object_references(
+                connection, required_hashes=[object_hash],
+                referenced_values=manifest.model_dump(mode="json"),
+            )
             existing = connection.execute(
                 "SELECT company_id,instrument_id,market,instrument_type,"
                 "instrument_release_id,instrument_manifest_artifact_id,"

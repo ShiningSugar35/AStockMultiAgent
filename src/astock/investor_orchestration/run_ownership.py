@@ -15,6 +15,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+from astock.core.object_lifecycle import publication_scope
+
 
 class ScheduledRunInProgress(RuntimeError):
     """Retry the same schedule key after the existing local worker finishes."""
@@ -60,7 +62,8 @@ def schedule_run_ownership(database: Path, binding_id: str, schedule_bucket: str
             if exc.errno in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
                 raise ScheduledRunInProgress("scheduled bucket is already in progress") from exc
             raise
-        yield
+        with publication_scope():
+            yield
     finally:
         try:
             if acquired:

@@ -54,7 +54,7 @@ class PositionLifecycleService:
         config: PositionLifecycleConfig,
     ) -> None:
         self.state = state
-        self.object_store = object_store
+        self.object_store = object_store.bind_state(state)
         self.configured_rules = config
         self.repository = LifecycleRepository(state, object_store)
         self.research_repository = ResearchRepository(state, object_store)

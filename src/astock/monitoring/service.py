@@ -58,7 +58,6 @@ from astock.schemas.continuous_monitoring import (
 )
 from astock.schemas.research_production import (
     CatalystRecord,
-    CatalystStatus,
 )
 from astock.schemas.research_production import (
     ResearchModule as ProductionResearchModule,
@@ -105,7 +104,7 @@ class ContinuousMonitorService:
     ) -> None:
         self.paths = paths
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
         self.config = config
         self.repo = repository or ContinuousMonitorRepository(state, objects)
         self.canonical = CanonicalMarketStore(paths.parquet, paths.manifests)
@@ -557,7 +556,7 @@ class ContinuousMonitorService:
         assert_lease()
         events = tasks = 0
         latest = cursor_dt
-        catalysts = self._active_catalysts(target.company_id)
+        catalysts = self._active_catalysts(target, now)
         batches = (
             self.disclosures.search_all(batch.request)
             if batch.has_more or batch.total_count > len(batch.announcements) else [batch]
@@ -596,7 +595,13 @@ class ContinuousMonitorService:
                 downloaded = self.disclosures.download(item)
                 from astock.documents.repository import DocumentRepository
 
-                DocumentRepository(self.state).register(downloaded.document, downloaded.snapshot)
+                documents = DocumentRepository(self.state)
+                document = downloaded.document
+                existing = documents.get_model(document.document_id)
+                if existing is not None and existing.source_url != document.source_url:
+                    # Preserve the first document locator and the newly observed snapshot URL.
+                    document = document.model_copy(update={"source_url": existing.source_url})
+                documents.register(document, downloaded.snapshot)
                 document_hash = downloaded.snapshot.object_sha256
                 assert_lease()
             event = self._event(
@@ -614,10 +619,19 @@ class ContinuousMonitorService:
                     "document_id": item.document_id,
                     "document_object_hash": document_hash,
                     "thesis_observation_routes": routes,
+                    **({"retry_backoff_seconds": self.config.retry_backoff_seconds}
+                       if routes else {}),
                 },
                 affected_modules=modules,
                 requires_research=material or bool(routes),
                 dedupe_suffix=item.announcement_id,
+                source_version=(
+                    content_hash({
+                        "issuer": item.symbol, "type": item.document_type.value,
+                        "published_at": item.published_at.astimezone(UTC).isoformat(),
+                        "title": item.title, "document_hash": document_hash, "routes": routes,
+                    }) if routes else None
+                ),
             )
             assert_lease()
             stored, inserted = self.repo.record_event(event)
@@ -692,16 +706,32 @@ class ContinuousMonitorService:
             tasks += int(task_inserted)
         return events, tasks, (latest.astimezone(UTC).isoformat() if latest else now.isoformat())
 
-    def _active_catalysts(self, company_id: str) -> list[CatalystRecord]:
+    def _active_catalysts(
+        self, target: ContinuousMonitorTarget, now: datetime,
+    ) -> list[CatalystRecord]:
         with closing(self.state.connect()) as connection:
             rows = connection.execute(
                 "SELECT object_hash FROM catalyst_registry_index WHERE company_id=? "
                 "AND status NOT IN ('CLOSED','INVALIDATED') ORDER BY catalyst_id",
-                (company_id,),
+                (target.company_id,),
             ).fetchall()
-        return [
+        records = [
             CatalystRecord.model_validate_json(self.objects.get_bytes(str(row["object_hash"])))
             for row in rows
+        ]
+        if not any(record.position_scope for record in records):
+            return records
+        from astock.investor_orchestration.position_trade_history import position_trade_history
+        from astock.investor_orchestration.store import InvestorOrchestrationStore
+        from astock.research.catalyst_observations import position_episode_closed
+
+        histories = position_trade_history(InvestorOrchestrationStore(self.state.path), as_of=now)
+        return [
+            record for record in records
+            if record.position_scope is None or (
+                record.position_scope.market == target.market
+                and not position_episode_closed(record, histories)
+            )
         ]
 
     def _process_catalysts(
@@ -716,26 +746,20 @@ class ContinuousMonitorService:
         assert_lease = lease_guard or (lambda: None)
         assert_lease()
         events = tasks = 0
-        with closing(self.state.connect()) as connection:
-            rows = connection.execute(
-                "SELECT catalyst_id,object_hash,expected_from,expected_to,status "
-                "FROM catalyst_registry_index WHERE company_id=? "
-                "AND status NOT IN ('CLOSED','INVALIDATED') ORDER BY expected_from,catalyst_id",
-                (target.company_id,),
-            ).fetchall()
-        assert_lease()
-        for row in rows:
-            catalyst = CatalystRecord.model_validate_json(
-                self.objects.get_bytes(str(row["object_hash"]))
-            )
-            if catalyst.status in {CatalystStatus.CLOSED, CatalystStatus.INVALIDATED}:
-                continue
+        for catalyst in self._active_catalysts(target, now):
+            assert_lease()
             phase = None
             severity = MonitorSeverity.WATCH
             if now >= catalyst.expected_to:
-                phase = "OVERDUE"
+                phase = (
+                    "EXPIRED_NEEDS_REVIEW" if any(rule.rule_version for rule in catalyst.kpi_rules)
+                    else "OVERDUE"
+                )
                 severity = MonitorSeverity.MATERIAL
             elif catalyst.expected_from <= now <= catalyst.expected_to:
+                if catalyst.kpi_rules and all(rule.rule_version for rule in catalyst.kpi_rules):
+                    # Versioned rules wait for a structured observation or relevant disclosure.
+                    continue
                 phase = "WINDOW_OPEN"
             if phase is None:
                 continue
@@ -750,6 +774,8 @@ class ContinuousMonitorService:
                 payload={
                     "catalyst_id": catalyst.catalyst_id,
                     "phase": phase,
+                    **({"retry_backoff_seconds": self.config.retry_backoff_seconds}
+                       if phase == "EXPIRED_NEEDS_REVIEW" else {}),
                     "expected_from": catalyst.expected_from.isoformat(),
                     "expected_to": catalyst.expected_to.isoformat(),
                     "kpi_ids": [item.kpi_id for item in catalyst.kpi_rules],
@@ -954,6 +980,7 @@ class ContinuousMonitorService:
         requires_research: bool,
         dedupe_suffix: str,
         news_lead_only: bool = False,
+        source_version: str | None = None,
     ) -> MonitorEvent:
         payload_hash = content_hash(payload)
         dedupe_key = content_hash(
@@ -961,8 +988,8 @@ class ContinuousMonitorService:
                 "target_id": target.target_id,
                 "event_type": event_type.value,
                 "source": source.value,
-                "suffix": dedupe_suffix,
-                "payload_hash": payload_hash,
+                "suffix": source_version or dedupe_suffix,
+                "payload_hash": source_version or payload_hash,
             }
         )
         return MonitorEvent(

@@ -68,7 +68,7 @@ class BookVisualService:
         ocr_engine: OcrEngine | None = None,
     ) -> None:
         self.state = state
-        self.object_store = object_store
+        self.object_store = object_store.bind_state(state)
         self.config = config
         self.books = BookRepository(state)
         self.repository = BookVisualRepository(state)

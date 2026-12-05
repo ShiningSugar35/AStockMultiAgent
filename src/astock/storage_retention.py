@@ -15,6 +15,13 @@ from itertools import islice
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
+from astock.core.native_files import (
+    MutationAbortedError,
+    MutationGuard,
+    NativeTree,
+    _run_guarded_mutation,
+)
+
 
 @dataclass(frozen=True, slots=True)
 class TreeSnapshot:
@@ -122,10 +129,25 @@ def _inventory_entry_stat(path: str, cached: os.stat_result) -> os.stat_result:
     if os.name != "nt":
         return cached
     actual = Path(path).lstat()
+    plain_directory = (
+        stat.S_ISDIR(actual.st_mode) and stat.S_ISDIR(cached.st_mode)
+        and not (
+            (actual.st_file_attributes | cached.st_file_attributes)
+            & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        )
+    )
+    # Windows enumeration does not define a directory's byte size. Its handle
+    # query may report directory allocation even while enumeration reports zero.
+    # Path-based Windows stat synthesizes execute bits from these filename
+    # extensions. Directory enumeration reports the same file without those bits.
+    actual_mode, cached_mode = actual.st_mode, cached.st_mode
+    if stat.S_ISREG(actual_mode) and path.lower().endswith((".exe", ".bat", ".cmd", ".com")):
+        actual_mode &= ~0o111
+        cached_mode &= ~0o111
     if (
-        actual.st_mode, actual.st_size, actual.st_mtime_ns, actual.st_file_attributes,
-    ) != (
-        cached.st_mode, cached.st_size, cached.st_mtime_ns, cached.st_file_attributes,
+        (actual_mode, actual.st_mtime_ns, actual.st_file_attributes)
+        != (cached_mode, cached.st_mtime_ns, cached.st_file_attributes)
+        or (not plain_directory and actual.st_size != cached.st_size)
     ):
         raise OSError("filesystem entry changed during inventory")
     return actual
@@ -340,7 +362,10 @@ def scan_file_batch(root: Path, limit: int, *, after: str | None = None) -> File
         if info is None:
             incomplete = True
         elif stat.S_ISREG(info.st_mode):
-            rows.append((path, info))
+            try:
+                rows.append((path, _inventory_entry_stat(str(path), info)))
+            except OSError:
+                incomplete = True
     return FileScanBatch(rows, incomplete=incomplete)
 
 
@@ -505,9 +530,13 @@ def _ordinary_directory(info: os.stat_result) -> bool:
 
 def _verified_tree_entry(
     root: Path, before: TreeSnapshot, entries: dict[tuple[str, ...], os.stat_result],
-    key: tuple[str, ...],
+    key: tuple[str, ...], *, native_tree: NativeTree | None = None,
 ) -> tuple[Path, os.stat_result]:
     """Check only the target and its recorded ancestors, never follow a new redirect."""
+    if native_tree is not None:
+        if root.absolute() != native_tree.path or before.root_identity != native_tree.root_identity:
+            raise OSError("native tree differs from the verified snapshot")
+        return root.joinpath(*key), native_tree.stat(key)
     current = root
     info = current.lstat()
     if (info.st_dev, info.st_ino) != before.root_identity or not _ordinary_directory(info):
@@ -535,11 +564,22 @@ def _remove_verified_leaf(path: Path, info: os.stat_result) -> None:
         raise PermissionError("unrecognized filesystem entry")
 
 
+def _delete_verified_tree_leaf(
+    path: Path, info: os.stat_result, key: tuple[str, ...], *,
+    native_tree: NativeTree | None, mutation_guard: MutationGuard,
+) -> None:
+    if native_tree is not None:
+        native_tree.remove(key, info, mutation_guard=mutation_guard)
+    else:
+        _run_guarded_mutation(lambda: _remove_verified_leaf(path, info), mutation_guard)
+
+
 def _remove_tree_directory(
     root: Path, before: TreeSnapshot, entries: dict[tuple[str, ...], os.stat_result],
-    key: tuple[str, ...], proofs: list[tuple[str, ...]],
+    key: tuple[str, ...], proofs: list[tuple[str, ...]], *,
+    native_tree: NativeTree | None, mutation_guard: MutationGuard,
 ) -> None:
-    path, _ = _verified_tree_entry(root, before, entries, key)
+    path, _ = _verified_tree_entry(root, before, entries, key, native_tree=native_tree)
     if proofs:
         # Keep the authority for a later retry if any payload or new entry remains.
         with os.scandir(path) as scanned:
@@ -547,11 +587,18 @@ def _remove_tree_directory(
         if remaining != {proof[-1] for proof in proofs}:
             raise OSError("verified tree has unexpected remaining entries")
         for proof in sorted(proofs, key=lambda item: item[-1].casefold() == ".cleanup-ready"):
-            child, info = _verified_tree_entry(root, before, entries, proof)
-            _remove_verified_leaf(child, info)
-    path, _ = _verified_tree_entry(root, before, entries, key)
-    # Unlike rmtree, rmdir cannot absorb an unobserved descendant.
-    path.rmdir()
+            child, info = _verified_tree_entry(
+                root, before, entries, proof, native_tree=native_tree,
+            )
+            _delete_verified_tree_leaf(
+                child, info, proof, native_tree=native_tree, mutation_guard=mutation_guard,
+            )
+    path, info = _verified_tree_entry(root, before, entries, key, native_tree=native_tree)
+    # An ordinary directory disposition/rmdir cannot absorb an unobserved child.
+    if native_tree is not None:
+        native_tree.remove(key, info, mutation_guard=mutation_guard)
+    else:
+        _run_guarded_mutation(path.rmdir, mutation_guard)
 
 
 def _batch_path_components(batch: TreeFileBatch) -> set[tuple[str, ...]]:
@@ -564,16 +611,31 @@ def _batch_path_components(batch: TreeFileBatch) -> set[tuple[str, ...]]:
 
 def remove_tree(
     path: Path, before: TreeSnapshot, *, file_batch: TreeFileBatch | None = None,
+    native_tree: NativeTree | None = None, mutation_guard: MutationGuard | None = None,
 ) -> None:
-    """Delete verified entries, children before parents; a payload batch keeps directories.
+    """Delete original entries in postorder; a payload batch keeps proofs/directories.
 
-    A changed or locked branch does not stop unrelated branches. Disposal receipts
-    survive incomplete cleanup of their directory. No recursive deletion of new
-    descendants is permitted; this is not an atomic filesystem snapshot or lock.
+    Windows always uses identity-bound native deletion, with no path-unlink fallback.
+    Other platforms retain their existing checked-path semantics, not the Windows
+    same-handle guarantee. A locked/changed branch preserves its proofs and does not
+    stop unrelated branches; authority or close uncertainty aborts the entire attempt.
+    Final proof loss/rmdir recovery belongs to the caller's durable checkpoint.
     """
     if not before.complete or before.root_identity is None or before.root_mtime_ns is None:
         raise OSError("verified tree inventory is incomplete")
     entries = {PurePosixPath(name).parts: info for name, info in before.entries}
+    guard: MutationGuard = mutation_guard or (lambda action: action())
+    if native_tree is None and os.name == "nt":
+        absolute = path.absolute()
+        with NativeTree(
+            absolute.parent, absolute, expected_root=before.root_identity,
+            expected_entries=entries,
+        ) as opened_tree:
+            remove_tree(
+                path, before, file_batch=file_batch, native_tree=opened_tree,
+                mutation_guard=guard,
+            )
+        return
     selected_paths = (
         _batch_path_components(file_batch) if file_batch is not None else None
     )
@@ -594,21 +656,30 @@ def remove_tree(
             if closing:
                 if key not in failed:
                     if file_batch is None:
-                        _remove_tree_directory(path, before, entries, key, proofs[key])
+                        _remove_tree_directory(
+                            path, before, entries, key, proofs[key],
+                            native_tree=native_tree, mutation_guard=guard,
+                        )
                 else:
                     failed.add(key[:-1])
                 continue
-            child, info = _verified_tree_entry(path, before, entries, key)
+            child, info = _verified_tree_entry(
+                path, before, entries, key, native_tree=native_tree,
+            )
             if not _ordinary_directory(info):
-                _remove_verified_leaf(child, info)
+                _delete_verified_tree_leaf(
+                    child, info, key, native_tree=native_tree, mutation_guard=guard,
+                )
                 continue
             expected_mtime = entries[key].st_mtime_ns if key else before.root_mtime_ns
             if info.st_mtime_ns != expected_mtime:
                 raise OSError("verified directory changed before removal")
             for proof in proofs[key]:
-                _verified_tree_entry(path, before, entries, proof)
+                _verified_tree_entry(path, before, entries, proof, native_tree=native_tree)
             stack.append((key, True))
             stack.extend((item, False) for item in reversed(children[key]))
+        except MutationAbortedError:
+            raise
         except OSError as exc:
             if first_failure is None:
                 first_failure = exc

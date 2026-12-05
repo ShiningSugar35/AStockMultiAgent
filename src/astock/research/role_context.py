@@ -146,10 +146,27 @@ def role_method(
     }
 
 
-def evidence_window(value: str, limit: int, offset: int | None = None) -> dict[str, Any]:
+def evidence_window(
+    value: str, limit: int, offset: int | None = None, *, literal_query: str | None = None,
+) -> dict[str, Any]:
     """Expose original character offsets; preview includes the last rows of long excerpts."""
     if offset is not None and not 0 <= offset <= len(value):
         raise ValueError("excerpt offset outside frozen text")
+    match: dict[str, int | None] = {}
+    if literal_query is not None:
+        if not literal_query:
+            raise ValueError("literal query must contain at least one character")
+        start = value.find(literal_query, offset or 0)
+        found = start >= 0
+        end = start + len(literal_query)
+        match = {
+            "match_start": start if found else None,
+            "match_end": end if found else None,
+            "next_match_offset": start + 1 if found and end < len(value) else None,
+        }
+        if found:
+            padding = max(0, limit - len(literal_query)) // 2
+            offset = max(0, min(start - padding, len(value) - limit))
     if offset is not None:
         spans = [(offset, min(offset + limit, len(value)))]
     elif len(value) <= limit:
@@ -158,6 +175,7 @@ def evidence_window(value: str, limit: int, offset: int | None = None) -> dict[s
         head = (limit + 1) // 2
         spans = [(0, head), (len(value) - (limit - head), len(value))]
     return {
+        **match,
         "segments": [{"start": a, "end": b, "excerpt": value[a:b]} for a, b in spans],
         "total_chars": len(value),
         "truncated": sum(b - a for a, b in spans) < len(value),
@@ -168,11 +186,14 @@ def evidence_window(value: str, limit: int, offset: int | None = None) -> dict[s
 def project_evidence(
     state: StateStore, objects: ObjectStore, bindings: dict[str, list[frozenset[str]]],
     policy: QualityPolicy, *, page: int, evidence_id: str | None, offset: int | None,
+    literal_query: str | None = None,
 ) -> dict[str, Any]:
     if page < 0 or page and page * policy.context_page_size >= len(bindings):
         raise ValueError("evidence page outside this task")
     if evidence_id is not None and evidence_id not in bindings:
         raise ValueError("evidence outside this task's frozen dependencies")
+    if literal_query is not None and evidence_id is None:
+        raise ValueError("literal query requires a bound evidence ID")
     if offset is not None and evidence_id is None:
         raise ValueError("excerpt offset requires a bound evidence ID")
     start = page * policy.context_page_size
@@ -204,7 +225,9 @@ def project_evidence(
             "fact_status": evidence.fact_status.value, "entities": evidence.entity_ids,
             "rights_status": evidence.rights_status, "grade": evidence.evidence_grade.value,
             "locator": evidence.locator.model_dump(mode="json"),
-            **evidence_window(value, policy.context_excerpt_chars, offset),
+            **evidence_window(
+                value, policy.context_excerpt_chars, offset, literal_query=literal_query,
+            ),
         })
     return {
         "total_evidence": len(bindings), "returned": len(items),

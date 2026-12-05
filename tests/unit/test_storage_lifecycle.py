@@ -13,6 +13,8 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
+from astock.core.native_files import NativeTree
+from astock.core.object_lifecycle import ObjectLifecycle
 from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore
 from astock.operations import (
@@ -694,6 +696,7 @@ class TestStorageLifecycleRun:
         os.utime(obj_path, (old_time, old_time))
         objects = ObjectStore(paths.objects)
         service = StorageLifecycleService(paths, state, objects, _make_policy())
+        ObjectLifecycle(service.state, paths.objects).bind()
         plan = service.plan()
         eligible_count = plan.eligible_file_count
         assert eligible_count >= 1
@@ -713,6 +716,7 @@ class TestStorageLifecycleRun:
         os.utime(obj_path, (old_time, old_time))
         objects = ObjectStore(paths.objects)
         service = StorageLifecycleService(paths, state, objects, _make_policy())
+        ObjectLifecycle(service.state, paths.objects).bind()
         plan = service.plan()
         # Delete the file before run
         obj_path.unlink()
@@ -730,6 +734,7 @@ class TestStorageLifecycleRun:
         os.utime(obj_path, (old_time, old_time))
         objects = ObjectStore(paths.objects)
         service = StorageLifecycleService(paths, state, objects, _make_policy())
+        ObjectLifecycle(service.state, paths.objects).bind()
         plan = service.plan()
         # Modify the file after plan (different size and mtime)
         time.sleep(0.05)
@@ -757,6 +762,7 @@ class TestStorageLifecycleRun:
         for path in (obj_path, other):
             os.utime(path, (old_time, old_time))
         service = StorageLifecycleService(paths, state, ObjectStore(paths.objects), _make_policy())
+        ObjectLifecycle(state, paths.objects).bind()
         plan = service.plan()
         original_unlink = Path.unlink
 
@@ -772,8 +778,22 @@ class TestStorageLifecycleRun:
                 raise OSError("I/O")
             return original_unlink(self, *args, **kwargs)
 
+        original_remove = NativeTree.remove
+
+        def locked_remove(
+            self: NativeTree, parts: tuple[str, ...], expected: os.stat_result, **kwargs: Any,
+        ) -> None:
+            if self.path.joinpath(*parts) == obj_path:
+                if winerror is not None:
+                    raise SimulatedWindowsError(winerror)
+                raise OSError("I/O")
+            original_remove(self, parts, expected, **kwargs)
+
         with monkeypatch.context() as patch:
-            patch.setattr(Path, "unlink", locked_unlink)
+            if os.name == "nt":
+                patch.setattr(NativeTree, "remove", locked_remove)
+            else:
+                patch.setattr(Path, "unlink", locked_unlink)
             run = service.run(plan, confirm=True)
         assert run.deleted_file_count == 1
         assert not other.exists()
@@ -837,6 +857,7 @@ class TestStorageLifecycleRun:
         os.utime(obj_path, (old_time, old_time))
         objects = ObjectStore(paths.objects)
         service = StorageLifecycleService(paths, state, objects, _make_policy())
+        ObjectLifecycle(service.state, paths.objects).bind()
         plan = service.plan()
         # Register the hash in artifact_registry after plan (simulating concurrent use)
         with state.connect() as conn:
@@ -1126,6 +1147,7 @@ class TestEndToEndFlow:
         _write_file(staging_file, b"old report", mtime=old_time)
         objects = ObjectStore(paths.objects)
         service = StorageLifecycleService(paths, state, objects, _make_policy())
+        ObjectLifecycle(service.state, paths.objects).bind()
         plan = service.plan()
         assert plan.eligible_file_count == 2
         assert plan.deletion_requires_confirmation is True
@@ -1630,6 +1652,7 @@ def test_misplaced_hash_named_object_is_not_disposable(tmp_path: Path) -> None:
     old = time.time() - 30 * 86400
     os.utime(good, (old, old))
     _write_file(misplaced, good.read_bytes(), mtime=old)
+    ObjectLifecycle(service.state, paths.objects).bind()
     plan = service.plan()
     bad = next(c for c in plan.candidates if c.relative_path.endswith("unknown/" + good.name))
     assert not bad.eligible and bad.reason == "INVALID_OBJECT_STORE_ENTRY_PROTECTED"
@@ -1661,6 +1684,7 @@ def test_corrupt_object_same_size_and_mtime_is_protected(
     old = time.time() - 30 * 86400
     for item in (corrupt, good):
         os.utime(item.path, (old, old))
+    ObjectLifecycle(service.state, paths.objects).bind()
     if explicit_disposal:
         plan = service.plan_object_disposal({corrupt.sha256, good.sha256}, reason="fixture")
     else:
@@ -1688,12 +1712,23 @@ def test_object_hash_read_failure_keeps_unrelated_cleanup(
     os.utime(obj, (old, old))
     temporary = paths.runtime / "tmp" / "old.txt"
     _write_file(temporary, mtime=old)
+    ObjectLifecycle(service.state, paths.objects).bind()
     plan = service.plan()
 
     def fail_digest(*args: Any, **kwargs: Any) -> Any:
         raise OSError("read failed")
 
-    monkeypatch.setattr("astock.operations.hashlib.file_digest", fail_digest)
+    if os.name == "nt":
+        original_digest = NativeTree._hash_handle
+
+        def fail_object_digest(tree: NativeTree, handle: Any, expected: os.stat_result) -> str:
+            if tree.path == obj.parent:
+                raise OSError("read failed")
+            return original_digest(tree, handle, expected)
+
+        monkeypatch.setattr(NativeTree, "_hash_handle", fail_object_digest)
+    else:
+        monkeypatch.setattr("astock.operations.hashlib.file_digest", fail_digest)
     run = service.run(plan, confirm=True)
     assert run.deleted_file_count == 1
     assert obj.exists() and not temporary.exists()
@@ -1798,8 +1833,20 @@ def test_partial_tree_cleanup_keeps_authority_and_counts_observed_removal(
             raise LockedFile("sharing violation")
         return original_unlink(path, *args, **kwargs)
 
+    original_remove = NativeTree.remove
+
+    def locked_remove(
+        self: NativeTree, parts: tuple[str, ...], expected: os.stat_result, **kwargs: Any,
+    ) -> None:
+        if self.path.joinpath(*parts).name == "locked.bin":
+            raise LockedFile("sharing violation")
+        original_remove(self, parts, expected, **kwargs)
+
     with monkeypatch.context() as patch:
-        patch.setattr(os, "unlink", unlink)
+        if os.name == "nt":
+            patch.setattr(NativeTree, "remove", locked_remove)
+        else:
+            patch.setattr(os, "unlink", unlink)
         run = service.run(plan, confirm=True)
     assert run.deleted_file_count == 3
     assert run.deleted_bytes == 13
@@ -1842,8 +1889,20 @@ def test_partial_tree_cleanup_never_counts_unverified_concurrent_change(
             _write_file(scratch / "unexpected.bin", b"new content")
         return result
 
+    original_remove = NativeTree.remove
+
+    def remove_and_add(
+        self: NativeTree, parts: tuple[str, ...], expected: os.stat_result, **kwargs: Any,
+    ) -> None:
+        original_remove(self, parts, expected, **kwargs)
+        if self.path.joinpath(*parts) == scratch / "payload.bin":
+            _write_file(scratch / "unexpected.bin", b"new content")
+
     with monkeypatch.context() as patch:
-        patch.setattr(Path, "unlink", unlink_and_add)
+        if os.name == "nt":
+            patch.setattr(NativeTree, "remove", remove_and_add)
+        else:
+            patch.setattr(Path, "unlink", unlink_and_add)
         run = service.run(plan, confirm=True)
     assert run.deleted_file_count == run.deleted_bytes == 0
     assert any(reason.startswith("PARTIAL_TREE_REMOVAL_UNVERIFIED:") for reason in run.skip_reasons)
@@ -2089,8 +2148,20 @@ def test_verified_tree_cleanup_never_absorbs_changed_descendants(
             _write_file(created, b"arrived after inventory")
         return result
 
+    original_remove = NativeTree.remove
+
+    def remove_and_change(
+        self: NativeTree, parts: tuple[str, ...], expected: os.stat_result, **kwargs: Any,
+    ) -> None:
+        original_remove(self, parts, expected, **kwargs)
+        if self.path.joinpath(*parts) == trigger:
+            _write_file(created, b"arrived after inventory")
+
     with monkeypatch.context() as patch:
-        patch.setattr(Path, "unlink", unlink_and_change)
+        if os.name == "nt":
+            patch.setattr(NativeTree, "remove", remove_and_change)
+        else:
+            patch.setattr(Path, "unlink", unlink_and_change)
         run = service.run(plan, confirm=True)
 
     assert created.read_bytes() == b"arrived after inventory"
@@ -2132,8 +2203,20 @@ def test_changed_nested_directory_preserves_its_own_payload_and_allows_sibling(
             _write_file(added, b"new")
         return result
 
+    original_remove = NativeTree.remove
+
+    def remove_and_add(
+        self: NativeTree, parts: tuple[str, ...], expected: os.stat_result, **kwargs: Any,
+    ) -> None:
+        original_remove(self, parts, expected, **kwargs)
+        if self.path.joinpath(*parts) == trigger:
+            _write_file(added, b"new")
+
     with monkeypatch.context() as patch:
-        patch.setattr(Path, "unlink", unlink_and_add)
+        if os.name == "nt":
+            patch.setattr(NativeTree, "remove", remove_and_add)
+        else:
+            patch.setattr(Path, "unlink", unlink_and_add)
         run = service.run(plan, confirm=True)
     assert changed.read_bytes() == b"original" and added.read_bytes() == b"new"
     assert not sibling.exists() and marker.exists()
@@ -2334,8 +2417,20 @@ def test_bounded_batch_preserves_authority_and_progress_when_selected_file_is_lo
             raise LockedFile("sharing violation")
         return original_unlink(self, *args, **kwargs)
 
+    original_remove = NativeTree.remove
+
+    def locked_remove(
+        self: NativeTree, parts: tuple[str, ...], expected: os.stat_result, **kwargs: Any,
+    ) -> None:
+        if self.path.joinpath(*parts) == locked:
+            raise LockedFile("sharing violation")
+        original_remove(self, parts, expected, **kwargs)
+
     with monkeypatch.context() as patch:
-        patch.setattr(Path, "unlink", unlink)
+        if os.name == "nt":
+            patch.setattr(NativeTree, "remove", locked_remove)
+        else:
+            patch.setattr(Path, "unlink", unlink)
         run = service.run(plan, confirm=True)
     assert run.deleted_file_count == 1 and run.deleted_bytes == 5
     assert run.deleted_directory_count == 0
@@ -2366,8 +2461,21 @@ def test_bounded_batch_does_not_absorb_new_entries_or_count_unselected_removals(
             _write_file(root / "new.bin", b"not part of plan")
         return result
 
+    original_remove = NativeTree.remove
+
+    def remove_and_add(
+        self: NativeTree, parts: tuple[str, ...], expected: os.stat_result, **kwargs: Any,
+    ) -> None:
+        original_remove(self, parts, expected, **kwargs)
+        if self.path.joinpath(*parts) == selected:
+            original_unlink(unselected)
+            _write_file(root / "new.bin", b"not part of plan")
+
     with monkeypatch.context() as patch:
-        patch.setattr(Path, "unlink", unlink)
+        if os.name == "nt":
+            patch.setattr(NativeTree, "remove", remove_and_add)
+        else:
+            patch.setattr(Path, "unlink", unlink)
         run = service.run(plan, confirm=True)
     assert run.deleted_file_count == run.deleted_bytes == 0
     assert any(reason.startswith("PARTIAL_TREE_REMOVAL_UNVERIFIED:") for reason in run.skip_reasons)

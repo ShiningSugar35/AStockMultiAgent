@@ -114,7 +114,7 @@ class FinancialSourceService:
         project_root: Path,
     ) -> None:
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
         self.parquet = parquet
         self.root = project_root.resolve()
         self.config: FinancialSourceConfig = load_financial_source_config(

@@ -169,7 +169,7 @@ def _seed_minimal_direct_run(state, object_store) -> str:
                 "positive_signals": [],
                 "negative_signals": [],
                 "invalidation_conditions": [],
-                "failure_modes": [],
+                "failure_modes": ["unhedgedfx"] if final_skill_id == "skill-ready" else [],
                 "confidence": 0.8,
                 "status": status,
                 "uncertainty_reason": uncertainty,
@@ -207,7 +207,7 @@ def _seed_minimal_direct_run(state, object_store) -> str:
                     "[]",
                     "[]",
                     "[]",
-                    "[]",
+                    json.dumps(skill_payload["failure_modes"]),
                     0.8,
                     1,
                     1,
@@ -292,6 +292,7 @@ def _review_batch(run_id: str) -> DirectKnowledgeSkillReviewBatch:
 def test_review_is_fail_closed_append_only_and_registry_is_immutable(
     state,
     object_store,
+    monkeypatch,
 ) -> None:
     run_id = _seed_minimal_direct_run(state, object_store)
     service = KnowledgeCompletionService(state, object_store)
@@ -353,11 +354,34 @@ def test_review_is_fail_closed_append_only_and_registry_is_immutable(
     assert ready.eligible_skill_count == 2
     query = KnowledgeSkillQuery(query="evidence", top_k=2)
     selection = provider.select(run_id, query)
-    cached = provider.select(run_id, query)
+    with monkeypatch.context() as clock:
+        ticks = iter((30.0, 30.125))
+        clock.setattr("astock.knowledge.provider.perf_counter", lambda: next(ticks))
+        cached = provider.select(run_id, query)
+    assert cached.latency_ms == 125
     assert selection.selected_count == 2
     assert selection.context_bytes <= query.max_context_bytes
     assert selection.estimated_tokens <= query.max_estimated_tokens
     assert cached.cache_hit is True
+    assert cached.result_hash == selection.result_hash
+    for budget, reason in (
+        ({"max_context_bytes": 1}, "CONTEXT_BYTE_BUDGET_EXHAUSTED"),
+        ({"max_estimated_tokens": 1}, "ESTIMATED_TOKEN_BUDGET_EXHAUSTED"),
+    ):
+        limited = provider.select(run_id, query.model_copy(update=budget))
+        assert (limited.candidate_count, limited.selected_count) == (2, 0)
+        assert limited.reason_code == reason
+    partial = provider.select(
+        run_id, query.model_copy(update={"max_context_bytes": selection.context_bytes - 1}),
+    )
+    assert (partial.candidate_count, partial.selected_count) == (2, 1)
+    assert partial.reason_code == "SELECTION_PARTIAL_BUDGET"
+    absent = provider.select(run_id, query.model_copy(update={"query": "𐐀𐐀 qzzzzq"}))
+    assert (absent.candidate_count, absent.selected_count) == (0, 0)
+    assert absent.reason_code == "NO_MATCHING_ADMITTED_SKILL"
+    legacy = provider.select(run_id, query.model_copy(update={"query": "unhedgedfx"}))
+    assert [skill.final_skill_id for skill in legacy.skills] == ["skill-ready"]
+    assert legacy.skills[0].method_limits == ["unhedgedfx"]
     assert service.audit(run_id)["status"] == "PASS"
 
     report = cast(dict[str, Any], service.report(run_id))

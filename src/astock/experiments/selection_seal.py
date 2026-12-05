@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 
 from astock.core.errors import StorageError
 from astock.core.hashing import canonical_json_bytes
+from astock.core.object_lifecycle import guard_object_references
 from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore, utc_now_text
 from astock.experiments.validation import (
@@ -136,6 +137,10 @@ class RegisteredSelectionSeal:
             separators=(",", ":"),
         )
         with self._state.transaction() as connection:
+            guard_object_references(
+                connection, required_hashes=[obj.sha256],
+                referenced_values=json.loads(input_hashes),
+            )
             # v1 retained only a hash of the dates. Its economic overlap cannot
             # be recovered by guessing from a renamed run/release. Historical
             # claims remain immutable until their actual dates are migrated.
@@ -292,6 +297,9 @@ class RegisteredExperimentRun:
         self, artifact_id: str, kind: str, object_hash: str, inputs: list[str],
     ) -> bool:
         with self.state.transaction() as connection:
+            guard_object_references(
+                connection, required_hashes=[object_hash], referenced_values=inputs, consume=False,
+            )
             present = connection.execute(
                 "SELECT 1 FROM artifact_registry WHERE artifact_id=?", (artifact_id,),
             ).fetchone()
@@ -311,6 +319,9 @@ class RegisteredExperimentRun:
                 "input_hashes_json,created_at) VALUES(?,?,?,?,?,?)",
                 (artifact_id, kind, _RECORD_VERSION, object_hash,
                  json.dumps(inputs, separators=(",", ":")), utc_now_text()),
+            )
+            guard_object_references(
+                connection, required_hashes=[object_hash], referenced_values=inputs,
             )
         return True
 

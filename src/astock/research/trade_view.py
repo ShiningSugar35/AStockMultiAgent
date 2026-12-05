@@ -24,7 +24,7 @@ class TradePlanViewService:
         reference: MarketReferenceService,
     ) -> None:
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
         self.reference = reference
         self.verifier = MarketReferencePaperVerifier(reference)
 

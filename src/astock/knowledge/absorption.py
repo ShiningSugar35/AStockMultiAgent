@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from astock.core.hashing import canonical_json_bytes, content_hash
+from astock.core.object_lifecycle import guard_object_references
 from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore
 from astock.knowledge.completion_repository import KnowledgeCompletionRepository
@@ -77,7 +78,7 @@ class KnowledgeMethodAbsorptionService:
 
     def __init__(self, state: StateStore, objects: ObjectStore) -> None:
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
         self.repository = KnowledgeSkillAuditRepository(state)
         self.provider = RepositoryKnowledgeSkillProvider(
             KnowledgeCompletionRepository(state), objects,
@@ -293,6 +294,12 @@ class KnowledgeMethodAbsorptionService:
         release_ref = self.objects.put_json(release.model_dump(mode="json"))
         now = release.created_at.isoformat()
         with self.state.transaction() as connection:
+            guard_object_references(
+                connection, required_hashes=[
+                    policy_hash, catalog_hash, run_ref.sha256, release_ref.sha256,
+                    *[str(row["skill_object_hash"]) for row in rows],
+                ],
+            )
             for row in rows:
                 _register_artifact(
                     connection, artifact_id=str(row["skill_artifact_id"]),

@@ -7,6 +7,7 @@ from typing import Any, NamedTuple
 from uuid import NAMESPACE_URL, uuid5
 
 from astock.core.errors import StorageError
+from astock.core.object_lifecycle import publication_scope
 from astock.investor_orchestration.capabilities import (
     CapabilityDependencyContext,
     CapabilityExecutionResult,
@@ -87,6 +88,7 @@ class InvestorOrchestrationService:
 
         FullResearchRecommendationService(self.store).request_contract(request)
 
+    @publication_scope()
     def freeze_current_request(
         self, request: InvestorRequestEnvelope, *, artifact_ids: tuple[str, ...]
     ) -> InvestorRequestEnvelope:
@@ -117,6 +119,7 @@ class InvestorOrchestrationService:
         """Registered execution at the request's existing, unmodified evidence cutoff."""
         return self.execute_registered_inputs(request, artifacts)
 
+    @publication_scope()
     def execute_current_registered(
         self,
         request: InvestorRequestEnvelope,
@@ -150,8 +153,8 @@ class InvestorOrchestrationService:
         from astock.core.object_store import ObjectStore
         from astock.core.state import StateStore
 
-        objects = ObjectStore(self.store.path.parent / "objects" / "sha256")
         state = StateStore(self.store.path)
+        objects = ObjectStore(self.store.path.parent / "objects" / "sha256", state=state)
         identity = f"InvestorRequestEnvelope:{content_hash(request.request_id)}"
         existing = state.artifact_record(identity)
         if existing is not None:
@@ -165,15 +168,39 @@ class InvestorOrchestrationService:
             if persisted != request:
                 raise ValueError("request identity is already bound to different content")
             return
+        input_hashes = []
+        if request.supersedes_request_id is not None:
+            prior_record = state.artifact_record(
+                f"InvestorRequestEnvelope:{content_hash(request.supersedes_request_id)}"
+            )
+            if (
+                prior_record is None or prior_record["type"] != "InvestorRequestEnvelope"
+                or prior_record["object_hash"] != request.supersedes_request_hash
+            ):
+                raise ValueError(
+                    "correction does not reference the original registered request bytes"
+                )
+            prior = InvestorRequestEnvelope.model_validate_json(
+                objects.get_bytes(prior_record["object_hash"])
+            )
+            if (
+                prior.request_id != request.supersedes_request_id
+                or not prior.conversation_id or prior.conversation_id != request.conversation_id
+                or prior.account_id != request.account_id
+                or prior.question_time > request.question_time
+            ):
+                raise ValueError("correction must belong to the original conversation and account")
+            input_hashes.append(prior_record["object_hash"])
         reference = objects.put_json(request.model_dump(mode="json"))
         state.register_artifact(
             artifact_id=identity,
             artifact_type="InvestorRequestEnvelope",
             schema_version="investor-request-envelope-v1",
             object_hash=reference.sha256,
-            input_hashes=[],
+            input_hashes=input_hashes,
         )
 
+    @publication_scope()
     def execute_registered_inputs(
         self,
         request: InvestorRequestEnvelope,
@@ -452,6 +479,7 @@ class InvestorOrchestrationService:
             if not expected or references[key] != expected:
                 raise ValueError(f"{key} inputs differ from the sealed research dependency")
 
+    @publication_scope()
     def prepare(
         self,
         request: InvestorRequestEnvelope,
@@ -478,6 +506,7 @@ class InvestorOrchestrationService:
         )
         return preflight, plan
 
+    @publication_scope()
     def execute(
         self,
         request: InvestorRequestEnvelope,
@@ -571,6 +600,7 @@ class InvestorOrchestrationService:
             recommendation_fulfillment=fulfillment,
         )
 
+    @publication_scope()
     def answer(
         self,
         request: InvestorRequestEnvelope,
@@ -605,6 +635,7 @@ class InvestorOrchestrationService:
             coverage_receipt_id=coverage_receipt_id,
         )
 
+    @publication_scope()
     def publish_verified(
         self, *, coverage_receipt_id: str, diagnostics: dict[str, Any] | None = None
     ) -> InvestorAnswer:

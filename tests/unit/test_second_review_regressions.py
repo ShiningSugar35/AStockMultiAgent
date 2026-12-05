@@ -16,7 +16,7 @@ from astock.research.outcome_feedback import summarize_feedback
 from astock.research.session_brief import build_session_brief
 from astock.schemas.market import Market
 from astock.technical import TechnicalAnalysisService
-from tests.integration.test_research_quality_cli import app_for
+from tests.integration.test_research_quality_cli import app_for, register_model
 from tests.unit.test_debate_evaluation import inputs
 from tests.unit.test_outcome_feedback import run
 from tests.unit.test_session_brief import setup
@@ -141,42 +141,34 @@ def test_same_closed_market_facts_with_new_calculation_time_are_one_semantic_bri
 def test_registered_debate_rejects_evidence_not_bound_to_both_roles(tmp_path) -> None:
     policy, bull, bear, source, proposal = inputs()
     app, state, objects = app_for(tmp_path)
-    expected_sha = {}
+    evidence_hash = register_model(state, objects, "evidence", source)
+    register_model(state, objects, "bull", bull)
+    register_model(state, objects, "bear", bear)
 
-    for artifact_id, model in (
-        ("bull", bull),
-        ("bear", bear),
-        ("evidence", source),
-    ):
-        ref = objects.put_json(model.model_dump(mode="json"))
-        expected_sha[artifact_id] = ref.sha256
-        state.rows[artifact_id] = {
-            "type": type(model).__name__,
-            "schema_version": model.schema_version,
-            "object_hash": ref.sha256,
-            "input_hashes": (),
-        }
-
-    request = json.dumps(
-        {
-            "bull_artifact_id": "bull",
-            "bear_artifact_id": "bear",
-            "evidence_artifact_id": "evidence",
-            "proposal": proposal.model_dump(mode="json"),
-        },
-        ensure_ascii=False,
-    )
-    missing = CliRunner().invoke(app, ["research-debate-evaluate", request])
+    request = {
+        "bull_artifact_id": "bull",
+        "bear_artifact_id": "bear",
+        "evidence_artifact_id": "evidence",
+        "proposal": proposal.model_dump(mode="json"),
+    }
+    missing = CliRunner().invoke(app, ["research-debate-evaluate", json.dumps(request)])
     assert missing.exit_code == 2
     assert json.loads(missing.stdout)["code"] == "RESEARCH_EVIDENCE_LINEAGE_MISMATCH"
 
-    state.rows["bull"]["input_hashes"] = (expected_sha["evidence"],)
-    state.rows["bear"]["input_hashes"] = (expected_sha["evidence"],)
-    valid = CliRunner().invoke(app, ["research-debate-evaluate", request])
+    register_model(state, objects, "bound-bull", bull, input_hashes=(evidence_hash,))
+    register_model(state, objects, "bound-bear", bear, input_hashes=(evidence_hash,))
+    request.update(bull_artifact_id="bound-bull", bear_artifact_id="bound-bear")
+    valid = CliRunner().invoke(app, ["research-debate-evaluate", json.dumps(request)])
     assert valid.exit_code == 0, valid.stdout
     assert json.loads(valid.stdout)["result"]["status"] == "DISPUTED"
 
-    state.rows["bear"]["input_hashes"] = ("f" * 64,)
-    foreign = CliRunner().invoke(app, ["research-debate-evaluate", request])
+    foreign_ref = objects.put_json({"source": "different frozen evidence"})
+    state.register_artifact(
+        artifact_id="foreign-source", artifact_type="RecordedSource", schema_version="v1",
+        object_hash=foreign_ref.sha256, input_hashes=[],
+    )
+    register_model(state, objects, "foreign-bear", bear, input_hashes=(foreign_ref.sha256,))
+    request["bear_artifact_id"] = "foreign-bear"
+    foreign = CliRunner().invoke(app, ["research-debate-evaluate", json.dumps(request)])
     assert foreign.exit_code == 2
     assert json.loads(foreign.stdout)["code"] == "RESEARCH_EVIDENCE_LINEAGE_MISMATCH"

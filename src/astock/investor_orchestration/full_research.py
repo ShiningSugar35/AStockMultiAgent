@@ -90,7 +90,8 @@ from astock.schemas.research_production import CatalystRecordRequest
 from astock.schemas.research_seeds import ResearchSeed, ResearchSeedReport
 
 if TYPE_CHECKING:
-    from astock.portfolio.selection import SelectionAsset, SelectionCandidate
+    from astock.portfolio.regime_budget import ShadowRiskBudget
+    from astock.portfolio.selection import SelectionAsset, SelectionCandidate, SelectionResult
 
 _POLICY_PATH = Path("configs/full_research_recommendation.yaml")
 
@@ -317,10 +318,12 @@ class FullResearchRecommendationService:
         self.objects = (
             objects
             if objects is not None
-            else ObjectStore(store.path.parent / "objects" / "sha256")
+            else ObjectStore(store.path.parent / "objects" / "sha256", state=self.state)
             if store is not None
             else None
         )
+        if self.objects is not None and self.state is not None:
+            self.objects.bind_state(self.state)
 
     def register_component(
         self,
@@ -820,6 +823,48 @@ class FullResearchRecommendationService:
             affordable = minimum * price * (1 + slippage_rate) + fee <= cap
             known[seed.seed_id] = known.get(seed.seed_id, True) and affordable
         return known
+
+    def build_shadow_portfolio(
+        self, receipt: RecommendationResearchReceipt, budget: ShadowRiskBudget,
+    ) -> SelectionResult:
+        """Reprice the registered research basket without publishing or changing a holding."""
+        from astock.portfolio.selection import select_full_investment
+
+        if (budget.current_risk_notional or budget.account_id is not None
+                or budget.available_cash != budget.frozen_nav
+                or budget.decision_input_id not in {None, receipt.receipt_id}):
+            raise ValueError("shadow selection requires a fully funded flat start")
+        self._verify_receipt_identity(receipt)
+        audit = receipt.portfolio.allocation_audit
+        if not audit or budget.frozen_nav != receipt.portfolio.capital:
+            raise ValueError("shadow selection requires a frozen same-NAV research allocation")
+        assets = self._verify_full_investment_allocation(receipt)
+        candidates = {item.instrument_id: item for item in receipt.candidate_rankings}
+        factor = Decimal(str(audit["max_factor"]))
+        correlation = Decimal(str(audit["max_corr"]))
+        require_data = bool(audit["require_factor_data"])
+        pairs = {key: Decimal(str(value)) for key, value in audit["pairwise_correlations"].items()}
+
+        def feasible(weights: Mapping[str, Decimal]) -> bool:
+            return self._selection_feasible(weights, candidates, factor, correlation,
+                                            require_data, pairs)
+
+        result = select_full_investment(
+            assets, capital=receipt.portfolio.capital, shadow_budget=budget,
+            max_count=int(audit["max_count"]), min_count=int(audit["min_count"]),
+            max_total=Decimal(str(audit["max_total"])),
+            max_single=Decimal(str(audit["max_single"])),
+            max_industry=Decimal(str(audit["max_industry"])),
+            fee_rate=Decimal(str(audit["cost_rate"])),
+            slippage_rate=Decimal(str(audit["slippage_rate"])),
+            epsilon_d=Decimal(str(audit["absolute_distance_tolerance"])),
+            feasible=feasible if factor < 1 or correlation < 1 or require_data else None,
+            subset_budget=int(audit["subset_budget"]),
+            quantity_budget=int(audit["quantity_budget"]),
+            time_limit=float(audit["time_limit_seconds"]),
+        )
+        result.audit["research_receipt_id"] = receipt.receipt_id
+        return result
 
     def build_portfolio(
         self,
@@ -1976,13 +2021,80 @@ class FullResearchRecommendationService:
                 raise ValueError("portfolio replay violates lot rounding")
         self._verify_full_investment_allocation(receipt, require_current=require_current)
 
-    def _register_thesis_monitors(self, receipt: RecommendationResearchReceipt) -> None:
-        requests = [
-            (narrative.instrument_id, condition)
+    @staticmethod
+    def _thesis_issues(receipt: RecommendationResearchReceipt) -> dict[str, list[str]]:
+        issues_by_instrument = {
+            narrative.instrument_id: list(
+                (*narrative.primary_risks, *narrative.thesis_invalidation_conditions)
+            )
             for narrative in receipt.candidate_narratives
-            for condition in narrative.thesis_catalysts
-        ]
-        if not requests or self.state is None or self.objects is None:
+        }
+        for review in (*receipt.financial_quality, *receipt.governance):
+            if review.instrument_id in issues_by_instrument:
+                issues_by_instrument[review.instrument_id].extend(review.red_flags)
+                issues_by_instrument[review.instrument_id].extend(review.critical_veto_reasons)
+        for challenge in receipt.challengers:
+            if challenge.instrument_id in issues_by_instrument:
+                issues_by_instrument[challenge.instrument_id].extend((
+                    *challenge.overlooked_bad_news, *challenge.thesis_invalidation_conditions,
+                    challenge.valuation_fully_priced_risk,
+                ))
+        for narrative in receipt.candidate_narratives:
+            known = set(issues_by_instrument[narrative.instrument_id])
+            refs = {ref for rule in narrative.thesis_catalysts for ref in rule.issue_refs}
+            reasons = narrative.monitor_not_applicable_reasons
+            if refs - known or set(reasons) - known or any(not v.strip() for v in reasons.values()):
+                raise ValueError("monitor disposition needs an original issue and nonblank reason")
+            if refs & reasons.keys():
+                raise ValueError("mapped monitor issue cannot also be marked not applicable")
+        return issues_by_instrument
+
+    @staticmethod
+    def _issue_coverage(
+        receipt: RecommendationResearchReceipt, issues_by_instrument: dict[str, list[str]],
+        records: dict[tuple[str, str], list[str]],
+    ) -> list[dict[str, Any]]:
+        coverage = []
+        for narrative in receipt.candidate_narratives:
+            issues = dict.fromkeys(issues_by_instrument[narrative.instrument_id])
+            reasons = narrative.monitor_not_applicable_reasons
+            for issue in issues:
+                ids = sorted(records.get((narrative.instrument_id, issue), []))
+                coverage.append({
+                    "instrument_id": narrative.instrument_id, "issue": issue, "catalyst_ids": ids,
+                    "status": ("MONITORED" if ids else
+                               "NOT_APPLICABLE" if issue in reasons else "NEEDS_REVIEW"),
+                    "reason": reasons.get(issue),
+                })
+        return coverage
+
+    def monitor_coverage(self, receipt_id: str) -> dict[str, Any]:
+        """Replay original risk dispositions against active registrations."""
+        from contextlib import closing
+
+        from astock.research.catalyst_observations import catalyst_request_hash
+
+        receipt, _ = self.load_and_replay(receipt_id)
+        assert self.state is not None
+        records: dict[tuple[str, str], list[str]] = {}
+        with closing(self.state.connect()) as connection:
+            for narrative in receipt.candidate_narratives:
+                for condition in narrative.thesis_catalysts:
+                    digest = catalyst_request_hash(condition)
+                    catalyst_id = f"catalyst:{digest}"
+                    active = connection.execute(
+                        "SELECT 1 FROM catalyst_registry_index WHERE catalyst_id=? "
+                        "AND status NOT IN ('CLOSED','INVALIDATED')", (catalyst_id,),
+                    ).fetchone()
+                    if active:
+                        for issue in condition.issue_refs:
+                            key = (narrative.instrument_id, issue)
+                            records.setdefault(key, []).append(catalyst_id)
+        issues = self._issue_coverage(receipt, self._thesis_issues(receipt), records)
+        return {"receipt_id": receipt_id, "issues": issues}
+
+    def _register_thesis_monitors(self, receipt: RecommendationResearchReceipt) -> None:
+        if self.state is None or self.objects is None or not receipt.candidate_narratives:
             return
         from astock.monitoring.repository import ContinuousMonitorRepository
         from astock.research.config import load_research_skill_registry
@@ -1992,24 +2104,52 @@ class FullResearchRecommendationService:
             MonitorTargetReason,
         )
 
-        production = ResearchProductionService(
-            self.state, self.objects,
-            load_research_skill_registry(self.project_root / "configs/research_skills.yaml"),
+        lineage: set[str] = set()
+        records: dict[tuple[str, str], list[str]] = {}
+        issues_by_instrument = self._thesis_issues(receipt)
+        requests = [
+            (narrative.instrument_id, condition)
+            for narrative in receipt.candidate_narratives
+            for condition in narrative.thesis_catalysts
+        ]
+        if requests:
+            production = ResearchProductionService(
+                self.state, self.objects,
+                load_research_skill_registry(self.project_root / "configs/research_skills.yaml"),
+            )
+            repository = ContinuousMonitorRepository(self.state, self.objects)
+            markets = self._receipt_markets(receipt, [instrument for instrument, _ in requests])
+            enrollments = []
+            for instrument, condition in requests:
+                company_id = normalized_instrument(instrument).split(":")[-1]
+                self._verify_thesis_condition_sources(receipt, company_id, condition)
+                if condition.position_scope and (
+                    condition.position_scope.market != markets[instrument]
+                ):
+                    raise ValueError("position-scoped monitor market differs from its instrument")
+                enrollments.append((instrument, condition, MonitorTargetEnrollRequest(
+                    symbol=company_id, company_id=company_id, market=markets[instrument],
+                    display_name=company_id, reason=MonitorTargetReason.CATALYST,
+                    created_at=receipt.as_of,
+                )))
+            for instrument, condition, enrollment in enrollments:
+                record = production.register_catalyst(condition)
+                repository.enroll(enrollment)
+                stored = self.state.artifact_record(record.catalyst_id)
+                assert stored is not None
+                lineage.add(str(stored["object_hash"]))
+                for issue in condition.issue_refs:
+                    records.setdefault((instrument, issue), []).append(record.catalyst_id)
+        coverage = self._issue_coverage(receipt, issues_by_instrument, records)
+        parent = self.state.artifact_record(receipt.receipt_id)
+        assert parent is not None
+        coverage_ref = self.objects.put_json({"receipt_id": receipt.receipt_id, "issues": coverage})
+        self.state.register_artifact(
+            artifact_id="ThesisMonitorCoverage:" + receipt.receipt_hash,
+            artifact_type="ThesisMonitorCoverage", schema_version="thesis-monitor-coverage-v1",
+            object_hash=coverage_ref.sha256,
+            input_hashes=sorted(lineage | {str(parent["object_hash"])}),
         )
-        repository = ContinuousMonitorRepository(self.state, self.objects)
-        markets = self._receipt_markets(receipt, [instrument for instrument, _ in requests])
-        enrollments = []
-        for instrument, condition in requests:
-            company_id = normalized_instrument(instrument).split(":")[-1]
-            self._verify_thesis_condition_sources(receipt, company_id, condition)
-            enrollments.append((condition, MonitorTargetEnrollRequest(
-                symbol=company_id, company_id=company_id, market=markets[instrument],
-                display_name=company_id, reason=MonitorTargetReason.CATALYST,
-                created_at=receipt.as_of,
-            )))
-        for condition, enrollment in enrollments:
-            production.register_catalyst(condition)
-            repository.enroll(enrollment)
 
     def _verify_thesis_condition_sources(
         self, receipt: RecommendationResearchReceipt, company_id: str,
@@ -2481,7 +2621,7 @@ class FullResearchRecommendationService:
                 raise ValueError("empty portfolio conflicts with selected allocation")
             if assets and receipt.publication.formal_recommendation_allowed:
                 raise ValueError("unresolved allocation search cannot publish a completed basket")
-            return ()
+            return tuple(assets)
         capital = receipt.portfolio.capital
         if Decimal(str(audit["capital"])) != capital:
             raise ValueError("selection audit capital differs from the request")

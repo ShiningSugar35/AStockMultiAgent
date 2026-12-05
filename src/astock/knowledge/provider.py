@@ -818,7 +818,8 @@ class RepositoryKnowledgeSkillProvider:
         )
         cached = self._cache.get(cache_key)
         if cached is not None:
-            return cached.model_copy(update={"cache_hit": True, "latency_ms": 0})
+            elapsed_ms = int((perf_counter() - started) * 1000)
+            return cached.model_copy(update={"cache_hit": True, "latency_ms": elapsed_ms})
         if provider_status.status is not KnowledgeProviderReadiness.READY:
             return self._blocked_selection(
                 query=query,
@@ -830,7 +831,7 @@ class RepositoryKnowledgeSkillProvider:
 
         requested_modules = set(query.modules)
         query_terms = _terms(query.query)
-        filtered: list[tuple[dict[str, object], set[str]]] = []
+        scored: list[tuple[int, str, dict[str, object]]] = []
         for raw_row in self._eligible_rows(run_id, provider_status):
             row = dict(raw_row)
             skill_hash = str(row["skill_object_hash"])
@@ -1002,18 +1003,20 @@ class RepositoryKnowledgeSkillProvider:
                     str(row["core_principle"]),
                 )
             )
-            filtered.append((row, _terms(searchable)))
-
-        scored: list[tuple[int, str, dict[str, object]]] = []
-        for row, _skill_terms in filtered:
-            searchable = " ".join(
-                (
-                    str(row["skill_name"]),
-                    str(row["decision_question"]),
-                    str(row["core_principle"]),
-                )
-            )
             score = _search_score(query.query, searchable)
+            # Conditions are retrieval cues. Keep their polarity in the returned summary,
+            # and cap their contribution so repeating one cue cannot boost a method.
+            limits = skill_payload.get("method_limits", skill_payload.get("failure_modes", []))
+            for conditions in (
+                skill_payload.get("applicable_conditions", []),
+                skill_payload.get("invalidation_conditions", []),
+                limits,
+            ):
+                if not isinstance(conditions, list):
+                    continue
+                for condition in conditions[:8]:
+                    if isinstance(condition, str):
+                        score = max(score, _search_score(query.query, condition[:256]) // 2)
             if query_terms and score == 0:
                 continue
             scored.append((score, str(row["final_skill_id"]), row))
@@ -1022,6 +1025,7 @@ class RepositoryKnowledgeSkillProvider:
 
         selected: list[KnowledgeSkillSummary] = []
         context_bytes = 0
+        byte_limited = token_limited = False
         for _, _, row in scored:
             if len(selected) >= query.top_k:
                 break
@@ -1046,14 +1050,25 @@ class RepositoryKnowledgeSkillProvider:
             )
             encoded = canonical_json_bytes(summary.model_dump(mode="json"))
             new_bytes = context_bytes + len(encoded)
-            if new_bytes > query.max_context_bytes:
-                continue
-            if _estimated_tokens(new_bytes) > query.max_estimated_tokens:
+            exceeds_bytes = new_bytes > query.max_context_bytes
+            exceeds_tokens = _estimated_tokens(new_bytes) > query.max_estimated_tokens
+            if exceeds_bytes or exceeds_tokens:
+                byte_limited |= exceeds_bytes
+                token_limited |= exceeds_tokens
                 continue
             selected.append(summary)
             context_bytes = new_bytes
 
         reason_code = "SELECTION_READY" if selected else "NO_MATCHING_ADMITTED_SKILL"
+        if (byte_limited or token_limited) and len(selected) < query.top_k:
+            if selected:
+                reason_code = "SELECTION_PARTIAL_BUDGET"
+            elif byte_limited and token_limited:
+                reason_code = "CONTEXT_BYTE_AND_ESTIMATED_TOKEN_BUDGET_EXHAUSTED"
+            elif byte_limited:
+                reason_code = "CONTEXT_BYTE_BUDGET_EXHAUSTED"
+            else:
+                reason_code = "ESTIMATED_TOKEN_BUDGET_EXHAUSTED"
         result_seed = {
             "cache_key": cache_key,
             "candidate_count": candidate_count,

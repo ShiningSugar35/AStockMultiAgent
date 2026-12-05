@@ -44,7 +44,7 @@ def _services(*, read_only: bool = False) -> tuple[ProjectPaths, StateStore, Obj
     state = StateStore(paths.state_db, paths.root / "migrations", read_only=read_only)
     if not read_only:
         state.migrate()
-    return paths, state, ObjectStore(paths.objects)
+    return paths, state, ObjectStore(paths.objects, state=state)
 
 
 def _emit(value: Any) -> None:

@@ -270,10 +270,11 @@ def main(argv: list[str] | None = None) -> int:
                 or not objects_dir.is_dir()
             ):
                 raise ValueError("execution stores must already exist inside the project")
+            state = StateStore(database)
             result = run_document(
                 load_plan(args.request, args.policy),
-                StateStore(database),
-                ObjectStore(objects_dir),
+                state,
+                ObjectStore(objects_dir, state=state),
                 args.market_release, recover_recorded=args.recover_recorded,
                 abandon_before_evaluation=args.abandon_before_evaluation,
             )

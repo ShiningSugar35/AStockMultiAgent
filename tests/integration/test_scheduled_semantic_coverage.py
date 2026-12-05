@@ -1388,15 +1388,18 @@ def _seed_notification_account(decisions, account, at, quantities):
     repo = ExternalAccountRepository(decisions.state, decisions.objects)
     repo.create_account(account_id=account, display_name=account, created_at=at)
     common = dict(account_id=account, occurred_at=at, available_to_system_at=at, created_at=at)
+    recorded_fee = Decimal("5")
     repo.append_drafts([
         ExternalAccountEventDraft(
             **common, event_type=ExternalAccountEventType.CASH_DEPOSIT, sequence_no=0,
-            amount_cny=Decimal("200000"), idempotency_key=f"{account}:deposit",
+            amount_cny=Decimal("200000") + recorded_fee * len(quantities),
+            idempotency_key=f"{account}:deposit",
         ),
         *(ExternalAccountEventDraft(
             **common, event_type=ExternalAccountEventType.TRADE, sequence_no=sequence,
             market=Market.XSHG, symbol=symbol, side="BUY", quantity=quantity,
-            price_cny=Decimal("10"), idempotency_key=f"{account}:buy:{symbol}",
+            price_cny=Decimal("10"), trade_fee_cny=recorded_fee,
+            idempotency_key=f"{account}:buy:{symbol}",
         ) for sequence, (symbol, quantity) in enumerate(quantities.items(), start=1)),
     ])
 
@@ -1431,8 +1434,10 @@ def test_notification_uses_transition_share_delta_and_rejects_t1(tmp_path, monke
                 else canonical_lane(lane, *args, **kwargs)
             ),
         )
-        monkeypatch.setattr("astock.investor_orchestration.scheduled.CanonicalStateProjectionReader",
-                            lambda _: reader)
+        monkeypatch.setattr(
+            "astock.investor_orchestration.scheduled.CanonicalStateProjectionReader",
+            lambda _: reader,
+        )
         domain = ScheduledDomain.PAPER_HOLDING
     else:
         # Use the real SQLite economic ledger, per-account cash and reader in the transition itself.

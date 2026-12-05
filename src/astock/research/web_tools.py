@@ -15,6 +15,11 @@ import yaml
 from pydantic import HttpUrl
 
 from astock.core.hashing import canonical_json_bytes, content_hash
+from astock.core.object_lifecycle import (
+    ObjectLifecycle,
+    PublicationOwner,
+    use_publication_owner,
+)
 from astock.core.object_store import ObjectStore
 from astock.core.source_router import SourceAccessRouter
 from astock.core.state import StateStore
@@ -78,7 +83,7 @@ class WebToolExecutionService:
         client: DeepSeekSearchFetchClient | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
-        self.root, self.state, self.objects = root, state, objects
+        self.root, self.state, self.objects = root, state, objects.bind_state(state)
         self.policy = policy or load_web_tool_policy(root)
         self.client = client or DeepSeekSearchFetchClient(root, self.policy)
         self.clock = clock or (lambda: datetime.now(UTC))
@@ -1306,12 +1311,13 @@ def _web_worker_stores(
     root = Path(project_root).resolve()
     if any(not Path(value).resolve().is_relative_to(root) for value in (database, object_root)):
         raise ValueError("Web worker stores must remain inside the owning project")
-    return root, StateStore(Path(database), root / "migrations"), ObjectStore(Path(object_root))
+    state = StateStore(Path(database), root / "migrations")
+    return root, state, ObjectStore(Path(object_root), state=state)
 
 
 def _run_official_original(
     project_root: str, database: str, object_root: str, selection_json: str,
-    continuation_id: str, allow_network: bool,
+    continuation_id: str, allow_network: bool, publication_owner: dict[str, Any] | None,
 ) -> str:
     """Fixed child target: freeze a result; only the parent may advance research."""
     root, state, objects = _web_worker_stores(project_root, database, object_root)
@@ -1335,14 +1341,15 @@ def _run_official_original(
                 failure_code=f"OFFICIAL_ORIGINAL_{type(exc).__name__.upper()}",
                 created_at=datetime.now(UTC),
             )
-    ref = objects.put_json(resolution.model_dump(mode="json"))
+    with use_publication_owner(publication_owner):
+        ref = objects.put_json(resolution.model_dump(mode="json"))
     return "CurrentResearchAutomaticResolution:" + ref.sha256
 
 
 def _original_worker(
     paths: ProjectPaths, state: StateStore, objects: ObjectStore,
     record: CurrentResearchContinuation, selection: WebOfficialDocumentSelection,
-    *, allow_network: bool,
+    *, allow_network: bool, publication_owner: PublicationOwner | None,
 ) -> KillableResearchWorker:
     from astock.research.process_worker import KillableResearchWorker
 
@@ -1354,7 +1361,8 @@ def _original_worker(
     return KillableResearchWorker(
         _run_official_original,
         (str(paths.root), str(state.path), str(objects.root), selection.model_dump_json(),
-         record.continuation_id, allow_network),
+         record.continuation_id, allow_network,
+         publication_owner.to_wire() if publication_owner is not None else None),
         deadline_at=deadline, project_root=paths.root,
         scratch_root=paths.root / "runtime" / "workers",
     )
@@ -1363,8 +1371,11 @@ def _original_worker(
 class _OfficialOriginalHandler:
     def __init__(
         self, worker: KillableResearchWorker, task: CurrentResearchExternalTask,
+        lifecycle: ObjectLifecycle, owner: PublicationOwner | None,
     ) -> None:
         self.worker, self.task = worker, task
+        self.lifecycle, self.owner = lifecycle, owner
+        self.delivered = False
 
     def __call__(self, task: ResearchSchedulerTask) -> str:
         expected_dispatch = f"{task.task_id}:gen:{task.generation}"
@@ -1374,10 +1385,23 @@ class _OfficialOriginalHandler:
             or expected_dispatch != self.task.dispatch_id
         ):
             raise ValueError("Original worker belongs to another scheduler generation")
-        return self.worker(task)
+        try:
+            identifier = self.worker(task)
+            prefix = "CurrentResearchAutomaticResolution:"
+            if not self.worker.cleanup_confirmed or not identifier.startswith(prefix):
+                raise ValueError("Original worker returned an unowned handoff")
+            if not self.lifecycle.adopt_handoff(self.owner, identifier.removeprefix(prefix)):
+                raise RuntimeError("Original worker producer identity is not terminal")
+            self.delivered = True
+            return identifier
+        finally:
+            if not self.delivered and self.worker.cleanup_confirmed:
+                self.lifecycle.abandon_publication_session(self.owner)
 
     def cancel(self) -> None:
         self.worker.cancel()
+        if not self.delivered and self.worker.cleanup_confirmed:
+            self.lifecycle.abandon_publication_session(self.owner)
 
 
 def build_official_resolution_handlers(
@@ -1402,11 +1426,13 @@ def build_official_resolution_handlers(
             raise ValueError("Original wave requires an unresolved task")
         if task.last_failure_code == "EXTERNAL_COMPLETION_UNKNOWN":
             raise ValueError("Unknown original completion cannot be redispatched")
+        lifecycle = ObjectLifecycle(state, objects.root)
+        owner = lifecycle.new_publication_session()
         handlers[task.task_id] = _OfficialOriginalHandler(
             _original_worker(
                 paths, state, objects, record, selection,
-                allow_network=not web.has_frozen_original(selection),
-            ), task,
+                allow_network=not web.has_frozen_original(selection), publication_owner=owner,
+            ), task, lifecycle, owner,
         )
     return handlers
 
@@ -1424,6 +1450,7 @@ def _read_frozen_resolution(
 
 def _run_web_dispatch(
     project_root: str, database: str, object_root: str, request_json: str, host_json: str,
+    publication_owner: dict[str, Any] | None,
 ) -> str:
     root, state, objects = _web_worker_stores(project_root, database, object_root)
     web = WebToolExecutionService(root, state, objects)
@@ -1434,7 +1461,8 @@ def _run_web_dispatch(
         raise ValueError("Owned Web dispatch requires a continuation")
     with _transport_budget(state, root, context[0]).bind():
         view = web.run(request, host)
-    return "WebToolDispatch:" + objects.put_json(view).sha256
+    with use_publication_owner(publication_owner):
+        return "WebToolDispatch:" + objects.put_json(view).sha256
 
 
 def _needs_owned_dispatch(
@@ -1471,26 +1499,70 @@ def execute_continuation_web_request(
     deadline = min(
         record.deadline_at, datetime.now(UTC) + timedelta(seconds=web.policy.timeout_seconds),
     )
+    lifecycle = ObjectLifecycle(web.state, web.objects.root)
+    owner = lifecycle.new_publication_session()
     worker = KillableResearchWorker(
         _run_web_dispatch,
         (str(paths.root), str(web.state.path), str(web.objects.root),
-         request.model_dump_json(), host.model_dump_json()),
+         request.model_dump_json(), host.model_dump_json(),
+         owner.to_wire() if owner is not None else None),
         deadline_at=deadline, project_root=paths.root,
         scratch_root=paths.root / "runtime" / "workers",
     )
     try:
         identifier = worker()
     except (RuntimeError, TimeoutError):
+        if worker.cleanup_confirmed:
+            lifecycle.abandon_publication_session(owner)
         cursor = web.repository.get(operation_id(request))
         return (
             web._view(web._recover(cursor)) if cursor is not None else
             {"operation_id": operation_id(request), "status": "NOT_DISPATCHED",
              "reason_code": "OWNED_WEB_WORKER_STOPPED"}
         )
-    prefix = "WebToolDispatch:"
-    if not identifier.startswith(prefix) or not web.objects.verify(identifier.removeprefix(prefix)):
-        raise ValueError("Web worker returned an invalid frozen dispatch")
-    return json.loads(web.objects.get_bytes(identifier.removeprefix(prefix)))
+    decoded = False
+    try:
+        prefix = "WebToolDispatch:"
+        if (
+            not identifier.startswith(prefix)
+            or not web.objects.verify(identifier.removeprefix(prefix))
+        ):
+            raise ValueError("Web worker returned an invalid frozen dispatch")
+        result_hash = identifier.removeprefix(prefix)
+        view = json.loads(web.objects.get_bytes(result_hash))
+        if not lifecycle.release_handoff(owner, result_hash):
+            lifecycle.abandon_publication_session(owner)
+        decoded = True
+        return view
+
+    finally:
+        if not decoded and worker.cleanup_confirmed:
+            lifecycle.abandon_publication_session(owner)
+
+
+def _read_local_original(
+    paths: ProjectPaths, web: WebToolExecutionService,
+    record: CurrentResearchContinuation, selection: WebOfficialDocumentSelection,
+    *, allow_network: bool,
+) -> CurrentResearchAutomaticResolution:
+    lifecycle = ObjectLifecycle(web.state, web.objects.root)
+    owner = lifecycle.new_publication_session()
+    worker = _original_worker(
+        paths, web.state, web.objects, record, selection,
+        allow_network=allow_network, publication_owner=owner,
+    )
+    released = False
+    try:
+        identifier = worker()
+        if not worker.cleanup_confirmed:
+            raise RuntimeError("Original recovery worker ownership is not terminal")
+        resolution = _read_frozen_resolution(web.objects, identifier)
+        digest = identifier.removeprefix("CurrentResearchAutomaticResolution:")
+        released = lifecycle.release_handoff(owner, digest)
+        return resolution
+    finally:
+        if not released and worker.cleanup_confirmed:
+            lifecycle.abandon_publication_session(owner)
 
 
 def _resolve_web_original_batch(
@@ -1529,10 +1601,9 @@ def _resolve_web_original_batch(
         )
         if local_recovery or (task.dispatch_id is None and available):
             try:
-                identifier = _original_worker(
-                    paths, web.state, web.objects, record, selection, allow_network=not frozen,
-                )()
-                resolution = _read_frozen_resolution(web.objects, identifier)
+                resolution = _read_local_original(
+                    paths, web, record, selection, allow_network=not frozen,
+                )
             except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
                 views.append({
                     "operation_id": selection.operation_id, "task_id": task.task_id,

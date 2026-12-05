@@ -216,7 +216,7 @@ class CommitteeService:
         rules: CommitteeRuleConfig,
     ) -> None:
         self.state = state
-        self.object_store = object_store
+        self.object_store = object_store.bind_state(state)
         self.configured_rules = rules
         self.repository = CommitteeRepository(state, object_store)
         self.policy_engine = PolicyEngine()

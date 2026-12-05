@@ -17,6 +17,7 @@ import yaml
 
 from astock.core.atomic import atomic_write_text
 from astock.core.hashing import sha256_bytes
+from astock.core.object_lifecycle import guard_object_references
 from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore
 from astock.schemas.external_accounts import (
@@ -27,6 +28,7 @@ from astock.schemas.external_accounts import (
     ExternalAccountImportFormat,
     ExternalAccountImportPreview,
     ExternalAccountImportReceipt,
+    ExternalAccountInflowPlan,
     ExternalAccountKind,
     ExternalAccountPosition,
     ExternalAccountProjection,
@@ -65,7 +67,7 @@ class ExternalAccountRepository:
 
     def __init__(self, state: StateStore, objects: ObjectStore) -> None:
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
 
     def create_account(
         self,
@@ -168,7 +170,7 @@ class ExternalAccountRepository:
         parameters: list[object] = [account_id]
         where = "account_id=?"
         if as_of is not None:
-            where += " AND available_to_system_at<=?"
+            where += " AND julianday(available_to_system_at)<=julianday(?)"
             parameters.append(as_of.isoformat())
         with closing(self.state.connect()) as connection:
             rows = connection.execute(
@@ -192,7 +194,46 @@ class ExternalAccountRepository:
         if self.get_account(account_id) is None:
             raise ValueError(f"external account does not exist: {account_id}")
         events = self.list_events(account_id, as_of=cutoff)
-        return replay_external_account_events(account_id, events, as_of=cutoff)
+        projection = replay_external_account_events(account_id, events, as_of=cutoff)
+        plans = self.inflow_plans(account_id, cutoff)
+        return projection.model_copy(update={"planned_inflows": plans})
+
+    def save_inflow_plan(self, plan: ExternalAccountInflowPlan) -> ExternalAccountInflowPlan:
+        with self.state.transaction() as connection:
+            latest = connection.execute(
+                "SELECT revision,payload_json FROM external_account_inflow_plan "
+                "WHERE account_id=? AND plan_id=? ORDER BY revision DESC LIMIT 1",
+                (plan.account_id, plan.plan_id),
+            ).fetchone()
+            if latest is not None and latest["revision"] == plan.revision:
+                stored = ExternalAccountInflowPlan.model_validate_json(latest["payload_json"])
+                ignored = {"created_at"}
+                if stored.model_dump(exclude=ignored) == plan.model_dump(exclude=ignored):
+                    return stored
+            if plan.revision != (latest["revision"] + 1 if latest else 1):
+                raise ExternalAccountConflictError("inflow plan revision conflict")
+            connection.execute(
+                "INSERT INTO external_account_inflow_plan VALUES(?,?,?,?)",
+                (plan.account_id, plan.plan_id, plan.revision, plan.model_dump_json()),
+            )
+        return plan
+
+    def inflow_plans(self, account_id: str, as_of: datetime) -> list[ExternalAccountInflowPlan]:
+        with closing(self.state.connect()) as connection:
+            rows = connection.execute(
+                "SELECT payload_json FROM external_account_inflow_plan WHERE account_id=? "
+                "ORDER BY plan_id,revision DESC", (account_id,),
+            ).fetchall()
+        latest = {}
+        for row in rows:
+            plan = ExternalAccountInflowPlan.model_validate_json(row["payload_json"])
+            if plan.created_at <= as_of:
+                latest.setdefault(plan.plan_id, plan)
+        return [
+            plan for plan in latest.values()
+            if plan.status == "ACTIVE" and (plan.ends_at is None or plan.ends_at >= as_of)
+            and (plan.frequency == "MONTHLY" or plan.effective_at >= as_of)
+        ]
 
     def migrate_legacy_default_account(
         self,
@@ -326,8 +367,52 @@ class ExternalAccountRepository:
         target = (root / "user_state" / "external_accounts.md").resolve()
         if not target.is_relative_to(root):
             raise ValueError("external account projection escaped the project root")
-        accounts = self.list_accounts()
-        projections = [self.projection(item.account_id, as_of=cutoff) for item in accounts]
+        cutoff = cutoff.astimezone(UTC)
+        # Commit the intended cutoff first so a crash after os.replace can be replayed.
+        pending = "external_accounts.md:pending"
+        with self.state.transaction() as connection:
+            connection.execute(
+                "INSERT INTO external_account_projection_watermark "
+                "SELECT account_id, ?, 0, ? FROM external_account WHERE 1 "
+                "ON CONFLICT(account_id,projection) DO UPDATE SET "
+                "as_of=MAX(as_of,excluded.as_of)", (pending, cutoff.isoformat()),
+            )
+        with self.state.transaction() as connection:
+            previous = connection.execute(
+                "SELECT MAX(as_of) FROM external_account_projection_watermark "
+                "WHERE projection='external_accounts.md'"
+            ).fetchone()[0]
+            intended = connection.execute(
+                "SELECT MAX(as_of) FROM external_account_projection_watermark WHERE projection=?",
+                (pending,),
+            ).fetchone()[0]
+            if previous and datetime.fromisoformat(previous) > cutoff and (
+                not intended or previous >= intended
+            ):
+                return {"status": "NEWER_PROJECTION_RETAINED", "as_of": previous}
+            if intended:
+                cutoff = max(cutoff, datetime.fromisoformat(intended))
+            accounts = self.list_accounts()
+            projections = [self.projection(item.account_id, as_of=cutoff) for item in accounts]
+            result = self._publish_markdown(target, cutoff, accounts, projections)
+            for account in accounts:
+                connection.execute(
+                    "INSERT INTO external_account_projection_watermark "
+                    "SELECT ?, 'external_accounts.md',COALESCE(MAX(c.commit_seq),0),? "
+                    "FROM external_account_commit c JOIN external_account_event e USING(event_id) "
+                    "WHERE c.account_id=? AND julianday(e.available_to_system_at)<=julianday(?) "
+                    "ON CONFLICT(account_id,projection) DO UPDATE SET "
+                    "applied_seq=excluded.applied_seq,as_of=excluded.as_of",
+                    (account.account_id, cutoff.isoformat(),
+                     account.account_id, cutoff.isoformat()),
+                )
+            return result
+
+    @staticmethod
+    def _publish_markdown(
+        target: Path, cutoff: datetime, accounts: list[ExternalAccountIdentity],
+        projections: list[ExternalAccountProjection],
+    ) -> dict[str, object]:
         payload = {
             "schema_version": "astock-external-account-projection-v1",
             "updated_at": cutoff.isoformat(),
@@ -344,10 +429,16 @@ class ExternalAccountRepository:
         ]
         names = {item.account_id: item.display_name for item in accounts}
         for projection in projections:
+            buying_power = projection.buying_power_cny
+            withdrawable = projection.withdrawable_cash_cny
             display_name = names.get(projection.account_id, projection.account_id)
             lines.extend(
                 [
                     f"## {projection.account_id} · {display_name}",
+                    f"当前可买资金：{buying_power if buying_power is not None else '待核'}",
+                    f"可取现金：{withdrawable if withdrawable is not None else '待核'}",
+                    f"已确认冻结资金：{projection.frozen_cash_cny} CNY",
+                    f"未来入金计划：{len(projection.planned_inflows)} 项",
                     "",
                     (
                         f"现金：{projection.cash_cny} CNY"
@@ -458,8 +549,17 @@ class ExternalAccountRepository:
                         now.isoformat(),
                     ),
                 )
+                guard_object_references(
+                    connection, required_hashes=[raw_ref.sha256, normalized_ref.sha256],
+                    referenced_values=preview.model_dump(mode="json"),
+                )
             else:
                 stored = ExternalAccountImportPreview.model_validate_json(str(row["preview_json"]))
+                guard_object_references(
+                    connection,
+                    required_hashes=[stored.source_object_hash, stored.normalized_object_hash],
+                    referenced_values=stored.model_dump(mode="json"),
+                )
                 return stored.model_copy(update={"already_imported": row["status"] == "IMPORTED"})
         return preview
 
@@ -582,7 +682,13 @@ class ExternalAccountRepository:
         events: Sequence[ExternalAccountEvent],
     ) -> tuple[list[str], list[str]]:
         _ensure_unique_batch_events(events)
-        existing_events = self._all_events(connection)
+        account_ids = sorted({item.account_id for item in events})
+        existing_events = []
+        for account_id in account_ids:
+            rows = connection.execute(
+                "SELECT payload_json FROM external_account_event WHERE account_id=?", (account_id,),
+            )
+            existing_events.extend(ExternalAccountEvent.model_validate_json(row[0]) for row in rows)
         existing_by_id = {item.event_id: item for item in existing_events}
         existing_by_key = {
             (item.account_id, item.idempotency_key): item for item in existing_events
@@ -592,7 +698,6 @@ class ExternalAccountRepository:
         duplicates: list[str] = []
         new_events: list[ExternalAccountEvent] = []
 
-        account_ids = sorted({item.account_id for item in events})
         if account_ids:
             placeholders = ",".join("?" for _ in account_ids)
             query = (
@@ -619,6 +724,16 @@ class ExternalAccountRepository:
                 duplicates.append(event.event_id)
                 continue
             if keyed is not None:
+                if event.idempotency_key.startswith("declaration:"):
+                    fields = (
+                        "event_type", "occurred_at", "occurred_at_precision", "market", "symbol",
+                        "side", "quantity", "price_cny", "amount_cny", "currency",
+                        "reverses_event_id", "replaces_event_id", "trade_fee_cny", "net_cash_cny",
+                        "withdrawable_at", "frozen_cash_after_cny", "sellable_quantity_after",
+                    )
+                    if all(getattr(keyed, name) == getattr(event, name) for name in fields):
+                        duplicates.append(keyed.event_id)
+                        continue
                 identity = f"{event.account_id}/{event.idempotency_key}"
                 raise ExternalAccountConflictError(
                     f"external account idempotency conflict: {identity}"
@@ -642,6 +757,13 @@ class ExternalAccountRepository:
                 continue
             target = combined_by_id.get(target_id)
             if target is None:
+                foreign = connection.execute(
+                    "SELECT account_id FROM external_account_event WHERE event_id=?", (target_id,),
+                ).fetchone()
+                if foreign:
+                    raise ExternalAccountConflictError(
+                        "correction target belongs to another account"
+                    )
                 raise ExternalAccountConflictError(f"correction target does not exist: {target_id}")
             if target.account_id != event.account_id:
                 raise ExternalAccountConflictError("correction target belongs to another account")
@@ -696,6 +818,7 @@ class ExternalAccountRepository:
                     event.created_at.isoformat(),
                 ),
             )
+            guard_object_references(connection, referenced_values=payload_json)
             inserted.append(event.event_id)
         return inserted, duplicates
 
@@ -875,7 +998,15 @@ def replay_external_account_events(
     cash = Decimal("0") if cash_known else None
     positions: dict[tuple[Market, str], dict[str, Any]] = {}
 
+    sellable: dict[tuple[Market, str], int | None] = {}
+    restricted: list[tuple[datetime | None, Decimal]] = []
+    pending_net: list[str] = []
+    frozen = Decimal("0")
     for event in active:
+        if event.market is not None and event.symbol is not None:
+            sellable[(event.market, event.symbol)] = event.sellable_quantity_after
+        if event.frozen_cash_after_cny is not None:
+            frozen = event.frozen_cash_after_cny
         if event.event_type is ExternalAccountEventType.TRADE:
             assert event.market is not None
             assert event.symbol is not None
@@ -883,14 +1014,38 @@ def replay_external_account_events(
             assert event.quantity is not None
             assert event.price_cny is not None
             key = (event.market, event.symbol)
+            gross = event.price_cny * event.quantity
+            net = event.net_cash_cny
+            if net is None:
+                if event.trade_fee_cny is None:
+                    pending_net.append(event.event_id)
+                    net = gross  # Preserve the historical gross ledger basis.
+                else:
+                    fee = event.trade_fee_cny
+                    net = gross + fee if event.side == "BUY" else gross - fee
             if event.side == "BUY":
-                _increase_position(positions, key, event.quantity, event.price_cny, event)
+                _increase_position(positions, key, event.quantity, net / event.quantity, event)
                 if cash is not None:
-                    cash -= event.price_cny * event.quantity
+                    cash -= net
+                remaining = net
+                usable = []
+                for settles, amount in restricted:
+                    if settles is not None and settles <= event.occurred_at:
+                        continue
+                    spent = min(remaining, amount)
+                    remaining -= spent
+                    if spent < amount:
+                        usable.append((settles, amount - spent))
+                restricted = usable
             else:
                 _decrease_position(positions, key, event.quantity, event)
                 if cash is not None:
-                    cash += event.price_cny * event.quantity
+                    cash += net
+                restricted.append((event.withdrawable_at, net))
+            if event.sellable_quantity_after is not None:
+                remaining_quantity = int(positions.get(key, {}).get("quantity", 0))
+                if event.sellable_quantity_after > remaining_quantity:
+                    raise ValueError("sellable quantity exceeds the confirmed position")
             continue
         if event.event_type is ExternalAccountEventType.SECURITY_TRANSFER_IN:
             assert event.market is not None
@@ -933,6 +1088,7 @@ def replay_external_account_events(
             market=market,
             symbol=symbol,
             quantity=int(value["quantity"]),
+            sellable_quantity=sellable.get((market, symbol)),
             average_cost_cny=Decimal(str(value["average_cost_cny"])),
             opened_at=value["opened_at"],
             last_event_at=value["last_event_at"],
@@ -943,7 +1099,14 @@ def replay_external_account_events(
         )
         if int(value["quantity"]) > 0
     ]
+    buying_power = cash - frozen if cash is not None and not pending_net else None
+    outstanding = [(at, amount) for at, amount in restricted if at is None or at > cutoff]
+    withdrawable = None
+    if buying_power is not None and all(at is not None for at, _ in outstanding):
+        withdrawable = max(Decimal("0"), buying_power - sum(amount for _, amount in outstanding))
     return ExternalAccountProjection(
+        buying_power_cny=buying_power, withdrawable_cash_cny=withdrawable,
+        frozen_cash_cny=frozen, pending_net_event_ids=pending_net,
         account_id=account_id,
         as_of=cutoff,
         positions=projected_positions,
@@ -1060,6 +1223,11 @@ def _draft_from_import_row(
         "replaces_event_id",
         "idempotency_key",
         "note",
+        "trade_fee_cny",
+        "net_cash_cny",
+        "withdrawable_at",
+        "frozen_cash_after_cny",
+        "sellable_quantity_after",
     }
     unknown = sorted(set(normalized) - allowed)
     if unknown:
@@ -1106,6 +1274,11 @@ def _draft_from_import_row(
         "reverses_event_id",
         "replaces_event_id",
         "note",
+        "trade_fee_cny",
+        "net_cash_cny",
+        "withdrawable_at",
+        "frozen_cash_after_cny",
+        "sellable_quantity_after",
     ):
         if key not in normalized:
             continue

@@ -85,6 +85,8 @@ def _fake_worker(
     requests = []
 
     class FakeWorker:
+        cleanup_confirmed = True  # This synchronous fixture owns no subprocess or job.
+
         def __init__(self, _target: object, args: tuple[Any, ...], **_kwargs: Any):
             self.wire = args[2]
             requests.append(self.wire)

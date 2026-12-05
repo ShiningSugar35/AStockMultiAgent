@@ -720,6 +720,83 @@ def test_semantic_holding_request_uses_full_research_holding_context() -> None:
     assert contract.decision_context == "EXISTING_HOLDING"
 
 
+@pytest.mark.parametrize(
+    ("text", "holding"),
+    [
+        ("当前价格合理吗，适合持有多久？", False),
+        ("推荐可持有三年的长期公司", False),
+        ("我打算持有100股", False),
+        ("如果我持有100股，该怎么办？", False),
+        ("我目前没有持仓", False),
+        ("我没有持仓，推荐2只适合分批加仓的股票", False),
+        ("我目前没有持仓，想看机构会如何配置，哪些股票值得分批加仓？", False),
+        ("朋友已买，推荐2只股票", False),
+        ("朋友已买500股，我想了解这家公司的风险", False),
+        ("假设已买500股，该怎么办？", False),
+        ("已买500股，请跟踪这只持仓是否该减仓", True),
+        ("评估整个股票组合风险", False),
+        ("是否过度集中某行业", False),
+        ("哪些股票风险大、如何调整", False),
+        ("当前宏观政策对持仓影响", False),
+        ("大股东质押比例高", False),
+        ("管理层频繁减持", False),
+        ("目前持有100股，后续怎么办？", True),
+        ("某股东持有100股，现在应该买入吗？", False),
+        ("我持有100股，适合再持有多久？", True),
+        ("目前持仓怎么办？", True),
+        ("我的成本价是25元，要不要减仓？", True),
+    ],
+)
+def test_holding_context_requires_an_existing_position(text: str, holding: bool) -> None:
+    request = _request(text, intent=RequestIntent.FULL_RESEARCH_RECOMMENDATION)
+    contract = FullResearchRecommendationService().request_contract(request)
+    assert (contract.decision_context == "EXISTING_HOLDING") is holding
+    if "推荐2只" in text:
+        assert request.metadata["recommendation_target_actionable"] == 2
+
+
+@pytest.mark.parametrize(
+    ("text", "count"),
+    [
+        ("选两只适合长期持有的股票", 2),
+        ("推荐2年持有的股票", None),
+        ("推荐2只基金和3只股票", None),
+        ("推荐2只股票型基金，另外研究3只股票", None),
+        ("推荐2只基金，再推荐3只优质股票", 3),
+        ("推荐2只，另说长期持有的股票", None),
+    ],
+)
+def test_explicit_stock_count_applies_to_its_own_noun_phrase(text: str, count: int | None) -> None:
+    request = _request(text)
+    assert request.requested_stock_count() == count
+    assert request.metadata.get("recommendation_target_actionable") == count
+    if count is not None:
+        assert request.normalized_intent is RequestIntent.FULL_RESEARCH_RECOMMENDATION
+
+
+def test_structured_holding_context_and_recommendation_bounds_agree() -> None:
+    raw = _request("普通研究").model_dump()
+    raw.update(
+        normalized_intent=RequestIntent.FULL_RESEARCH_RECOMMENDATION,
+        raw_text="推荐2只股票", account_id="research-account", metadata={},
+    )
+    allocation = InvestorRequestEnvelope.model_validate(raw)
+    assert not allocation.metadata.get("full_research_holding_context")
+    assert "recommendation_target_actionable" in allocation.metadata
+    raw["metadata"] = {"full_research_holding_context": True}
+    holding = InvestorRequestEnvelope.model_validate(raw)
+    assert holding.metadata["full_research_holding_context"] is True
+    assert "recommendation_target_actionable" not in holding.metadata
+    with pytest.raises(ValidationError, match="recommendation bounds"):
+        InvestorRequestEnvelope.model_validate({
+            **raw, "recommendation_minimum_count": 1, "recommendation_count": 2,
+        })
+    with pytest.raises(ValidationError, match="must be a boolean"):
+        InvestorRequestEnvelope.model_validate({
+            **raw, "metadata": {"full_research_holding_context": "true"},
+        })
+
+
 def test_existing_holding_receipt_requires_and_preserves_holding_action() -> None:
     service = FullResearchRecommendationService()
     request = _request("我持有这只股票500股，现在要不要减仓？", request_id="holding-receipt")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from astock.core.hashing import canonical_json_bytes
+from astock.core.object_lifecycle import guard_object_references
 from astock.core.state import StateStore
 from astock.schemas import (
     AuthorDraftGenerationReport,
@@ -20,6 +21,10 @@ class KnowledgeDraftRepository:
             for draft in drafts:
                 draft_json = canonical_json_bytes(draft.model_dump(mode="json")).decode(
                     "utf-8"
+                )
+                guard_object_references(
+                    connection, required_hashes=[draft.payload_object_sha256],
+                    referenced_values=draft_json,
                 )
                 row = connection.execute(
                     "SELECT draft_json,payload_object_hash FROM private_viewpoint_draft "
@@ -79,6 +84,10 @@ class KnowledgeDraftRepository:
                 candidate_json = canonical_json_bytes(
                     candidate.model_dump(mode="json")
                 ).decode("utf-8")
+                guard_object_references(
+                    connection, required_hashes=[candidate.payload_object_sha256],
+                    referenced_values=candidate_json,
+                )
                 row = connection.execute(
                     "SELECT candidate_json,payload_object_hash "
                     "FROM private_skill_candidate_draft WHERE candidate_id=?",
@@ -210,6 +219,9 @@ class KnowledgeDraftRepository:
     ) -> None:
         report_json = canonical_json_bytes(report.model_dump(mode="json")).decode("utf-8")
         with self.state.transaction() as connection:
+            guard_object_references(
+                connection, required_hashes=[object_hash], referenced_values=report_json,
+            )
             row = connection.execute(
                 "SELECT report_json,report_object_hash FROM author_draft_generation_report "
                 "WHERE report_id=?",

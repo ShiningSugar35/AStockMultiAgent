@@ -133,7 +133,7 @@ class ScheduledSourcePreparationService:
         self.store = store
         self.now = now
         self.state = StateStore(store.path)
-        self.objects = ObjectStore(store.path.parent / "objects" / "sha256")
+        self.objects = ObjectStore(store.path.parent / "objects" / "sha256", state=self.state)
         self.audit = ScheduledInputCoverageService(store, load_input_audit_policy(), self.objects)
         self.scheduler = ScheduledResearchService(
             store,

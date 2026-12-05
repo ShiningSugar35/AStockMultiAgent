@@ -209,7 +209,7 @@ class FinancialIntegrityService:
         industry_profile_path: Path,
     ) -> None:
         self.state = state
-        self.object_store = object_store
+        self.object_store = object_store.bind_state(state)
         self.repository = FinancialIntegrityRepository(state, object_store)
         self.evidence_repository = EvidenceRepository(state)
         self.rule_registry = load_financial_rule_registry(rule_config_path)

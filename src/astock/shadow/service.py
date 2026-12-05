@@ -134,7 +134,7 @@ class ShadowEvaluationService:
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         self.state = state
-        self.object_store = object_store
+        self.object_store = object_store.bind_state(state)
         self.configured_policy = policy
         self.repository = ShadowRepository(state, object_store)
         self.parquet_store = parquet_store or ParquetShadowStore(

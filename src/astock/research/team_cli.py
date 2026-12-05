@@ -158,6 +158,7 @@ def register_research_team_commands(
         page: Annotated[int, typer.Option(min=0)] = 0,
         evidence_id: Annotated[str | None, typer.Option()] = None,
         offset: Annotated[int | None, typer.Option(min=0)] = None,
+        literal_query: Annotated[str | None, typer.Option()] = None,
         include_method: Annotated[bool, typer.Option("--include-method")] = False,
         member_artifact_id: Annotated[str | None, typer.Option()] = None,
         output_artifact_id: Annotated[str | None, typer.Option()] = None,
@@ -167,6 +168,7 @@ def register_research_team_commands(
         emit(team().task_context(
             plan_id, task_id, page=page, evidence_id=evidence_id, offset=offset,
             include_method=include_method, member_artifact_id=member_artifact_id,
+            literal_query=literal_query,
             output_artifact_id=output_artifact_id, output_page=output_page, member_page=member_page,
         ))
 

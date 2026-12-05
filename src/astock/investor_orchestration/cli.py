@@ -45,7 +45,7 @@ from astock.investor_orchestration.scheduled import (
     policy_from_config,
 )
 from astock.investor_orchestration.source_audit_cli import register_source_audit_commands
-from astock.investor_orchestration.store import InvestorOrchestrationStore
+from astock.investor_orchestration.store import InvestorOrchestrationStore, default_state_path
 from astock.investor_orchestration.subjects import ResearchSubjectRegistryService
 from astock.investor_orchestration.utils import content_hash, utc_now
 from astock.research.public_polish import polish_public_text
@@ -189,6 +189,17 @@ def full_research_receipt_seal(
         raise typer.BadParameter("receipt payload must be a JSON object")
     service = FullResearchRecommendationService(_store(database))
     _dump(service.seal_receipt(raw))
+
+
+@app.command("full-research-monitor-coverage")
+def full_research_monitor_coverage(
+    receipt_id: str = typer.Argument(..., help="RecommendationResearchReceipt artifact id."),
+    database: Path | None = typer.Option(None, help="SQLite state database path."),
+) -> None:
+    path = database or default_state_path()
+    if not path.is_file():
+        raise typer.BadParameter("monitor coverage requires an existing state database")
+    _dump(FullResearchRecommendationService(InvestorOrchestrationStore(path)).monitor_coverage(receipt_id))
 
 
 @app.command("full-research-receipt-replay")

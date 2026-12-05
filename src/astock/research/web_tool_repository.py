@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from astock.core.hashing import canonical_json_bytes, content_hash, sha256_bytes
 from astock.core.network_ownership import NETWORK_SCOPE, OwnedNetworkRepository
+from astock.core.object_lifecycle import guard_object_references
 from astock.core.state import StateStore
 from astock.schemas.web_tools import WebToolPolicy, WebToolRequest
 from astock.storage_retention import process_identity
@@ -36,6 +37,7 @@ def _write(
     connection: sqlite3.Connection, scope: str, key: str, cursor: dict[str, Any], now: datetime,
     *, object_hash: str | None = None,
 ) -> None:
+    guard_object_references(connection, referenced_values=(object_hash, cursor))
     connection.execute(
         "INSERT INTO checkpoint(checkpoint_id,scope_type,scope_key,cursor_json,status,"
         "object_hash,committed_at) VALUES(?,?,?,?,?,?,?) "

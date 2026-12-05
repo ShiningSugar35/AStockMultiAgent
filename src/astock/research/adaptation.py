@@ -60,7 +60,7 @@ class AdaptiveEdgeService:
 
     def __init__(self, state: StateStore, objects: ObjectStore, project_root: Path) -> None:
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
         self.root = project_root.resolve()
         self.provider_registry = load_provider_registry(
             self.root / "configs" / "provider_registry.yaml"

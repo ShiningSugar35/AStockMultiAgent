@@ -18,9 +18,11 @@ from astock.schemas.base import AStockModel
 from astock.schemas.continuous_monitoring import MonitorRuleRequest
 from astock.schemas.entry_quality import EntryQualityState
 from astock.schemas.institutional_research import (
+    IndustryPeerBinding,
     PriceAdmissionReasoning,
     PricePressureAnchor,
     QualitativeResearchBasis,
+    validate_industry_peer_bindings,
 )
 from astock.schemas.policy_transmission import (
     AttributedExpectation,
@@ -327,6 +329,9 @@ class IndustryResearchOutcome(AStockModel):
     dimensions: dict[str, str | Decimal]
     industry_catalysts: tuple[str, ...]
     industry_risks: tuple[str, ...]
+    peer_bindings: tuple[IndustryPeerBinding, ...] = Field(
+        default=(), max_length=64, exclude_if=lambda v: not v,
+    )
     peer_set: tuple[str, ...]
     peer_set_exception_reason: str | None = None
     evidence_ids: tuple[str, ...] = Field(min_length=1)
@@ -350,6 +355,12 @@ class IndustryResearchOutcome(AStockModel):
         }
         if not required_dimensions <= set(self.dimensions):
             raise ValueError("industry research is missing mandatory operating dimensions")
+        if self.peer_bindings:
+            validate_industry_peer_bindings(self.peer_bindings)
+            if {p.issuer_id for p in self.peer_bindings} != set(self.peer_set):
+                raise ValueError("industry roster must identify each competitive issuer once")
+            if any(not set(p.evidence_ids) <= set(self.evidence_ids) for p in self.peer_bindings):
+                raise ValueError("peer identity and comparison require industry-bound Evidence")
         if len(set(self.peer_set)) != len(self.peer_set):
             raise ValueError("industry peer set must be unique")
         if len(self.peer_set) < 5 and not self.peer_set_exception_reason:
@@ -892,6 +903,9 @@ class QuantFactorResearchPack(AStockModel):
 
 class CandidateDecisionNarrative(AStockModel):
     schema_version: str = "recommendation-candidate-narrative-v1"
+    monitor_not_applicable_reasons: dict[str, str] = Field(
+        default_factory=dict, exclude_if=lambda value: not value,
+    )
     instrument_id: str = Field(min_length=1)
     investment_thesis: str = Field(min_length=1)
     why_now: str = Field(min_length=1)

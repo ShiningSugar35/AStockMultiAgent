@@ -90,7 +90,7 @@ _ROLE_PRIORITY = (
 class VisualSkillService:
     def __init__(self, state: StateStore, objects: ObjectStore) -> None:
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
         self.repository = VisualSkillRepository(state)
         self.completion = KnowledgeCompletionRepository(state)
 

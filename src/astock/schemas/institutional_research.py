@@ -271,6 +271,7 @@ class EvidenceSufficiencyReport(AStockModel):
     frozen_evidence_pack_object_hash: str = Field(pattern=_SHA256)
     status: InstitutionalArtifactStatus
     material_claim_ids: list[str] = Field(min_length=1)
+    reviewed_claim_hashes: dict[str, str] = Field(default_factory=dict, exclude_if=lambda v: not v)
     assessments: list[ClaimSufficiencyAssessment] = Field(min_length=1)
     dependencies: list[ClaimDependencyEdge]
     blocking_codes: list[str]
@@ -349,7 +350,85 @@ class EvidenceBoundMetric(AStockModel):
         return self
 
 
+class ShareCapitalClaimRef(BaseModel):
+    """Reference the reviewed issued_ordinary_share_capital_by_class claim and its report.
+
+    Read the complete official table, heading and footnotes. Distinguish effected shares
+    from proposals, illustrative cases and conditional increases. Record issuance_status,
+    capital_scope and applicable_through in the claim object. Use EFFECTIVE and
+    ALL_ISSUED_SHARES only when supported at the quote date. Its reconciliation is an
+    OperatingReconciliation in SHARES, with listed instrument IDs as component keys and
+    page evidence for the total, class components and eliminations. A later capital notice
+    can supply the share basis independently of the annual revenue report.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    claim_id: str = Field(min_length=1)
+    sufficiency_artifact_id: str = Field(min_length=1)
+
+
+class IndustryPeerBinding(BaseModel):
+    """One evidenced competitive issuer and optionally one preselected quote line."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, str_strip_whitespace=True)
+    issuer_id: str = Field(min_length=1)
+    instrument_ids: tuple[str, ...] = Field(min_length=1, max_length=16)
+    competition_basis: str = Field(min_length=1)
+    share_capital_claim: ShareCapitalClaimRef | None = Field(
+        default=None, exclude_if=lambda v: v is None,
+    )
+    evidence_ids: list[str] = Field(min_length=1)
+    valuation_instrument_id: str | None = None
+    multiple_fields: tuple[Literal["pe", "pe_ttm", "pb", "ps", "ps_ttm"], ...] = ()
+    comparable_basis: str | None = Field(default=None, min_length=1)
+    denominator_period_ends: dict[str, date] = Field(
+        default_factory=dict, exclude_if=lambda v: not v,
+    )
+    financial_release_id: str | None = Field(
+        default=None, pattern=_SHA256, exclude_if=lambda v: v is None,
+    )
+
+    @model_validator(mode="after")
+    def validate_binding(self) -> IndustryPeerBinding:
+        if any(not key.strip() or ":" not in key for key in self.instrument_ids):
+            raise ValueError("peer instrument IDs require market and listed security")
+        if len(set(self.instrument_ids)) != len(self.instrument_ids):
+            raise ValueError("duplicate listed security in issuer binding")
+        if self.evidence_ids != sorted(set(self.evidence_ids)) or not all(self.evidence_ids):
+            raise ValueError("competitive identity requires unique sorted evidence")
+        if (
+            self.valuation_instrument_id is not None
+            and self.valuation_instrument_id not in self.instrument_ids
+        ):
+            raise ValueError("valuation security must belong to the same issuer")
+        if bool(self.multiple_fields) != bool(self.valuation_instrument_id) or bool(
+            self.multiple_fields
+        ) != bool(self.comparable_basis):
+            raise ValueError(
+                "valuation comparison requires a chosen security, field and comparable basis"
+            )
+        if set(self.denominator_period_ends) != set(self.multiple_fields):
+            raise ValueError("each comparable denominator requires a fiscal period end")
+        return self
+
+
+def validate_industry_peer_bindings(peers: tuple[IndustryPeerBinding, ...]) -> None:
+    issuers = [p.issuer_id for p in peers]
+    securities = [key for p in peers for key in p.instrument_ids]
+    if len(set(issuers)) != len(issuers) or len(set(securities)) != len(securities):
+        raise ValueError("industry peer issuer/listed security bindings overlap")
+
+
 class IndustryProfileDraft(AStockModel):
+    peer_bindings: tuple[IndustryPeerBinding, ...] = Field(
+        default=(), max_length=64, exclude_if=lambda v: not v,
+    )
+
+    @model_validator(mode="after")
+    def validate_peers(self) -> IndustryProfileDraft:
+        validate_industry_peer_bindings(self.peer_bindings)
+        return self
+
     industry_id: str = Field(min_length=1)
     industry_name: str = Field(min_length=1)
     taxonomy_status: TaxonomyStatus
@@ -890,6 +969,9 @@ class EquityValueAdjustments(AStockModel):
 
 
 class DriverSensitivityRequest(AStockModel):
+    prior_financial_release_id: str | None = Field(
+        default=None, pattern=_SHA256, exclude_if=lambda v: v is None,
+    )
     node_id: str = Field(min_length=1)
     period_end: date
     lower: Decimal
@@ -972,6 +1054,16 @@ class MarketImpliedExpectation(AStockModel):
     period_end: date | None = None
     unit: str | None = None
     solution_kind: str | None = None
+    growth_base_release_id: str | None = Field(
+        default=None, pattern=_SHA256, exclude_if=lambda v: v is None,
+    )
+    growth_measure: Literal[
+        "REVENUE_GROWTH_YOY", "NET_INCOME_GROWTH_YOY", "DILUTED_EPS_GROWTH_YOY",
+    ] | None = Field(
+        default=None, exclude_if=lambda v: v is None,
+    )
+    research_growth_rate: Decimal | None = Field(default=None, exclude_if=lambda v: v is None)
+    candidate_values: tuple[Decimal, ...] = Field(default=(), exclude_if=lambda values: not values)
     scenario: ForecastScenario
     implied_value: Decimal | None = None
     status: InstitutionalArtifactStatus
@@ -990,7 +1082,14 @@ class PricePressureInputs(BaseModel):
     # For a registered scenario the source already owns the model and share basis.
     # For observed multiples the source is the current normalized daily_basic row.
     peer_group_artifact_id: str | None = None
+    share_capital_claim: ShareCapitalClaimRef | None = Field(
+        default=None, exclude_if=lambda v: v is None,
+    )
     comparison_scope: Literal["HISTORY", "PEERS"] | None = None
+    denominator_period_end: date | None = Field(default=None, exclude_if=lambda v: v is None)
+    financial_release_id: str | None = Field(
+        default=None, pattern=_SHA256, exclude_if=lambda v: v is None,
+    )
     multiple_field: Literal["pe_ttm", "pe", "pb", "ps_ttm", "ps"] | None = None
     comparison_artifact_ids: tuple[str, ...] = ()
 
@@ -1022,6 +1121,7 @@ class PricePressureAnchor(PricePressureInputs):
     conditional_price: Decimal = Field(ge=0)
     price_change_ratio: Decimal
     source_bindings: dict[str, str] = Field(min_length=1)
+    denominator_bindings: dict[str, str] = Field(default_factory=dict, exclude_if=lambda v: not v)
     observed_multiple: Decimal | None = None
     comparison_multiple: Decimal | None = None
     multiple_premium_ratio: Decimal | None = None

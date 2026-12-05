@@ -22,6 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from astock.core.errors import FailureClass, ProviderError
 from astock.core.hashing import canonical_json_bytes, content_hash
+from astock.core.object_lifecycle import ObjectLifecycle, PublicationOwner, use_publication_owner
 from astock.core.object_store import ObjectStore
 from astock.core.project_root import resolve_project_root
 from astock.core.request_budget import RequestBudgetExhausted, current_request_budget
@@ -101,7 +102,7 @@ class MootdxFallbackProvider:
         timeout_seconds: float | None = None,
         settings: MootdxSettings | None = None,
     ) -> None:
-        self.objects, self.state = objects, state
+        self.objects, self.state = objects.bind_state(state), state
         self.project_root = (
             project_root.resolve()
             if project_root is not None
@@ -297,24 +298,17 @@ class MootdxFallbackProvider:
                 **wire, "timeout_seconds": remaining,
                 "connect_timeout_seconds": min(float(wire["connect_timeout_seconds"]), remaining),
             }
+            lifecycle = ObjectLifecycle(self.state, self.objects.root)
+            owner = lifecycle.new_publication_session()
             worker = KillableResearchWorker(
                 _isolated_capture,
-                (str(self.project_root), str(self.objects.root), wire),
+                (str(self.project_root), str(self.objects.root), wire, str(self.state.path),
+                 owner.to_wire() if owner is not None else None),
                 deadline_at=deadline,
                 project_root=self.project_root,
                 scratch_root=self.project_root / ".scratchpad" / "mootdx",
             )
-            try:
-                digest = worker(None)
-            except WorkerDeadlineError as exc:
-                raise ProviderError(
-                    "Mootdx request deadline expired", failure_class=FailureClass.TIMEOUT,
-                    retryable=True,
-                ) from exc
-            except RuntimeError as exc:
-                raise ProviderError(
-                    "Mootdx owned worker failed", failure_class=FailureClass.INVALID_RESPONSE,
-                ) from exc
+            digest = _capture_worker_result(worker, lifecycle, owner)
         finally:
             _CONCURRENCY.release()
         raw = self.objects.get_bytes(digest)
@@ -463,7 +457,36 @@ def _unavailable(message: str) -> ProviderError:
     return ProviderError(message, failure_class=FailureClass.CAPABILITY_UNAVAILABLE)
 
 
-def _isolated_capture(project_root: str, object_root: str, request: dict[str, Any]) -> str:
+def _capture_worker_result(
+    worker: KillableResearchWorker, lifecycle: ObjectLifecycle, owner: PublicationOwner | None,
+) -> str:
+    delivered = False
+    try:
+        digest = worker(None)
+        if not worker.cleanup_confirmed:
+            raise RuntimeError("Mootdx worker ownership is not terminal")
+        if not lifecycle.adopt_handoff(owner, digest):
+            raise RuntimeError("Mootdx worker producer identity is not terminal")
+        delivered = True
+        return digest
+    except WorkerDeadlineError as exc:
+        raise ProviderError(
+            "Mootdx request deadline expired", failure_class=FailureClass.TIMEOUT,
+            retryable=True,
+        ) from exc
+    except RuntimeError as exc:
+        raise ProviderError(
+            "Mootdx owned worker failed", failure_class=FailureClass.INVALID_RESPONSE,
+        ) from exc
+    finally:
+        if not delivered and worker.cleanup_confirmed:
+            lifecycle.abandon_publication_session(owner)
+
+
+def _isolated_capture(
+    project_root: str, object_root: str, request: dict[str, Any],
+    database: str, publication_owner: dict[str, Any] | None,
+) -> str:
     """Fixed subprocess target inside the existing owned Windows job; only a hash crosses IPC."""
     root = Path(project_root).resolve()
     scratch = Path(tempfile.gettempdir()).resolve()
@@ -505,4 +528,8 @@ def _isolated_capture(project_root: str, object_root: str, request: dict[str, An
         raw = canonical_json_bytes({"failure_class": "CAPABILITY_UNAVAILABLE"})
     except (OSError, ValueError):
         raw = canonical_json_bytes({"failure_class": "INVALID_RESPONSE"})
-    return ObjectStore(Path(object_root)).put_bytes(raw).sha256
+    if any(not Path(value).resolve().is_relative_to(root) for value in (database, object_root)):
+        raise ValueError("Mootdx object handoff escaped the owning project")
+    state = StateStore(Path(database), root / "migrations")
+    with use_publication_owner(publication_owner):
+        return ObjectStore(Path(object_root), state=state).put_bytes(raw).sha256

@@ -38,18 +38,26 @@ def test_external_buy_cold_research_twelve_quiet_checks_and_close(tmp_path: Path
     def snapshot(at: datetime):
         template = receipt(at=at, revision="portfolio-context-rev-1")
         lane = reader.lane_snapshot(
-            PortfolioLane.ACTUAL, "recorded", health_ok=True, health_reason=None, as_of=at
+            PortfolioLane.ACTUAL, reader.revision_vector()["actual"],
+            health_ok=True, health_reason=None, as_of=at,
         )
         context = template.context.model_copy(update={"actual": lane})
         return template.model_copy(update={"context": context})
 
     def refresh(at: datetime) -> None:
-        projector.update(snapshot(at))
+        assert not projector.update(snapshot(at)).get("deferred")
 
     def item():
         data = json.loads((projector.root / ".projection.json").read_text(encoding="utf-8"))
         return data["active"][f"ACTUAL:{account}:XSHG:600001"]
 
+    initial = snapshot(entry)
+    stale_lane = initial.context.actual.model_copy(update={"source_revision": "stale"})
+    stale = initial.model_copy(update={"context": initial.context.model_copy(
+        update={"actual": stale_lane}
+    )})
+    assert projector.update(stale)["reason"] == "ACCOUNT_HISTORY_NOT_CURRENT"
+    assert not (projector.root / ".projection.json").exists()
     refresh(entry)
     assert not item().get("research_baseline")
     req = _request("已买500股，请跟踪这只持仓是否该减仓").model_copy(update={"account_id": account})
@@ -114,8 +122,10 @@ def test_first_sealed_assessment_rejects_foreign_accounts_and_misbound_subjects(
                 update={"symbol": "600001"}
             )
         ])
-    lane = CanonicalStateProjectionReader(store).lane_snapshot(
-        PortfolioLane.ACTUAL, "fixture", health_ok=True, health_reason=None, as_of=NOW
+    reader = CanonicalStateProjectionReader(store)
+    lane = reader.lane_snapshot(
+        PortfolioLane.ACTUAL, reader.revision_vector()["actual"],
+        health_ok=True, health_reason=None, as_of=NOW,
     )
     template = receipt(at=NOW, revision="portfolio-context-rev-1")
     context = template.context.model_copy(update={"actual": lane})
@@ -159,7 +169,8 @@ def test_first_sealed_assessment_rejects_foreign_accounts_and_misbound_subjects(
 
     monkeypatch.setattr(scheduled_technicals, "latest_holding_technicals", capture)
     projector = PositionDocumentProjector(tmp_path, registry)
-    projector.update(template.model_copy(update={"context": context, "as_of": when}))
+    result = projector.update(template.model_copy(update={"context": context, "as_of": when}))
+    assert not result.get("deferred")
     assert scopes == [{("ACTUAL_HOLDING", security): entry}]
     rows = json.loads((projector.root / ".projection.json").read_text(encoding="utf-8"))["active"]
     for owner, expected in (("alpha", own), ("bravo", other)):

@@ -99,7 +99,7 @@ class PortfolioService:
         allocator_policy_path: Path | None = None,
     ) -> None:
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
         self.reference = reference
         self.committee_rules = committee_rules
         self.verifier = MarketReferencePaperVerifier(reference)

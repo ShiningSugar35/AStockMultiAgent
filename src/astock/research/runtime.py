@@ -12,6 +12,7 @@ from pydantic import BaseModel
 from astock.committee.config import load_committee_rules
 from astock.committee.service import CommitteeService
 from astock.core.hashing import canonical_json_bytes, sha256_bytes
+from astock.core.object_lifecycle import publication_scope
 from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore
 from astock.market_data.reference import MarketReferenceService
@@ -124,7 +125,7 @@ class ResearchRunService:
     ) -> None:
         self.project_root = project_root
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
         self.reference_parquet_root = reference_parquet_root
         self.knowledge_provider = knowledge_provider
         self.core_config = load_research_core_config(
@@ -251,6 +252,7 @@ class ResearchRunService:
             created_at=request.created_at,
         )
 
+    @publication_scope()
     def run(self, request: ResearchRunRequest) -> ResearchRunReport:
         started = perf_counter()
         run_id = self.run_id(request)
@@ -1419,6 +1421,7 @@ class ResearchRunService:
     def status(self, run_id: str) -> ResearchRunReport | None:
         return self._latest_report(run_id)
 
+    @publication_scope()
     def recover(self, run_id: str) -> ResearchRunReport:
         artifact_id = f"ResearchRunRequest:{run_id}"
         record = self.state.artifact_record(artifact_id)

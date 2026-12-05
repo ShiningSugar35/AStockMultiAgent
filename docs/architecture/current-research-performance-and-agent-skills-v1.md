@@ -56,7 +56,7 @@ The CLI-equivalent recovery path remains durable through `research-current-conti
 - Research Team work advances only ready DAG tasks and rejects an executor that makes no durable progress, preventing silent loops.
 - Unconditional `probe` calls were removed from normal candidate, financial-audit and knowledge-ingest paths. `probe` remains an explicit capability diagnostic, not a per-investor-request tax.
 - BaseCase and frozen specialist outputs remain shared inputs. New method Skills do not reread or fork the raw corpus when their upstream typed profile is already available.
-- The formal full-market funnel retains policy-bounded breadth (`max_total_seeds=40`, resource-class deep-candidate limits and controlled provider/Agent worker counts) rather than expanding every company into the full institutional DAG.
+- The formal full-market funnel retains policy-bounded breadth (`max_total_seeds` and `max_market_seeds` in `configs/research_team.yaml`, resource-class deep-candidate limits and controlled provider/Agent worker counts) rather than expanding every company into the full institutional DAG.
 
 ### Campaign Q3 readiness: reuse configuration, never reuse certification verdicts (2026-11-22)
 
@@ -194,3 +194,21 @@ Dimension status carries coverage. Complete measurements can pass or exceed thei
 For a registered terminal request, `research-request-performance-report --request-id <request_id>` reads the canonical index/object/registration and original budget without recovery writes. The derived wall-clock breakdown subtracts nested child intervals from parent contributions and unions parallel execution. Explicit `HOST_WAIT` and `USER_WAIT` require an observed nonempty wait reason; `SCHEDULER_IDLE_READY` records observed scheduler waiting. Their overlap with execution is reported separately. Uncovered intervals remain unattributed; zero observed wait does not establish no host/user wait. A rounding residue reconciles the millisecond partition. This read-only diagnostic never changes frozen trace bytes, the original request clock or the frozen budget.
 
 The reproducible source-stage comparison is recorded in `.ai-bridge/wp106-source-substage-comparison.json`. Its fixed-input daily sync executes the configured cold, warm and first-source-failure scenarios sequentially in an isolated data directory. The first failure is explicitly injected. The receipt identifies native evidence, route and transport observations, cache status, wall-clock timing, and process memory sampling coverage. Interpret comparisons against the predeclared cold, hot or single-source-failure ceilings as measurements of the D1 substage. Full-request assessment additionally requires the original request interval, all stages and complete counters.
+
+## 问题驱动的方法上下文与冻结原文定位（2026-12-05）
+
+`research/runtime_inputs.py` 的自动方法查询使用本次问题、研究角色及已知反证焦点；显式提供的 run/query 保持原值。候选匹配在既有有界集合内覆盖名称、决策问题、原则、适用条件、失效条件和限制，重复字段不重复加分。LLM 继续判断适用性；运行时不为召回新增模型轮次、向量数据库或全量方法注入。
+
+`knowledge/provider.py` 区分无相关候选、候选受字节预算限制、受估算 token 预算限制以及部分入选。回执保留 candidate/selected 数量和实际调用耗时；缓存命中也计算入口至结果的已观测时间，未知真实 token 保持空值。预算缺口只限制本次上下文，不使已经完成的公司研究失效。
+
+`research-team-task-context` 的可选 `literal_query` 仅在当前角色已经绑定的一份冻结文本中定位，返回准确 offset、有界命中窗口和下一位置，保留原来源及对象哈希。扫描是单文本线性工作，不执行任意正则或跨库搜索；多个命中分别列出，原 offset 展开仍可用于核表头、单位、否定和前后文。错误角色、对象版本或哈希继续由原边界拒绝。
+
+## 只读验证与共享写对象隔离（2026-12-05）
+
+`research/validation_cache.py` 在查询已保存的验证证明之前先核对登记源对象的真实 CAS 内容；不能用命中的旧证明掩盖被破坏的原字节。只读路径未命中时执行完整语义验证并返回本次内存证明；命中时重验源 CAS 并复用既有证明。两条路径均不登记工件、不创建对象或开启写事务。
+
+`investor_orchestration/output_validation.py` 保留原可写 StateStore/ObjectStore 用于合法的证明和原稿登记；只读领域验证获得同一对象根的独立只读视图。构造Committee、AgentObservabilityService诊断读取器等只读消费者时，先核绑定数据库身份，再创建同一对象根的独立只读视图，保留外层可写对象的访问能力。这里没有第二份事实数据库或原件副本；差异只在访问能力和对象实例。验证回归同时检查“只读验证完成且无写入”和“外层合法写入仍然可用”。
+
+## 开发合同的单一责任（2026-12-05）
+
+工作包 ID、标题、顺序、状态、owner lane、依赖以及 Markdown/YAML 一致性由现有 `test_document_governance.py` 统一验证。其他合同测试保留自己独有的资金、来源、CLI、发布与范围义务，不重复绑定同义长句。配置默认值以 `configs/research_team.yaml` 为准，文档不复制易漂移的数字。风险分级、独立缺陷审查和有界 runner 继续沿现有开发入口执行。

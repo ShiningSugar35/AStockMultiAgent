@@ -71,8 +71,9 @@ def test_import_linter_default_cache_stays_in_quality_cache(
 ) -> None:
     monkeypatch.setattr(run_local_quality, "ROOT", tmp_path)
     arguments = ["--no-logo"]
-    assert run_local_quality._import_linter_arguments(arguments) == [
-        "--cache-dir", str(tmp_path / ".ai-bridge" / "quality-cache" / "import-linter"),
+    assert run_local_quality._import_linter_arguments(arguments, run_id="fixture-run") == [
+        "--cache-dir",
+        str(tmp_path / "runtime" / "cache" / "quality" / "fixture-run" / "import-linter"),
         "--no-logo",
     ]
     assert arguments == ["--no-logo"]
@@ -84,8 +85,10 @@ def test_import_linter_rejects_redirected_default_cache(
     monkeypatch.setattr(run_local_quality, "ROOT", tmp_path)
     monkeypatch.setattr(run_local_quality, "path_has_redirect", lambda root, path: True)
     with pytest.raises(ValueError, match="without redirects"):
-        run_local_quality._import_linter_arguments([])
-    assert run_local_quality._import_linter_arguments(["--no-cache"]) == ["--no-cache"]
+        run_local_quality._import_linter_arguments([], run_id="fixture-run")
+    assert run_local_quality._import_linter_arguments(
+        ["--no-cache"], run_id="fixture-run",
+    ) == ["--no-cache"]
 
 
 @pytest.mark.parametrize("arguments", [
@@ -94,7 +97,9 @@ def test_import_linter_rejects_redirected_default_cache(
     ["--cache-dir=custom-cache"],
 ])
 def test_import_linter_preserves_explicit_cache_choice(arguments: list[str]) -> None:
-    assert run_local_quality._import_linter_arguments(arguments) == arguments
+    assert run_local_quality._import_linter_arguments(
+        arguments, run_id="fixture-run",
+    ) == arguments
 
 
 def test_success_keeps_compatible_receipt_and_cleans_owned_scratch(
@@ -273,7 +278,7 @@ def test_runner_coordinator_death_reaps_the_owned_tree(tmp_path: Path) -> None:
         owner = json.loads((directory / "owner.json").read_text(encoding="utf-8"))
         assert owner["status"] == "RUNNING"
         scratch = Path(owner["scratch_dir"])
-        assert scratch.is_relative_to(ROOT / ".scratchpad")
+        assert scratch.is_relative_to(ROOT / "runtime" / "runs")
         assert scratch.name == "quality-" + first_line["run_id"]
         shutil.rmtree(scratch)
     finally:
@@ -289,20 +294,25 @@ def test_redirected_cache_is_rejected_before_starting_a_command(
     original = run_local_quality.path_has_redirect
 
     def redirected_cache(root: Path, path: Path) -> bool:
-        cache = root / ".ai-bridge" / "quality-cache"
+        cache = root / "runtime" / "cache" / "quality"
         return path == cache or cache in path.parents or original(root, path)
 
-    monkeypatch.setattr(run_local_quality, "path_has_redirect", redirected_cache)
-    code, result, _ = _run(
-        tmp_path, monkeypatch,
-        f"from pathlib import Path; Path({str(marker)!r}).write_text('unexpected')",
-    )
+    def forbidden_worker(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("a rejected output path must never create a worker")
 
-    assert code != 0
-    assert result["status"] == "FAILED"
-    assert result["error_type"] == "ValueError"
-    assert result["worker_pid"] is None
-    assert result["temporary_cleanup"] == "REMOVED"
+    monkeypatch.setattr(run_local_quality, "ROOT", tmp_path)
+    monkeypatch.setattr(run_local_quality, "path_has_redirect", redirected_cache)
+    monkeypatch.setattr(run_local_quality, "KillableResearchWorker", forbidden_worker)
+    with pytest.raises(ValueError, match="without redirects"):
+        run_local_quality.run_quality(
+            "python",
+            ["-c", f"from pathlib import Path; Path({str(marker)!r}).write_text('unexpected')"],
+            timeout_seconds=20, max_output_bytes=8192,
+        )
+
+    # Prelaunch rejection creates neither an owned run nor an unsafe output receipt.
+    assert not (tmp_path / ".ai-bridge").exists()
+    assert not (tmp_path / "runtime").exists()
     assert not marker.exists()
 
 
@@ -412,7 +422,8 @@ def test_layout_legacy_entries_do_not_block_success(
     code, result, _ = _run(
         tmp_path, monkeypatch,
         "from pathlib import Path; "
-        "p=Path('runtime/state.sqlite-wal'); p.parent.mkdir(); p.write_bytes(b'sidecar')",
+        "p=Path('runtime/state.sqlite-wal'); p.parent.mkdir(exist_ok=True); "
+        "p.write_bytes(b'sidecar')",
     )
     assert code == 0 and result["status"] == "COMPLETED"
     layout = result["workspace_layout"]

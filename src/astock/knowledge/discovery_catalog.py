@@ -26,7 +26,7 @@ class KnowledgeDiscoveryCatalogCompiler:
 
     def __init__(self, state: StateStore, objects: ObjectStore) -> None:
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
 
     def compile(
         self,

@@ -28,14 +28,13 @@ from astock.investor_orchestration.models import (
     CapabilityCoverageReceipt,
     DatePrecision,
     InvestorRequestEnvelope,
-    InvestorSessionPreflightReceipt,
     MarketRegimeFeatureSnapshot,
     PortfolioLane,
     SideEffectClass,
 )
 from astock.investor_orchestration.paper_operations import PaperPreparationReceiptService
 from astock.investor_orchestration.regime import MarketRegimeService
-from astock.investor_orchestration.scenarios import BusinessScenario, ScenarioContractRunner
+from astock.investor_orchestration.scenarios import ScenarioContractRunner
 from astock.investor_orchestration.service import InvestorOrchestrationService
 from astock.investor_orchestration.store import InvestorOrchestrationStore
 from astock.investor_orchestration.subjects import ResearchSubjectRegistryService
@@ -178,6 +177,7 @@ class RecordedBank:
     question_time: datetime
     handlers: dict[str, CapabilityHandler]
     portfolio_history: Callable[..., _History]
+    register_committee_for: Callable[[InvestorRequestEnvelope], str]
 
 
 def _register_model(
@@ -1777,6 +1777,7 @@ def _build_economic_bank(root: Path) -> RecordedBank:
     handlers["PAPER"] = paper_handler
     return RecordedBank(
         bank.store, bank.state, bank.objects, question_time, handlers, bank.portfolio_history,
+        bank.register_committee_for,
     )
 
 
@@ -1933,6 +1934,7 @@ def _build_recorded_bank(root: Path) -> RecordedBank:
         "FORECAST_VALUATION": bundle.valuation_pack_artifact_id,
         "RED_TEAM": role_ids["investment-red-team"],
         "PORTFOLIO": portfolio_id,
+        "COMMITTEE": committee_id,
         "HOLDING_REVIEW": holding_review_id,
         "FULL_MARKET": full_market_id,
         "ETF": etf_id,
@@ -1947,23 +1949,18 @@ def _build_recorded_bank(root: Path) -> RecordedBank:
         for capability_id, artifact_id in artifact_by_capability.items()
     }
 
-    def adjudicate(
-        request: InvestorRequestEnvelope, _: InvestorSessionPreflightReceipt,
-    ) -> CapabilityExecutionResult:
-        artifact_id = committee_id
-        if is_current_allocation_research(request):
-            artifact_id = _committee_artifact(
-                state, objects, research_artifacts=research_artifacts, financial_id=financial_id,
-                evidence_id=evidence_id, valuation_id=bundle.valuation_pack_artifact_id,
-                as_of=request.analysis_as_of, mandate=request,
-            )
-        return CapabilityExecutionResult(artifact_ids=(artifact_id,))
-
-    handlers["COMMITTEE"] = adjudicate
+    def register_committee_for(request: InvestorRequestEnvelope) -> str:
+        return _committee_artifact(
+            state, objects, research_artifacts=research_artifacts, financial_id=financial_id,
+            evidence_id=evidence_id, valuation_id=bundle.valuation_pack_artifact_id,
+            as_of=request.analysis_as_of, mandate=request,
+        )
     # Freeze the user request only after the recorded research inputs exist.
     # This keeps the fixture PIT-causal instead of creating evidence after the decision cutoff.
     question_time = datetime.now(UTC)
-    return RecordedBank(store, state, objects, question_time, handlers, portfolio_history)
+    return RecordedBank(
+        store, state, objects, question_time, handlers, portfolio_history, register_committee_for,
+    )
 
 
 @pytest.fixture(scope="module")
@@ -1987,8 +1984,16 @@ READ_SCENARIO_IDS = (
 )
 
 
-def _holding_context(scenario: BusinessScenario) -> dict[str, bool]:
-    return {"full_research_holding_context": True} if "HOLDING_REVIEW" in scenario.required else {}
+# Controlled user questions about the fixture's recorded HOLD decision and research portfolio.
+# The scenario titles alone do not assert the user's ownership. These are synthetic inputs.
+_RECORDED_PORTFOLIO_QUESTIONS = {
+    31: "请评估我的持仓组合，总体风险有多大？",
+    32: "我的持仓组合是否过度集中在某个行业？",
+    33: "我的持仓组合里，哪些股票贡献的风险最大，该如何调整？",
+    66: "当前宏观政策会怎样影响我的持仓？",
+    75: f"我持有{COMPANY}，大股东质押比例高，对这笔持仓有什么影响？",
+    76: f"我持有{COMPANY}，管理层频繁减持，我需要调整这笔持仓吗？",
+}
 
 
 @pytest.mark.parametrize("scenario_id", READ_SCENARIO_IDS)
@@ -2009,16 +2014,22 @@ def test_recorded_read_scenarios_run_through_real_registered_domains(
         request_id=f"business-e2e-{scenario_id}",
         question_time=recorded_bank.question_time,
         user_timezone="Asia/Shanghai",
-        raw_text=scenario.title,
+        raw_text=_RECORDED_PORTFOLIO_QUESTIONS.get(scenario_id, scenario.title),
         normalized_intent=scenario.intent,
         side_effect=SideEffectClass.READ,
-        metadata=_holding_context(scenario),
         entity_ids=(
             (COMPANY, "XSHG:510300") if scenario_id in {45, 91, 92, 93, 94} else (COMPANY,)
         ),
         idempotency_key=f"business-e2e-{scenario_id}",
     )
-    result = runner.run(scenario_id, request, handlers=recorded_bank.handlers)
+    handlers = dict(recorded_bank.handlers)
+    if is_current_allocation_research(request):
+        orchestration.prepare(request, scenario_requirements=scenario.requirement_map())
+        decision_id = recorded_bank.register_committee_for(request)
+        handlers["COMMITTEE"] = lambda _request, _preflight: CapabilityExecutionResult(
+            artifact_ids=(decision_id,),
+        )
+    result = runner.run(scenario_id, request, handlers=handlers)
     assert result.failures == ()
     assert not result.answer.degraded
     if scenario_id == 36:
@@ -2258,17 +2269,28 @@ def test_recorded_economic_scenarios_preserve_lane_and_operation_contracts(
         PROJECT_ROOT / "configs" / "business_scenarios_v1.yaml",
     )
     scenario = runner.manifest.get(scenario_id)
+    question = scenario.title
+    if scenario_id == 12:
+        repository = ExternalAccountRepository(economic_bank.state, economic_bank.objects)
+        projection = repository.projection("holding-read", as_of=economic_bank.question_time)
+        position, = projection.positions
+        question = (
+            f"我持有{position.quantity}股，成本价{position.average_cost_cny}元，目前盈亏如何？"
+        )
+    elif scenario_id == 13:
+        # The user's month-only purchase statement is the input to the provisional account lane.
+        question = "我买过这只股票，2026年5月以30元买了1000股，现在如何处理？"
     request = InvestorRequestEnvelope(
         request_id=f"business-e2e-{scenario_id}",
         question_time=economic_bank.question_time,
         user_timezone="Asia/Shanghai",
-        raw_text=scenario.title,
+        raw_text=question,
         normalized_intent=scenario.intent,
         side_effect=ECONOMIC_SIDE_EFFECTS[scenario_id],
         entity_ids=(COMPANY,),
         account_id=ECONOMIC_ACCOUNTS.get(scenario_id),
         idempotency_key=f"business-e2e-{scenario_id}",
-        metadata={"scenario_id": scenario_id, **_holding_context(scenario)},
+        metadata={"scenario_id": scenario_id},
     )
     opposite_before = _economic_table_snapshot(
         economic_bank.state,

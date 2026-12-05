@@ -139,6 +139,22 @@ def test_real_multi_account_read_benchmark_preserves_both_lanes(tmp_path: Path) 
     assert result["economic_before"] == result["economic_after_reads"]
     assert result["economic_after_intentional_fixture_mutation"] == result["economic_final"]
     assert result["economic_before"] != result["economic_final"]
+    # Preflight may advance a readable-document cursor without changing economic rows.
+    from contextlib import closing
+
+    from astock.core.state import StateStore
+
+    state = StateStore(tmp_path / "smoke" / "state.sqlite", read_only=True)
+    with closing(state.connect()) as connection:
+        watermarks = connection.execute(
+            "SELECT w.account_id,w.applied_seq,MAX(c.commit_seq) "
+            "FROM external_account_projection_watermark w "
+            "JOIN external_account_commit c ON c.account_id=w.account_id "
+            "WHERE w.projection=? GROUP BY w.account_id,w.applied_seq",
+            ("position_documents",),
+        ).fetchall()
+    assert {row[0] for row in watermarks} == {"actual-0", "actual-1"}
+    assert all(row[1] == row[2] for row in watermarks)
     assert result["economic_before"]["external_account_event"]["row_count"] == 9
     assert result["economic_before"]["paper_account"]["row_count"] == 2
     assert result["phases"]["cold"]["cache_hits"] == 0

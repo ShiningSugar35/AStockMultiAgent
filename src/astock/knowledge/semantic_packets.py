@@ -66,7 +66,7 @@ class SemanticPacketService:
         prompt_file: Path,
     ) -> None:
         self.repository = repository
-        self.object_store = object_store
+        self.object_store = object_store.bind_state(repository.state)
         self.parquet_store = parquet_store
         self.runtime_root = runtime_root.resolve()
         self.prompt_file = prompt_file.resolve()

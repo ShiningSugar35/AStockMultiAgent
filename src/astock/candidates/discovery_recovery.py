@@ -82,7 +82,7 @@ class DiscoveryRecoveryService:
     ) -> None:
         self.paths = paths
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
         self.acquisition_factory = acquisition_factory
         self.monotonic = monotonic
 

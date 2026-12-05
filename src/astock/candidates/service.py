@@ -70,7 +70,7 @@ class CandidateScanService:
         input_verifier: CandidateInputVerifier | None = None,
     ) -> None:
         self.repository = repository
-        self.objects = objects
+        self.objects = objects.bind_state(repository.state)
         self.parquet = parquet
         self.config = config
         self.input_verifier = input_verifier or ProductionCandidateInputVerifier(

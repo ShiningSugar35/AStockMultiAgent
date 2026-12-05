@@ -56,7 +56,6 @@ _FULL_RESEARCH_DECISION_PATTERNS = (
         r"推荐|买什么|买哪些|怎么买|怎么配置|值得买|能不能买|能买吗|可以买吗|"
         r"买入价|卖出价|买入区间|仓位|投资组合|止损|加仓|减仓|清仓|目标价"
     ),
-    re.compile(r"(?:选|挑).{0,12}(?:\d+|[一二三四五六七八九十]+).{0,6}(?:只|支|个)?股票"),
     re.compile(
         r"(?:持仓|持有|已经买|已买|买过|成本|浮亏|浮盈).{0,24}"
         r"(?:怎么办|怎么处理|要不要|是否继续|继续持有|卖出|加仓|减仓|清仓|止损|持有多久)"
@@ -81,12 +80,23 @@ _LEGACY_FULL_RESEARCH_INPUT_ALIASES = frozenset(
 )
 
 _HOLDING_CONTEXT_PATTERNS = (
-    re.compile(r"持仓|持有|我有.{0,8}(?:股|股票)|已经买|已买|买过|成本价|浮亏|浮盈|减仓|加仓|清仓"),
+    re.compile(
+        r"(?:我|本人|本账户)(?:的|目前|当前|现在|已经|仍然|还|已)?"
+        r"(?:持有|持仓|有\s*\d+(?:\.\d+)?\s*万?股|买过|买了|已买|成本价|浮亏|浮盈)|"
+        r"^\s*(?:目前|当前|现有|现在)?持有\s*(?:\d+(?:\.\d+)?\s*万?股|标的)|"
+        r"^\s*(?:已买|已经买)(?:入|了)?\s*\d+(?:\.\d+)?\s*万?股|"
+        r"^\s*(?:(?:目前|当前|现有|所有)持仓|持仓|之前买过|已买入|浮亏|浮盈)"
+    ),
     re.compile(
         r"\b(?:my (?:holding|position)|existing (?:holding|position)|already (?:own|bought)|"
-        r"trim (?:my )?position|add to (?:my )?position|exit (?:my )?position)\b",
+        r"trim my position|add to my position|exit my position)\b",
         re.IGNORECASE,
     ),
+)
+
+_NON_OWNERSHIP_CONTEXT = re.compile(
+    r"如果|假如|假设|若|打算|计划|准备|拟|尚未|没有|并未|未曾|不再|不曾|未持|不持|"
+    r"\b(?:if|suppose|hypothetically|plan to|do not|don't|no longer)\b", re.IGNORECASE,
 )
 
 
@@ -95,10 +105,6 @@ _BROAD_RECOMMENDATION_PATTERNS = (
         r"推荐(?:几只|几支|股票|标的|组合|一组|一些)|推荐.{0,8}(?:可买|值得买).{0,6}(?:股票|标的)|买什么|买哪些|"
         r"有哪些.{0,10}(?:可买|值得买)|投资组合|组合(?:推荐|配置)|怎么配置|"
         r"配(?:置)?其他(?:股票|标的)|(?:再|另外)(?:推荐|选|挑).{0,8}(?:股票|标的)"
-    ),
-    re.compile(
-        r"(?:选|挑|推荐)\s*(?:\d+|[一二三四五六七八九十]+)\s*(?:只|支|个)?"
-        r"(?:股|股票|标的)"
     ),
     re.compile(
         r"\b(?:stock picks?|what (?:stocks? )?to buy|recommend (?:some )?stocks?|"
@@ -110,6 +116,7 @@ _BROAD_RECOMMENDATION_PATTERNS = (
 _CHINESE_SMALL_INTEGERS = {
     "一": 1,
     "二": 2,
+    "两": 2,
     "三": 3,
     "四": 4,
     "五": 5,
@@ -122,10 +129,13 @@ _CHINESE_SMALL_INTEGERS = {
 
 
 def requested_recommendation_count(raw_text: str) -> int | None:
+    # Modifiers apply only after a classifier and cannot consume another asset or quantity.
     match = re.search(
-        r"(?:选|挑|推荐)\s*(\d+|[一二三四五六七八九十]+)\s*(?:只|支|个)?"
-        r"(?:股|股票|标的)",
-        raw_text,
+        r"(?:选|挑|推荐)(?:出)?[ \t]*(\d+|[一二三四五六七八九十两]+)[ \t]*"
+        r"(?:(?:只|支|个)[ \t]*(?:(?:适合|可以|值得)?(?:分批|逐步|长期|短期)?"
+        r"(?:加仓|买入|配置|持有|投资)的|(?:低估值|高股息|低波动|优质)的?)?)?"
+        r"(?:股票|标的|股)(?!票|型?基金|型?ETF|指|权|债|份|东|市|息)",
+        raw_text, re.IGNORECASE,
     )
     if match is None:
         return None
@@ -146,11 +156,11 @@ def requested_recommendation_count(raw_text: str) -> int | None:
 def recommendation_quantity_targets(raw_text: str) -> tuple[int, int] | None:
     """Return minimum/target counts only for broad stock-picking requests."""
     text = raw_text.strip()
-    if not any(pattern.search(text) is not None for pattern in _BROAD_RECOMMENDATION_PATTERNS):
-        return None
     explicit = requested_recommendation_count(text)
     if explicit is not None:
         return explicit, explicit
+    if not any(pattern.search(text) is not None for pattern in _BROAD_RECOMMENDATION_PATTERNS):
+        return None
     return 0, 0  # An unrestricted market search has no minimum purchase quota.
 
 
@@ -179,7 +189,9 @@ def requires_full_research_recommendation(
     if normalized_intent is not RequestIntent.RESEARCH:
         return False
     text = raw_text.strip()
-    return any(pattern.search(text) is not None for pattern in _FULL_RESEARCH_DECISION_PATTERNS)
+    return requested_recommendation_count(text) is not None or any(
+        pattern.search(text) is not None for pattern in _FULL_RESEARCH_DECISION_PATTERNS
+    )
 
 
 def requires_existing_holding_context(raw_text: str, intent: RequestIntent | str) -> bool:
@@ -187,7 +199,13 @@ def requires_existing_holding_context(raw_text: str, intent: RequestIntent | str
     if intent_value == "HOLDING_DECISION":
         return True
     text = raw_text.strip()
-    return any(pattern.search(text) is not None for pattern in _HOLDING_CONTEXT_PATTERNS)
+    # Qualify the assertion within its clause so a later horizon cannot erase ownership.
+    for clause in re.split(r"[，,。；;！？!?\n]", text):
+        for pattern in _HOLDING_CONTEXT_PATTERNS:
+            for match in pattern.finditer(clause):
+                if not _NON_OWNERSHIP_CONTEXT.search(clause[:match.end()]):
+                    return True
+    return False
 
 
 class CapabilityRequirement(StrEnum):
@@ -297,6 +315,12 @@ class InvestorRequestEnvelope(StrictModel):
     decision_time: datetime | None = None
     parent_request_id: str | None = None
     decision_freeze_artifact_id: str | None = None
+    supersedes_request_id: str | None = Field(
+        default=None, min_length=1, exclude_if=lambda v: v is None,
+    )
+    supersedes_request_hash: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda v: v is None,
+    )
     user_timezone: str
     market_timezone: str = "Asia/Shanghai"
     raw_text: str
@@ -331,6 +355,10 @@ class InvestorRequestEnvelope(StrictModel):
             raw.get("recommendation_count") is not None and intent == RequestIntent.RESEARCH
             and side_effect in {SideEffectClass.READ, SideEffectClass.NONE}
         )
+        metadata = dict(raw.get("metadata") or {})
+        stored_holding = metadata.get("full_research_holding_context", False)
+        if type(stored_holding) is not bool:
+            raise ValueError("full_research_holding_context must be a boolean")
         if not semantic_pick and not requires_full_research_recommendation(
             text, intent, side_effect
         ):
@@ -338,11 +366,10 @@ class InvestorRequestEnvelope(StrictModel):
         intent_value = _intent_value(intent)
         routed = dict(raw)
         routed["normalized_intent"] = RequestIntent.FULL_RESEARCH_RECOMMENDATION
-        metadata = dict(routed.get("metadata") or {})
         if intent_value != RequestIntent.FULL_RESEARCH_RECOMMENDATION.value:
             metadata.setdefault("full_research_routed_from", intent_value)
         metadata["full_research_router_policy"] = "full-research-recommendation-v1"
-        holding_context = requires_existing_holding_context(text, intent)
+        holding_context = stored_holding or requires_existing_holding_context(text, intent)
         if holding_context:
             metadata["full_research_holding_context"] = True
         quantity_targets = None if holding_context else recommendation_quantity_targets(text)
@@ -399,6 +426,12 @@ class InvestorRequestEnvelope(StrictModel):
                 raise ValueError("decision_time must be timezone-aware")
             if self.decision_time < self.question_time:
                 raise ValueError("analysis time cannot precede the original question")
+        if bool(self.supersedes_request_id) != bool(self.supersedes_request_hash):
+            raise ValueError(
+                "a correction requires both the prior request identity and its frozen hash"
+            )
+        if self.supersedes_request_id == self.request_id:
+            raise ValueError("a correction must use a new request identity")
         if self.parent_request_id == self.request_id:
             raise ValueError("derived request cannot overwrite its parent request")
         return self
@@ -457,6 +490,12 @@ class LaneSnapshot(StrictModel):
     open_orders: tuple[OrderView, ...] = ()
     pending_settlements: tuple[PendingSettlementView, ...] = ()
     cash_by_account: dict[str, Decimal | None] = Field(default_factory=dict)
+    buying_power_by_account: dict[str, Decimal | None] = Field(
+        default_factory=dict, exclude_if=lambda value: not value,
+    )
+    withdrawable_by_account: dict[str, Decimal | None] = Field(
+        default_factory=dict, exclude_if=lambda value: not value,
+    )
     frozen_cash: Decimal | None = None
     known_cash: Decimal | None = None
     unknown_cash: bool = True

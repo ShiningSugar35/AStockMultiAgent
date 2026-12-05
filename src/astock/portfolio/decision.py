@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+import re
+import sqlite3
+from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
 from math import floor
 from pathlib import Path
@@ -17,6 +19,7 @@ from astock.core.hashing import canonical_json_bytes, content_hash, sha256_bytes
 from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore
 from astock.external_accounts import ExternalAccountRepository
+from astock.investor_orchestration.models import InvestorRequestEnvelope, SideEffectClass
 from astock.local_portfolio import LocalPortfolioService
 from astock.paper_trading.operation import PaperTradingRuleBook, load_paper_trading_rules
 from astock.paper_trading.replay import load_fee_schedule
@@ -25,6 +28,7 @@ from astock.portfolio.service import PortfolioService, _History
 from astock.schemas.external_accounts import (
     ExternalAccountEventDraft,
     ExternalAccountEventType,
+    ExternalAccountInflowPlan,
 )
 from astock.schemas.knowledge import PositionAction
 from astock.schemas.market import InstrumentType, Market, SourceClass
@@ -85,7 +89,7 @@ class PortfolioDecisionService:
         project_root: Path,
     ) -> None:
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
         self.local_portfolio = local_portfolio
         self.external_accounts = ExternalAccountRepository(state, objects)
         self.portfolio = portfolio
@@ -94,6 +98,170 @@ class PortfolioDecisionService:
         self.rebalance_policy = RebalanceBandPolicy.model_validate(
             self._config["rebalance_band_policy"]
         )
+
+    def _declared_reference(
+        self, capture: UserDeclaredTradeCapture, account_id: str | None,
+    ) -> dict[str, object] | None:
+        if account_id is None or not capture.symbol or not capture.market:
+            return None
+        if self.external_accounts.get_account(account_id) is None:
+            return None
+        cutoff = capture.occurred_at or capture.declared_at
+        view = self.external_accounts.projection(account_id, as_of=cutoff)
+        position = next((p for p in view.positions if (p.market, p.symbol) == (
+            capture.market, capture.symbol,
+        )), None)
+        if position is None:
+            return None
+        events = self.external_accounts.list_events(account_id, as_of=cutoff)
+        from astock.investor_orchestration.position_trade_history import _active_external_events
+
+        prior = next((
+            row for row in reversed(_active_external_events(events))
+            if row.event_type == ExternalAccountEventType.TRADE and row.market == capture.market
+            and row.symbol == capture.symbol and row.price_cny is not None
+        ), None)
+        return {
+            "last_reported_trade_price_cny": str(prior.price_cny) if prior else None,
+            "last_reported_trade_at": prior.occurred_at.isoformat() if prior else None,
+            "source_event_id": prior.event_id if prior else None,
+            "account_id": account_id, "market": capture.market.value, "symbol": capture.symbol,
+            "reference_quantity": position.quantity, "as_of": cutoff.isoformat(),
+            "basis": "RECORDED_POSITION_ONLY",
+        }
+
+    def process_account_request(self, request: InvestorRequestEnvelope) -> dict[str, Any]:
+        """Route the declared fact and its optional research question independently."""
+        account_result = self.record_account_statement(request)
+        pieces = re.split(r"[；;。\n]", request.raw_text.strip(), maxsplit=1)
+        question = request.metadata.get("research_question") or (
+            pieces[1].strip() if len(pieces) > 1 else ""
+        )
+        if not isinstance(question, str) or not question or (
+            not request.metadata.get("research_question")
+            and not re.search(r"[？?]|研究|推荐|分析|配置|加仓|减仓|换仓|如何|是否|应该", question)
+        ):
+            return account_result
+        from astock.investor_orchestration.service import InvestorOrchestrationService
+        from astock.investor_orchestration.store import InvestorOrchestrationStore
+
+        research = InvestorRequestEnvelope.model_validate({
+            **request.model_dump(), "request_id": request.request_id + ":research",
+            "idempotency_key": request.idempotency_key + ":research",
+            "raw_text": question, "parent_request_id": request.request_id,
+            "normalized_intent": "RESEARCH", "side_effect": "READ",
+            "metadata": {key: value for key, value in request.metadata.items()
+                         if key not in {"account_statement", "research_question",
+                                        "research_artifacts"}},
+        })
+        service = InvestorOrchestrationService(InvestorOrchestrationStore(self.state.path))
+        artifacts = request.metadata.get("research_artifacts", {})
+        if research.research_mode == "CURRENT":
+            coverage = service.execute_current_registered(research, artifacts=artifacts).coverage
+        else:
+            _, _, coverage = service.execute_registered(research, artifacts=artifacts)
+        return {**account_result, "research_request_id": research.request_id,
+                "research_intent": research.normalized_intent.value,
+                "research_coverage_receipt_id": coverage.receipt_id}
+
+    def record_account_statement(self, request: InvestorRequestEnvelope) -> dict[str, Any]:
+        """Capture the authorized account clause independently of a research question."""
+        raw_id, digest = self._freeze(
+            "ExternalAccountStatement", "external-account-statement-v1",
+            request.model_dump(mode="json"),
+        )
+        result: dict[str, Any] = {
+            "statement_artifact_id": raw_id,
+            "research_intent": request.normalized_intent.value,
+            "request_id": request.request_id,
+        }
+        if request.side_effect is not SideEffectClass.EA_WRITE:
+            return {**result, "status": "NO_ACCOUNT_WRITE"}
+        accounts = [item.account_id for item in self.external_accounts.list_accounts()]
+        account = request.account_id or (accounts[0] if len(accounts) == 1 else None)
+        if account not in accounts:
+            return {**result, "status": "NEEDS_INFO", "missing": ["account_id"]}
+        clause = request.metadata.get("account_statement", {})
+        if not isinstance(clause, dict):
+            raise ValueError("account_statement must be an object")
+        text = re.split(r"[；;。\n]", request.raw_text.strip(), maxsplit=1)[0].strip()
+        today = re.fullmatch(
+            r"今天(?:已)?(?:向证券账户入金|转入证券账户)([0-9]+(?:\.[0-9]{1,2})?)元", text,
+        )
+        plan_match = re.fullmatch(
+            r"从(\d{4}-\d{2}-\d{2})起每月(?:计划)?向证券账户(?:转入|入金)"
+            r"([0-9]+(?:\.[0-9]{1,2})?)元", text,
+        )
+        trade_match = re.fullmatch(
+            r"今天(?:已)?(买入|卖出)(\d{6})(?:[，, ]*(\d+)股)?"
+            r"(?:[，, ]*成交价([0-9]+(?:\.[0-9]+)?)元)?"
+            r"(?:[，, ]*(?:成交金额|金额)([0-9]+(?:\.[0-9]{1,2})?)元)?", text,
+        )
+        when = None
+        precision = "UNKNOWN"
+        if len(request.resolved_dates) == 1:
+            resolved = request.resolved_dates[0]
+            when = resolved.exact_timestamp
+            if when is None and resolved.civil_date:
+                when = datetime.combine(
+                    resolved.civil_date, time.min, ZoneInfo(resolved.user_timezone),
+                )
+            precision = resolved.precision.value
+        elif today or trade_match:
+            local = request.question_time.astimezone(ZoneInfo(request.user_timezone))
+            when = datetime.combine(local.date(), time.min, local.tzinfo)
+            precision = "DATE_ONLY"
+        kind = clause.get("kind") or ("CONFIRMED_DEPOSIT" if today else None)
+        values = clause.get("fields", {})
+        if not isinstance(values, dict):
+            raise ValueError("account_statement fields must be an object")
+        if not clause and plan_match:
+            kind = "PLANNED_INFLOW"
+            effective = datetime.fromisoformat(plan_match[1]).replace(
+                tzinfo=ZoneInfo(request.user_timezone)
+            )
+            values = {"plan_id": content_hash(request.idempotency_key), "revision": 1,
+                      "frequency": "MONTHLY", "effective_at": effective,
+                      "amount_cny": plan_match[2]}
+        if not clause and trade_match:
+            kind = "TRADE"
+            symbol = trade_match[2]
+            position_view = self.external_accounts.projection(account, as_of=request.question_time)
+            matches = [item for item in position_view.positions if item.symbol == symbol]
+            values = {"side": "SELL" if trade_match[1] == "卖出" else "BUY", "symbol": symbol,
+                      "market": matches[0].market if len(matches) == 1 else None,
+                      "quantity": trade_match[3], "price_cny": trade_match[4],
+                      "declared_amount_cny": trade_match[5]}
+        if kind == "TRADE":
+            capture = UserDeclaredTradeCapture.model_validate({
+                **values, "account_id": account, "raw_statement": request.raw_text,
+                "declared_at": request.question_time, "declaration_id": request.idempotency_key,
+                "occurred_at": when, "occurred_at_precision": precision,
+            })
+            receipt = self.import_declared_trade(capture)
+            return {**result, "status": receipt.status.value,
+                    "receipt": receipt.model_dump(mode="json")}
+        if kind == "PLANNED_INFLOW":
+            plan = ExternalAccountInflowPlan.model_validate({
+                **values, "account_id": account, "created_at": request.question_time,
+            })
+            saved = self.external_accounts.save_inflow_plan(plan)
+            return {**result, "status": "PLAN_RECORDED", "plan": saved.model_dump(mode="json")}
+        amount = values.get("amount_cny") if values else today.group(1) if today else None
+        if kind != "CONFIRMED_DEPOSIT" or amount is None or when is None:
+            return {**result, "status": "NEEDS_INFO",
+                    "missing": ["confirmed_event_amount_and_date"]}
+        event = ExternalAccountEventDraft.model_validate({
+            "account_id": account, "event_type": "CASH_DEPOSIT", "amount_cny": amount,
+            "occurred_at": when, "occurred_at_precision": precision,
+            "available_to_system_at": request.question_time, "created_at": request.question_time,
+            "source_artifact_hash": digest,
+            "idempotency_key": "declaration:" + request.idempotency_key,
+        })
+        inserted, duplicates = self.external_accounts.append_drafts([event])
+        self.external_accounts.write_markdown_projection(self.local_portfolio.root.parent)
+        return {**result, "status": "RECORDED" if inserted else "DUPLICATE",
+                "event_ids": sorted(inserted or duplicates)}
 
     def import_declared_trade(
         self,
@@ -104,7 +272,24 @@ class PortfolioDecisionService:
             capture.schema_version,
             capture.model_dump(mode="json"),
         )
+        accounts = self.external_accounts.list_accounts()
+        account_id = capture.account_id
+        if account_id is None and len(accounts) <= 1:
+            account_id = accounts[0].account_id if accounts else "default"
+        if capture.price_cny is None and capture.quantity and capture.side and (
+            capture.net_cash_cny is not None and capture.trade_fee_cny is not None
+        ):
+            gross = (
+                capture.net_cash_cny + capture.trade_fee_cny if capture.side == "SELL"
+                else capture.net_cash_cny - capture.trade_fee_cny
+            )
+            if gross > 0:
+                capture = capture.model_copy(update={"price_cny": gross / capture.quantity})
         missing = capture.missing_fields()
+        if account_id is None or (
+            capture.account_id and self.external_accounts.get_account(account_id) is None
+        ):
+            missing.append("account_id")
         if missing:
             receipt = ExternalTradeImportReceipt(
                 receipt_id="external-trade-receipt:"
@@ -112,10 +297,12 @@ class PortfolioDecisionService:
                 status=DeclaredTradeValidationStatus.NEEDS_INFO,
                 capture_artifact_id=capture_id,
                 reason_codes=sorted(f"MISSING_{item.upper()}" for item in missing),
+                position_projection=self._declared_reference(capture, account_id),
                 created_at=capture.declared_at,
             )
             return self._persist_receipt(receipt, [capture_hash])
 
+        assert account_id is not None
         assert capture.market is not None
         assert capture.symbol is not None
         assert capture.side is not None
@@ -162,6 +349,26 @@ class PortfolioDecisionService:
             )
             return self._persist_receipt(receipt, [capture_hash])
 
+        withdrawable_at = capture.withdrawable_at
+        if (
+            withdrawable_at is None and capture.side == "SELL"
+            and instrument.instrument_type is InstrumentType.STOCK
+        ):
+            from astock.market_data.official_calendar import load_official_trading_calendar
+
+            calendar = load_official_trading_calendar(
+                self.project_root / "configs" / "official_trading_calendar.yaml"
+            )
+            if calendar.open_dates(capture.market, trade_date, trade_date):
+                for offset in range(1, 32):
+                    day = trade_date + timedelta(days=offset)
+                    sessions = calendar.open_dates(capture.market, day, day)
+                    if sessions is None:
+                        break
+                    if sessions:
+                        # Explicit broker evidence takes priority over the settlement day.
+                        withdrawable_at = datetime.combine(day, time.min, ZoneInfo("Asia/Shanghai"))
+                        break
         validation = ValidatedExternalTradeImport(
             capture_artifact_id=capture_id,
             instrument_id=instrument.instrument_id,
@@ -187,7 +394,7 @@ class PortfolioDecisionService:
             if self.objects.verify(instrument_hash):
                 input_hashes.append(instrument_hash)
         try:
-            if self.external_accounts.get_account("default") is None:
+            if not accounts and account_id == "default":
                 self.external_accounts.create_account(
                     account_id="default",
                     display_name="默认外部账户",
@@ -196,17 +403,23 @@ class PortfolioDecisionService:
             inserted_event_ids, duplicate_event_ids = self.external_accounts.append_drafts(
                 [
                     ExternalAccountEventDraft(
-                        account_id="default",
+                        account_id=account_id,
                         event_type=ExternalAccountEventType.TRADE,
                         occurred_at=capture.occurred_at,
+                        occurred_at_precision=capture.occurred_at_precision,
                         available_to_system_at=capture.declared_at,
                         market=capture.market,
                         symbol=capture.symbol,
                         side=cast(Any, capture.side),
                         quantity=capture.quantity,
                         price_cny=capture.price_cny,
+                        net_cash_cny=capture.net_cash_cny, trade_fee_cny=capture.trade_fee_cny,
+                        withdrawable_at=withdrawable_at,
                         source_artifact_hash=validation_hash,
-                        idempotency_key=f"validated-external:{validation_hash}",
+                        idempotency_key=(
+                            f"declaration:{capture.declaration_id}" if capture.declaration_id
+                            else f"validated-external:{validation_hash}"
+                        ),
                         note=f"user-declared:{capture_id}",
                         created_at=capture.declared_at,
                     )
@@ -229,28 +442,27 @@ class PortfolioDecisionService:
         reason_codes: list[str] = []
         position_projection: dict[str, object] | None = None
         try:
-            compatibility = self.local_portfolio.record_validated_external_trade(validation)
-            positions = cast(list[dict[str, object]], compatibility["positions"])
-            position_projection = next(
-                (
-                    item
-                    for item in positions
+            if account_id == "default":
+                # The economic event has committed. Serialize the legacy files' read/replay/write
+                # for competing imports, including retries of a committed event.
+                with self.state.transaction():
+                    compatibility = self.local_portfolio.record_validated_external_trade(validation)
+                positions = cast(list[dict[str, object]], compatibility["positions"])
+                position_projection = next((
+                    item for item in positions
                     if str(item["market"]) == capture.market.value
                     and str(item["symbol"]) == capture.symbol
-                ),
-                None,
-            )
-        except (OSError, ValueError):
+                ), None)
+        except (OSError, ValueError, sqlite3.Error):
             reason_codes.append("LEGACY_LOCAL_PROJECTION_REFRESH_FAILED")
         try:
             self.external_accounts.write_markdown_projection(
-                self.project_root,
-                as_of=capture.declared_at,
+                self.local_portfolio.root.parent, as_of=capture.declared_at,
             )
         except (OSError, ValueError):
             reason_codes.append("EXTERNAL_ACCOUNT_MARKDOWN_PROJECTION_REFRESH_FAILED")
         if position_projection is None:
-            projected = self.external_accounts.projection("default", as_of=capture.declared_at)
+            projected = self.external_accounts.projection(account_id, as_of=capture.declared_at)
             canonical_position = next(
                 (
                     item
@@ -1360,6 +1572,52 @@ class PortfolioDecisionService:
                 or self.portfolio.committee_rules.max_single_position
             ),
         )
+        shadow_budget = None
+        if request.shadow_budget_artifact_id is not None:
+            from astock.portfolio.regime_budget import (
+                ShadowRiskBudget,
+                derive_registered_shadow_budget,
+            )
+
+            budget_id = request.shadow_budget_artifact_id
+            bound = self.state.artifact_record(budget_id)
+            if not bound or bound["type"] != "ShadowRiskBudget" or (
+                bound["object_hash"] != request.shadow_budget_object_hash
+            ):
+                raise ValueError("shadow risk budget artifact identity mismatch")
+            shadow_budget = ShadowRiskBudget.model_validate_json(
+                self.objects.get_bytes(bound["object_hash"])
+            )
+            original = request.model_dump(
+                mode="json", exclude={"shadow_budget_artifact_id", "shadow_budget_object_hash"},
+            )
+            original_digest = sha256_bytes(canonical_json_bytes(original))
+            original_id = "PortfolioTransitionRequest:" + original_digest
+            if shadow_budget.decision_input_id != original_id:
+                raise ValueError("shadow budget is bound to a different transition request")
+            if shadow_budget.decision_at is None:
+                raise ValueError("shadow budget decision timestamp is missing")
+            reproduced, hashes = derive_registered_shadow_budget(
+                self.state, self.objects, decision_input_id=original_id,
+                overlay_id=shadow_budget.source_id, decision_at=shadow_budget.decision_at,
+                project_root=self.project_root, account_budget_version=shadow_budget.version,
+            )
+            if (shadow_budget != reproduced or bound["schema_version"] != shadow_budget.version
+                    or bound["input_hashes"] != sorted(set(hashes))
+                    or budget_id != f"ShadowRiskBudget:{bound['object_hash']}"):
+                raise ValueError("shadow budget disagrees with registered evidence")
+            if shadow_budget.frozen_nav * 100 != request.portfolio_nav_fen:
+                raise ValueError("shadow budget NAV differs from transition NAV")
+            source_ids.add(budget_id)
+            source_hashes.add(str(bound["object_hash"]))
+            max_total = min(max_total, float(shadow_budget.hard_cap_weight))
+            max_single = min(max_single, float(shadow_budget.max_single_weight))
+            exposure = sum(target_weights.values())
+            desired = min(max_total, float(shadow_budget.target_weight), exposure)
+            if exposure > 0:
+                target_weights = {
+                    key: weight * desired / exposure for key, weight in target_weights.items()
+                }
         if sum(target_weights.values()) > max_total + 1e-9:
             raise ValueError("target portfolio breaches total exposure/cash constraints")
         if max(target_weights.values(), default=0.0) > max_single + 1e-9:
@@ -1566,7 +1824,7 @@ class PortfolioDecisionService:
             current_weights, target_weights, max_total=max_total, max_single=max_single,
             max_group=float(self.portfolio.committee_rules.max_industry_exposure),
             rules=resolved_units, fees=fee_schedule, solver_policy=self._config["discrete_solver"],
-            check_risk=check_projected_risk,
+            check_risk=check_projected_risk, shadow_budget=shadow_budget,
             return_basis=(
                 "PARTIAL_GROSS_TOTAL_RETURN"
                 if any(item.corporate_action_release_id for item in histories) else "PRICE_ONLY"

@@ -330,7 +330,9 @@ class ScheduledInputCoverageService:
         self.store = store
         self.policy = ScheduledInputAuditPolicy.model_validate(policy.model_dump())
         self.state = StateStore(store.path)
-        self.objects = objects or ObjectStore(store.path.parent / "objects" / "sha256")
+        self.objects = (
+            objects or ObjectStore(store.path.parent / "objects" / "sha256")
+        ).bind_state(self.state)
         self.verifier = RegisteredOutputVerifier(store, self.objects)
         self.calendar = load_official_trading_calendar(
             resolve_project_root(module_file=Path(__file__))
@@ -1250,7 +1252,7 @@ class ScheduledInputCoverageService:
         )
 
         captures = OfficialMacroCaptureService(
-            self.store, object_store=ImmutableRawObjectStore(self.objects.root)
+            self.store, object_store=ImmutableRawObjectStore(self.objects.root, state=self.state)
         )
         sources: dict[str, str] = {}
         seen: set[tuple[str, str]] = set()

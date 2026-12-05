@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import math
 import uuid
-from collections.abc import Mapping
-from datetime import timedelta
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -24,6 +25,7 @@ from astock.investor_orchestration.regime_risk import (
 )
 from astock.investor_orchestration.store import InvestorOrchestrationStore
 from astock.investor_orchestration.utils import content_hash, utc_now
+from astock.portfolio.regime_budget import ShadowRiskBudget, risk_sleeve_volatility
 
 if TYPE_CHECKING:
     from astock.core.object_store import ObjectStore
@@ -202,6 +204,19 @@ class MarketRegimeService:
             if float(speculative[metric]) < float(neutral[metric]):
                 raise ValueError(f"SPECULATIVE_BULL cannot loosen {metric} beyond neutral")
 
+        budget = self.config["shadow_risk_budget"]
+        tiers = budget["tiers"]
+        weights = budget["target_weights"]
+        if (budget["version"] != "shadow-risk-budget-v1" or set(tiers) != expected_states
+                or set(weights) != {"DEFENSIVE", "NEUTRAL", "OFFENSIVE"}
+                or not set(tiers.values()) <= set(weights)
+                or not set(budget["no_increase_states"]) <= expected_states
+                or not 0 <= weights["DEFENSIVE"] < weights["NEUTRAL"] < weights["OFFENSIVE"] <= 1
+                or not 0 < budget["minimum_usable_volatility"] < 1
+                or not 0 <= budget["drawdown_start"] < budget["drawdown_full"] < 1
+                or not 0 <= budget["drawdown_residual_cap"] <= 1):
+            raise ValueError("invalid three-tier shadow budget policy")
+
         for source_state, row in transitions.items():
             if not isinstance(row, dict) or set(row) != expected_states:
                 raise ValueError(f"markov_transition[{source_state}] must cover every state")
@@ -371,6 +386,111 @@ class MarketRegimeService:
         if persist:
             self.store.save_regime_overlay(overlay)
         return overlay
+
+    def registered_shadow_overlay(
+        self, overlay_id: str, decision_at: datetime,
+    ) -> tuple[MarketRegimeSnapshotV2, RegimeDecisionOverlay]:
+        with self.store.connect() as connection:
+            row = connection.execute(
+                "SELECT payload_json FROM regime_decision_overlays WHERE overlay_id=? "
+                "AND julianday(created_at)<=julianday(?)", (overlay_id, decision_at.isoformat()),
+            ).fetchone()
+        if row is None:
+            raise ValueError("regime overlay unavailable at decision")
+        overlay = RegimeDecisionOverlay.model_validate_json(row[0])
+        snapshot = self.store.valid_regime_by_id(overlay.regime_snapshot_id, decision_at)
+        if overlay.overlay_id != overlay_id or snapshot is None:
+            raise ValueError("regime snapshot unavailable at decision")
+        return snapshot, overlay
+
+    def shadow_budget(
+        self, snapshot: MarketRegimeSnapshotV2, overlay: RegimeDecisionOverlay, *,
+        decision_at: datetime, frozen_nav: Decimal, current_risk_notional: Decimal,
+        available_cash: Decimal | None, stress_cap_weight: Decimal = Decimal(1),
+        target_volatility: Decimal | None = None, risk_asset_volatility: Decimal | None = None,
+        risk_notionals: Mapping[str, Decimal] | None = None,
+        annual_covariance: Mapping[tuple[str, str], Decimal] | None = None,
+        verified_unit_nav: Sequence[Decimal] = (),
+    ) -> ShadowRiskBudget:
+        """Translate a causal D1 overlay to a shadow budget using pre-cash risk volatility."""
+        self._assert_frozen_policy()
+        require_snapshot_time(snapshot, decision_at)
+        if decision_at >= snapshot.expires_at:
+            raise ValueError("shadow decision requires an unexpired regime snapshot")
+        snapshot_body = snapshot.model_dump(exclude={"snapshot_id"})
+        snapshot_uuid = uuid.uuid5(uuid.NAMESPACE_URL, content_hash(snapshot_body))
+        if snapshot.snapshot_id != f"regime-{snapshot_uuid}":
+            raise ValueError("snapshot differs from its frozen content")
+        policy = self.config["shadow_risk_budget"]
+        state = snapshot.selected_state.value
+        if (overlay.regime_snapshot_id != snapshot.snapshot_id
+                or overlay.policy_version != self.policy_version
+                or snapshot.policy_version != self.policy_version):
+            raise ValueError("budget must bind the same frozen regime snapshot and policy")
+        overlay_body = overlay.model_dump(exclude={"overlay_id"})
+        expected = uuid.uuid5(uuid.NAMESPACE_URL, content_hash(overlay_body))
+        if overlay.overlay_id != f"overlay-{expected}":
+            raise ValueError("overlay differs from its frozen content")
+        if frozen_nav <= 0 or not 0 <= current_risk_notional <= frozen_nav:
+            raise ValueError("invalid NAV or current risk exposure")
+        if not 0 <= stress_cap_weight <= 1:
+            raise ValueError("stress cap must be a weight")
+        if risk_notionals is not None or annual_covariance is not None:
+            if (risk_notionals is None or annual_covariance is None
+                    or risk_asset_volatility is not None):
+                raise ValueError("supply one complete source for risk sleeve volatility")
+            risk_asset_volatility = risk_sleeve_volatility(risk_notionals, annual_covariance)
+        if verified_unit_nav:
+            if any(not unit.is_finite() or unit <= 0 for unit in verified_unit_nav):
+                raise ValueError("flow-adjusted unit NAV must be positive")
+            drawdown = 1 - verified_unit_nav[-1] / max(verified_unit_nav)
+            start = Decimal(str(policy["drawdown_start"]))
+            full = Decimal(str(policy["drawdown_full"]))
+            residual = Decimal(str(policy["drawdown_residual_cap"]))
+            pressure = min(Decimal(1), max(Decimal(0), (drawdown - start) / (full - start)))
+            stress_cap_weight = min(stress_cap_weight, 1 - pressure * (1 - residual))
+        current = current_risk_notional / frozen_nav
+        limits = overlay.user_limit_binding
+        user_cap = min(Decimal(str(limits["max_total_equity_weight"])),
+                       1 - Decimal(str(limits["minimum_cash_weight"])))
+        hard = min(user_cap, stress_cap_weight, Decimal(1))
+        if "target_annualized_volatility" in limits:
+            user_vol = Decimal(str(limits["target_annualized_volatility"]))
+            target_volatility = (user_vol if target_volatility is None
+                                 else min(target_volatility, user_vol))
+        if target_volatility is not None:
+            if target_volatility < 0 or (risk_asset_volatility is not None
+                                          and risk_asset_volatility < 0):
+                raise ValueError("invalid volatility units")
+            floor = Decimal(str(policy["minimum_usable_volatility"]))
+            if risk_asset_volatility is None or risk_asset_volatility <= floor:
+                hard = min(hard, current) if target_volatility else Decimal(0)
+            else:
+                hard = min(hard, target_volatility / risk_asset_volatility)
+        tier = policy["tiers"][state]
+        target = min(hard, Decimal(str(policy["target_weights"][tier])))
+        allow_increase = state not in policy["no_increase_states"]
+        if not allow_increase:
+            target = min(target, current)
+        new_cap = Decimal(str(limits["effective_new_position_cap"]))
+        cov_rows: dict[str, dict[str, Decimal]] = {}
+        if annual_covariance is not None:
+            for (left, right), cov in annual_covariance.items():
+                if left > right:
+                    raise ValueError("annual covariance pair must be in canonical order")
+                cov_rows.setdefault(left, {})[right] = cov
+        return ShadowRiskBudget(
+            annual_covariance=cov_rows,
+            annual_volatility_limit=target_volatility if annual_covariance is not None else None,
+            source_id=overlay.overlay_id, frozen_nav=frozen_nav, target_weight=target,
+            hard_cap_weight=hard, available_cash=available_cash,
+            decision_at=decision_at, current_risk_notional=current_risk_notional,
+            gross_buy_limit=(Decimal(str(limits.get("max_turnover", 1))) * frozen_nav
+                             if allow_increase else Decimal(0)),
+            new_position_limit=new_cap * frozen_nav if allow_increase else Decimal(0),
+            allow_new_positions=allow_increase and new_cap > 0,
+            max_single_weight=Decimal(str(limits["max_single_name_weight"])),
+        )
 
     @staticmethod
     def _assert_no_cross_scope_duplicate_lineage(lineage_audit: Mapping[str, str]) -> None:
@@ -634,7 +754,9 @@ class MarketRegimeService:
         )
 
         state = StateStore(self.store.path)
-        object_store = objects or ObjectStore(self.store.path.parent / "objects" / "sha256")
+        object_store = (
+            objects or ObjectStore(self.store.path.parent / "objects" / "sha256")
+        ).bind_state(state)
         model, reports, predictions = read_registered_predictions(
             state, object_store, model_artifact_id=model_artifact_id,
             feature_artifact_ids=feature_artifact_ids,

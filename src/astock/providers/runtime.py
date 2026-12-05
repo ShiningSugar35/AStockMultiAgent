@@ -96,7 +96,7 @@ class ProviderFactory:
     ) -> None:
         self.registry = registry
         self.profiles = profiles
-        self.objects = objects
+        self.objects = objects.bind_state(state)
         self.state = state
         self.fixture_root = fixture_root.resolve()
         self.fixture_scope = fixture_scope.resolve() if fixture_scope is not None else None

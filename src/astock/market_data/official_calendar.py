@@ -109,7 +109,7 @@ class OfficialTradingCalendarResolver:
         state: StateStore,
     ) -> None:
         self.config = config
-        self.objects = objects
+        self.objects = objects.bind_state(state)
         self.state = state
 
     def materialize(

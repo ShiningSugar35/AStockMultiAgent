@@ -24,6 +24,8 @@ from astock.investor_orchestration.models import (
 from astock.investor_orchestration.position_documents import PositionDocumentProjector
 from astock.investor_orchestration.proactive_monitoring import ProactiveMonitorPlanner
 from astock.investor_orchestration.subjects import ResearchSubjectRegistryService
+from tests.unit.test_wp24_tracking_edges import _receipt as canonical_receipt
+from tests.unit.test_wp24_tracking_edges import _transfer
 
 T0 = datetime(2026, 9, 14, 7, 0, tzinfo=UTC)
 AuditStatus = Literal["PASS", "DEGRADED", "FAILED", "NOT_APPLICABLE"]
@@ -473,12 +475,13 @@ def test_calendar_expires_without_new_trades_and_old_quotes_cannot_create_pnl(tm
         affected_modules=[ResearchModule.FORECAST], created_at=T0,
     ))
     store = InvestorOrchestrationStore(state.path)
+    _transfer(store, "fixture-account", T0, incoming=True)
     projector = PositionDocumentProjector(tmp_path, ResearchSubjectRegistryService(store))
-    projector.update(receipt())
+    projector.update(canonical_receipt(store, T0, observed_price=Decimal("12")))
     text = (projector.root / "当前持仓.md").read_text(encoding="utf-8")
     assert all(section in text for section in ("静态建仓锚点", "当前状态快照", "有界追加区"))
     assert "股东大会" in text and "200.00 元" in text
-    projector.update(receipt(at=T0 + timedelta(days=2)))
+    projector.update(canonical_receipt(store, T0 + timedelta(days=2)))
     assert "股东大会" not in (projector.root / "当前持仓.md").read_text(encoding="utf-8")
     current = {"market_value": None, "quantity": "100"}
     projector._technical_view(
@@ -513,8 +516,9 @@ def test_only_changed_published_digest_for_this_cycle_adds_a_conclusion(tmp_path
         policy_hash=policy.policy_hash, active=True, confirmed_at=T0, consent_hash="consent",
     )
     store.save_binding(binding)
+    _transfer(store, "fixture-account", T0, incoming=True)
     projector = PositionDocumentProjector(tmp_path, ResearchSubjectRegistryService(store))
-    projector.update(receipt())
+    projector.update(canonical_receipt(store, T0))
     marker = "实控人质押比例上升，需复核融资风险"
     for n in range(3):
         at = T0 + timedelta(minutes=n + 1)
@@ -532,7 +536,7 @@ def test_only_changed_published_digest_for_this_cycle_adds_a_conclusion(tmp_path
                 digest_ids=(digest.digest_id,), completed_at=at, receipt_hash=f"hash{n}",
             )
             store.save_scheduled_receipt(run, idempotency_key=f"finished-{n}")
-        projector.update(receipt(at=at))
+        projector.update(canonical_receipt(store, at))
         view = json.loads((projector.root / ".projection.json").read_text(encoding="utf-8"))
         item = next(iter(view["active"].values()))
         assert len(item["conclusion_changes"]) == (1 if n else 0)
@@ -544,17 +548,9 @@ def test_only_changed_published_digest_for_this_cycle_adds_a_conclusion(tmp_path
     # A legacy scheduled receipt identifies a security and lane only. With two owners it
     # cannot assign a personalized conclusion to either account.
     shared = PositionDocumentProjector(tmp_path / "shared", ResearchSubjectRegistryService(store))
+    _transfer(store, "second", T0, incoming=True)
     for at in (T0, T0 + timedelta(minutes=4)):
-        frame = receipt(at=at)
-        position = frame.context.actual.positions[0]
-        second = position.model_copy(update={"account_id": "second"})
-        actual = frame.context.actual.model_copy(update={
-            "positions": (position, second),
-            "account_ids": (position.account_id, second.account_id),
-        })
-        shared.update(frame.model_copy(update={
-            "context": frame.context.model_copy(update={"actual": actual})
-        }))
+        shared.update(canonical_receipt(store, at))
     snapshots = json.loads((shared.root / ".projection.json").read_text(encoding="utf-8"))["active"]
     assert len(snapshots) == 2
     for item in snapshots.values():

@@ -12,6 +12,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from astock.core.hashing import canonical_json_bytes, content_hash, sha256_bytes
+from astock.core.object_lifecycle import guard_object_references
 from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore
 from astock.market_data.official_calendar import (
@@ -216,7 +217,7 @@ class ProspectiveGovernanceService:
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
         self.shadow_policy = shadow_policy
         self.shadow = ShadowRepository(state, objects)
         self.clock = clock or (lambda: datetime.now(UTC))
@@ -262,6 +263,7 @@ class ProspectiveGovernanceService:
             )
         object_ref = self.objects.put_json(config.model_dump(mode="json"))
         with self.state.transaction() as connection:
+            guard_object_references(connection, required_hashes=[object_ref.sha256])
             connection.execute(
                 "INSERT INTO prospective_governance_config_index("
                 "config_version,config_id,study_id,effective_from,independence_contract_version,"
@@ -329,19 +331,45 @@ class ProspectiveGovernanceService:
             "config_hash": request.governance_config_object_hash,
             "input_set_hash": input_set_hash,
         }
+        protocol = request.basket_protocol
+        if protocol is not None:
+            references = {item.artifact_id: item.artifact_type for item in request.frozen_inputs}
+            if (references.get(protocol.receipt_artifact_id) != "RecommendationResearchReceipt"
+                    or references.get(protocol.regime_budget_artifact_id) != "ShadowRiskBudget"):
+                raise ValueError("basket protocol requires frozen receipt and regime budget")
+            local_day = request.decision_time.astimezone(ZoneInfo("Asia/Shanghai")).date()
+            if protocol.final_session <= local_day:
+                raise ValueError("basket terminal session must follow the decision day")
+            slots = protocol.review_events
+            if (any(not local_day < day < protocol.final_session for day in slots)
+                    or any(not value.strip() or value == request.funnel_event_id
+                           for value in slots.values())
+                    or len(set(slots.values())) != len(slots)):
+                raise ValueError("review slots require distinct future dates and funnel events")
+            event_identity["basket_protocol_hash"] = content_hash(protocol)
         trial_event_hash = content_hash(event_identity)
         trial_event_id = f"prospective-trial-event:{trial_event_hash}"
         existing = self._trial_row(trial_event_id)
         if existing is not None:
             if str(existing["trial_event_hash"]) != trial_event_hash:
                 raise ValueError("prospective trial event identity collision")
-            return ProspectiveTrialRecord.model_validate_json(
+            frozen = ProspectiveTrialRecord.model_validate_json(
                 self.objects.get_bytes(str(existing["object_hash"]))
             )
+            if protocol is not None and frozen.registered_at > frozen.decision_time:
+                raise ValueError("basket protocol was registered after the decision cutoff")
+            return frozen
         duplicate = self._trial_by_funnel_event(request.study_id, request.funnel_event_id)
         if duplicate is not None:
             raise ValueError("funnel event is already registered to a different trial identity")
         registered_at = self.clock()
+        if protocol is not None:
+            if registered_at > request.decision_time:
+                raise ValueError("basket protocol was registered after the decision cutoff")
+            if max(protocol.created_at, request.created_at) > registered_at or any(
+                item.available_at > registered_at for item in request.frozen_inputs
+            ):
+                raise ValueError("basket inputs must be available at actual protocol registration")
         record = ProspectiveTrialRecord(
             **request.model_dump(),
             trial_event_id=trial_event_id,
@@ -351,6 +379,12 @@ class ProspectiveGovernanceService:
         )
         object_ref = self.objects.put_json(record.model_dump(mode="json"))
         with self.state.transaction() as connection:
+            guard_object_references(
+                connection, required_hashes=[
+                    object_ref.sha256, request.governance_config_object_hash,
+                    *[item.object_sha256 for item in record.frozen_inputs],
+                ],
+            )
             connection.execute(
                 "INSERT INTO prospective_trial_event_index("
                 "trial_event_id,study_id,config_version,research_trial_id,funnel_event_id,"
@@ -488,8 +522,41 @@ class ProspectiveGovernanceService:
                 item.decision_time,
             )
             unit = item.independence_unit_id
-            latest[unit] = max(latest.get(unit, item.decision_time),
-                               item.decision_time, item.registered_at)
+            label_end = item.decision_time
+            if item.basket_protocol is not None:
+                label_end = datetime.combine(
+                    item.basket_protocol.final_session, time(15), ZoneInfo("Asia/Shanghai"),
+                )
+            latest[unit] = max(latest.get(unit, item.decision_time), label_end, item.registered_at)
+        # Corrections and the longest observed holding/label window belong to
+        # the same economic assignment. Registration time alone can precede both.
+        assignment_units = {
+            record.formal_assignment_id: record.independence_unit_id
+            for record in records if record.formal_assignment_id is not None
+        }
+        expected_arms = {arm.arm_id for arm in self.shadow.get_arms(study_id)}
+        observed_arms: dict[str, set[str]] = {}
+        observation_ids: list[str] = []
+        observation_hashes: set[str] = set()
+        for observation in self.shadow.observations(study_id):
+            unit = assignment_units.get(observation.assignment_id)
+            if unit is None:
+                continue
+            summary = self.shadow.observation_summary(observation.observation_id)
+            if summary is None:
+                raise ValueError("shadow observation index changed during plan construction")
+            observation_hashes.add(str(summary["object_hash"]))
+            observation_ids.append(observation.observation_id)
+            if observation.valuation_time is not None:
+                latest[unit] = max(latest[unit], observation.valuation_time)
+                if (observation.horizon_days == self.shadow_policy.final_horizon_days
+                        and observation.formal_eligible):
+                    arms = observed_arms.setdefault(observation.assignment_id, set())
+                    arms.add(observation.arm_id)
+        unresolved = {
+            key for key in assignment_units if not expected_arms
+            or observed_arms.get(key, set()) != expected_arms
+        }
         units = sorted(earliest)
         root = Path(__file__).resolve().parents[3]
         calendar_path = root / "configs/official_trading_calendar.yaml"
@@ -506,8 +573,12 @@ class ProspectiveGovernanceService:
             item.endpoint_id for item in config.endpoints if item.role is EndpointRole.DIAGNOSTIC
         )
         findings: set[str] = set()
+        if unresolved:
+            findings.add("FORMAL_ASSIGNMENT_LABEL_END_UNAVAILABLE")
         if folds is None:
             findings.add("OFFICIAL_TRADING_CALENDAR_COVERAGE_UNAVAILABLE")
+            folds = []
+        if unresolved:
             folds = []
         floor = len(units) >= config.minimum_independence_units
         if not floor:
@@ -521,7 +592,8 @@ class ProspectiveGovernanceService:
                 "unit_times": {key: [earliest[key].isoformat(), latest[key].isoformat()]
                                for key in units},
                 "calendar_hash": sha256_bytes(calendar_path.read_bytes()),
-                "fold_method": "OFFICIAL_SESSION_UNIT_INTERVAL_EXPANDING_V3",
+                "observations": sorted(observation_ids),
+                "fold_method": "OFFICIAL_SESSION_HOLDING_INTERVAL_EXPANDING_V4",
             }
         )
         plan = ProspectiveStatisticsPlan(
@@ -548,6 +620,12 @@ class ProspectiveGovernanceService:
                 (plan.plan_id,),
             ).fetchone()
             if existing is None:
+                guard_object_references(
+                    connection, required_hashes=[
+                        object_ref.sha256, str(config_row["object_hash"]),
+                        *[str(row["object_hash"]) for row in rows], *sorted(observation_hashes),
+                    ],
+                )
                 connection.execute(
                     "INSERT INTO prospective_statistics_plan_index("
                     "plan_id,study_id,config_version,independence_unit_count,"
@@ -578,10 +656,74 @@ class ProspectiveGovernanceService:
             object_hash=object_ref.sha256 if existing is None else str(existing["object_hash"]),
             input_hashes=[
                 str(config_row["object_hash"]),
-                *sorted(str(row["object_hash"]) for row in rows),
+                *sorted(str(row["object_hash"]) for row in rows), *sorted(observation_hashes),
             ],
         )
         return plan
+
+    def basket_study(
+        self, study_id: str, releases: dict[str, dict[str, str]],
+    ) -> dict[str, Any]:
+        from astock.experiments.validation import Budget, Policy
+        from astock.shadow.basket import (
+            _registered,
+            compare_registered_basket,
+            summarize_registered_cohorts,
+        )
+
+        rows = self._trial_rows(study_id)
+        policy = Policy()
+        if len(rows) > policy.max_bars or sum(map(len, releases.values())) > policy.max_bars:
+            raise ValueError("registered cohort comparison exceeds work budget")
+        budget = Budget(policy.max_cpu_seconds)
+        now = self.clock()
+        root = Path(__file__).resolve().parents[3]
+        records = []
+        failures: dict[str, str] = {}
+        for row in rows:
+            budget.check()
+            key = str(row["trial_event_id"])
+            try:
+                bound = self.state.artifact_record(key)
+                if not bound or bound["object_hash"] != row["object_hash"]:
+                    raise ValueError("trial registry and study index differ")
+                trial = _registered(self.state, self.objects, key,
+                                    "ProspectiveTrialRecord", ProspectiveTrialRecord)
+                if trial.trial_event_id != key or trial.study_id != study_id:
+                    raise ValueError("trial identity differs from study index")
+                records.append(trial)
+            except ValueError as error:
+                failures[key] = str(error)
+        unreadable = sorted(failures)
+        expected = {r.trial_event_id for r in records if r.basket_protocol}
+        if releases.keys() - expected - failures.keys():
+            raise ValueError("market evidence supplied for an unknown or non-basket trial")
+        reports: dict[str, dict[str, Any]] = {}
+        for trial in records:
+            budget.check()
+            key = trial.trial_event_id
+            if key in releases:
+                try:
+                    reports[key] = compare_registered_basket(
+                        self.state, self.objects, trial, releases[key],
+                        as_of=now, project_root=root,
+                    )
+                except ValueError as exc:
+                    failures[key] = str(exc)
+        config = self._load_config(str(rows[0]["config_version"])) if rows else None
+        summary = summarize_registered_cohorts(
+            records, reports, replicates=config.cluster_bootstrap_replicates if config else 0,
+            confidence=self.shadow_policy.confidence_level,
+            minimum_units=config.minimum_independence_units if config else 1,
+            as_of=now,
+        )
+        if unreadable:
+            summary["registered_funnel_events"] = len(rows)
+            summary["finding_codes"].append("REGISTERED_TRIAL_RECORDS_UNREADABLE")
+            summary["missing_trial_event_ids"] = sorted({*summary["missing_trial_event_ids"],
+                                                         *unreadable})
+        return {**summary, "schema_version": "shadow-basket-study-v2", "study_id": study_id,
+                "unreadable_trial_event_ids": unreadable, "failures": failures, "cohorts": reports}
 
     def selection_bias_diagnostic(
         self,
@@ -657,6 +799,9 @@ class ProspectiveGovernanceService:
         )
 
     def _verify_frozen_inputs(self, request: ProspectiveTrialRecordRequest) -> None:
+        cutoff = request.decision_time
+        if request.basket_protocol is not None:
+            cutoff = min(cutoff, self.clock())
         for reference in request.frozen_inputs:
             record = self.state.artifact_record(reference.artifact_id)
             if record is None:
@@ -670,7 +815,7 @@ class ProspectiveGovernanceService:
             if not self.objects.verify(reference.object_sha256):
                 raise ValueError("prospective input object is unavailable")
             registered_at = datetime.fromisoformat(str(record["created_at"]))
-            if registered_at.astimezone(UTC) > request.decision_time.astimezone(UTC):
+            if registered_at > cutoff:
                 raise ValueError("prospective input was registered after the decision time")
 
     @staticmethod
@@ -715,15 +860,17 @@ class ProspectiveGovernanceService:
         folds: list[PurgedFoldDefinition] = []
         for left, right in zip(boundaries, boundaries[1:], strict=False):
             first_test, last_test = starts[left], starts[right - 1]
+            test_end = max(end for start, end in intervals.values()
+                           if first_test <= start <= last_test)
             train, test, purged, embargoed = [], [], [], []
             for unit, (start, end) in intervals.items():
                 if end < first_test - config.purge_horizon_sessions:
                     train.append(unit)
-                elif first_test <= start <= end <= last_test:
+                elif first_test <= start <= last_test:
                     test.append(unit)
                 elif start <= last_test:
                     purged.append(unit)
-                elif start <= last_test + config.embargo_sessions:
+                elif start <= test_end + config.embargo_sessions:
                     embargoed.append(unit)
             if train and test:
                 folds.append(PurgedFoldDefinition(

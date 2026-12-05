@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from astock.core.hashing import content_hash
+from astock.core.object_lifecycle import guard_object_references
 from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore
 from astock.schemas.research_sla import ResearchValidationProof
@@ -22,8 +23,15 @@ class ResearchValidationCache:
     """
 
     def __init__(self, state: StateStore, objects: ObjectStore) -> None:
-        self.state = state
-        self.objects = objects
+        if objects.state is not None and objects.state.path != state.path:
+            raise ValueError("validation cache objects belong to a different database")
+        self.state = (
+            objects.state if objects.state is not None and objects.state.read_only else state
+        )
+        self.objects = (
+            ObjectStore(objects.root, state=self.state)
+            if self.state.read_only else objects.bind_state(state)
+        )
 
     def verify_once(
         self,
@@ -65,6 +73,8 @@ class ResearchValidationCache:
             identity_scope=identity_scope,
             fact_state_hash=fact_state_hash,
         )
+        if self.state.read_only:
+            return proof, False
         ref = self.objects.put_json(proof.model_dump(mode="json"))
         with self.state.transaction() as connection:
             connection.execute(
@@ -89,6 +99,12 @@ class ResearchValidationCache:
                 "WHERE cache_key=?",
                 (cache_key,),
             ).fetchone()
+            if row is not None:
+                guard_object_references(
+                    connection,
+                    required_hashes=[str(row["proof_object_hash"]), str(row["object_hash"])],
+                    referenced_values=dict(row),
+                )
         if row is None:
             raise RuntimeError("validation proof cache write did not persist")
         if (

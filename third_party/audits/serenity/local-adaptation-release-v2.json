@@ -16,7 +16,7 @@
     },
     {
       "path": "src/astock/cli.py",
-      "sha256": "467e4d9d7bc5f12584af5e1b25db184ebae97116da8050555ff0fc7060e18adf",
+      "sha256": "051457a894343cb354fc56f49152dde8398bac045fc40dbea02752516f304883",
       "purpose": "shared Serenity local adaptation"
     },
     {
@@ -31,22 +31,22 @@
     },
     {
       "path": "src/astock/research/skills.py",
-      "sha256": "73c81669dbbca3b94cf3ce123452ae0f2002a29564c719022ce68dbade9e1fa3",
+      "sha256": "b69ba52ecc31500b76330c1f2bda9299755411ca5054843433ef9763662ea820",
       "purpose": "shared Serenity local adaptation"
     },
     {
       "path": "src/astock/research/diagnostics.py",
-      "sha256": "724a48b8df9ee3f138282742b93f0feb764761cefc4489dad8ba8cb9e506ea21",
+      "sha256": "028facba63fe59b80d6400c69320cf9fe6624e56df4e9eaa0c724fa8a0db6fcb",
       "purpose": "shared Serenity local adaptation"
     },
     {
       "path": "src/astock/research/runtime.py",
-      "sha256": "2392ecdcf117c00717fa0e16af74fd7d617c982e62e2782edf4226b6d1c3cb93",
+      "sha256": "49277f369b67745c93a0cdb9a9746b65e75b9c3baa8625f98cc486c45feff420",
       "purpose": "shared Serenity local adaptation"
     },
     {
       "path": "src/astock/research/runtime_inputs.py",
-      "sha256": "59731aa4f469dfd6429eb2edf29e1c22cf057a3938b0299c0cc8cc1c38a1844b",
+      "sha256": "e1b592314af6a7c16ebc051ea433e1071ea891ee44dab39b713b21d7689ef9fd",
       "purpose": "shared Serenity local adaptation"
     },
     {
@@ -91,7 +91,7 @@
     },
     {
       "path": "src/astock/schemas/research_runtime.py",
-      "sha256": "896da51088234b91653744a4d1a75bc9ec4e5fc5ea061ab28da4f90ed82bfbd8",
+      "sha256": "e99b40d6f052036d8978f8ee4b88d682a0c60dfc615f042b8e1ce9f19a05ab9d",
       "purpose": "shared Serenity local adaptation"
     },
     {
@@ -110,6 +110,6 @@
       "purpose": "shared Serenity local adaptation"
     }
   ],
-  "local_adaptation_sha256": "768ff713d01da81c767506ab7589b3e65eb53ca965bc786722411ef546989c84",
+  "local_adaptation_sha256": "801d25d510f248c40875b4d8cc566a3a65624ef39977e9fd4faa4de959b9718c",
   "upgrade_policy": "The active local adaptation audit is updated in place when current implementation changes; upstream third-party source audit manifests remain independently frozen."
 }

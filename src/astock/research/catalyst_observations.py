@@ -8,9 +8,22 @@ from typing import Any
 from astock.core.hashing import content_hash
 from astock.schemas.research_production import (
     CatalystKPIRule,
+    CatalystRecord,
+    CatalystRecordRequest,
     KPIComparison,
     ThesisKPIObservation,
 )
+
+
+def position_episode_closed(catalyst: CatalystRecord, histories: dict[str, dict[str, Any]]) -> bool:
+    scope = catalyst.position_scope
+    if scope is None:
+        return False
+    key = f"{scope.account_lane}:{scope.account_id}:{scope.market.value}:{catalyst.company_id}"
+    history = histories.get(key)
+    return bool(history and history["complete"] and any(
+        item["episode_id"] == scope.episode_id for item in history["closed"]
+    ))
 
 
 def semantic_payload(value: Any) -> Any:
@@ -23,6 +36,10 @@ def semantic_payload(value: Any) -> Any:
     if isinstance(value, list):
         return [semantic_payload(item) for item in value]
     return value
+
+
+def catalyst_request_hash(request: CatalystRecordRequest) -> str:
+    return content_hash(semantic_payload(request.model_dump(mode="json")))
 
 
 def observation_identity(observation: ThesisKPIObservation) -> dict[str, Any]:

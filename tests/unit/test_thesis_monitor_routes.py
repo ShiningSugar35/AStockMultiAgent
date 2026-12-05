@@ -118,10 +118,143 @@ def test_repeated_poll_combines_rules_without_repeating_document_task(tmp_path: 
     second = monitor._process_disclosures(target, NOW + timedelta(minutes=1), False)
     assert second[:2] == (0, 0)
     assert len(monitor.repo.list_tasks(pending_only=False)) == 1
+    source.items = [source.items[0].model_copy(update={
+        "announcement_id": "ann:mirror", "document_id": "doc:mirror",
+        "source_url": "https://example.invalid/alias.pdf",
+    })]
+    assert monitor._process_disclosures(target, NOW + timedelta(seconds=90), False)[:2] == (0, 0)
+    task = monitor.repo.claim_next_task(owner_id="extractor", at=NOW)
+    assert task is not None
+    assert monitor.repo.finish_task(task["task_id"], owner_id="extractor", succeeded=False, at=NOW)
+    assert monitor.repo.claim_next_task(owner_id="other", at=NOW) is None
+    retry_at = NOW + timedelta(seconds=monitor.config.retry_backoff_seconds[0])
+    retry = monitor.repo.claim_next_task(owner_id="extractor", at=retry_at)
+    assert retry is not None and retry["task_id"] == task["task_id"] and retry["attempts"] == 2
+    assert monitor.repo.finish_task(
+        task["task_id"], owner_id="extractor", succeeded=True, at=retry_at,
+    )
     source.pdf = b"%PDF-corrected-same-announcement"
     corrected = monitor._process_disclosures(target, NOW + timedelta(minutes=2), False)
     assert corrected[:2] == (1, 1)
     assert len(monitor.repo.list_tasks(pending_only=False)) == 2
+
+
+def test_versioned_window_waits_for_evidence_then_dispatches_expiry_once(tmp_path):
+    from astock.schemas.research_production import CatalystMonitorRequest
+    from tests.unit.test_thesis_monitor_review_regressions import _rule
+
+    monitor, target, _, production = _monitor(tmp_path)
+    deadline = NOW + timedelta(days=2)
+    record = production.register_catalyst(CatalystRecordRequest(
+        company_id=target.company_id, thesis_id="margin", catalyst_type="risk",
+        expected_from=NOW, expected_to=deadline, kpi_rules=[_rule()],
+        affected_modules=[ResearchModule.FORECAST],
+    ))
+    assert monitor._process_catalysts(target, NOW, False)[:2] == (0, 0)
+    assert monitor._process_catalysts(target, deadline, False)[:2] == (1, 1)
+    assert monitor._process_catalysts(target, deadline + timedelta(days=1), False)[:2] == (0, 0)
+    report = production.monitor_catalyst(CatalystMonitorRequest(
+        catalyst_id=record.catalyst_id, as_of=deadline,
+    ))
+    assert report.review_status == "EXPIRED_NEEDS_REVIEW"
+    assert report.observation_status["gross_margin"] == "NOT_DISCLOSED"
+    assert report.economic_event_id is None
+
+
+def test_scope_retires_only_a_confirmed_closed_episode(tmp_path, monkeypatch):
+    from astock.schemas.research_production import CatalystPositionScope
+    from tests.unit.test_thesis_monitor_review_regressions import _rule
+
+    monitor, target, _, production = _monitor(tmp_path)
+    request = CatalystRecordRequest(
+        company_id=target.company_id, thesis_id="margin", catalyst_type="risk",
+        expected_from=NOW, expected_to=NOW, kpi_rules=[_rule()],
+        affected_modules=[ResearchModule.FORECAST],
+    )
+    shared = production.register_catalyst(request)
+    scoped = []
+    for account in ("first", "second"):
+        scope = CatalystPositionScope(account_lane="ACTUAL", account_id=account,
+                                     market=target.market, episode_id="a" * 64)
+        bound = request.model_copy(update={"position_scope": scope})
+        scoped.append(production.register_catalyst(bound))
+    histories = {}
+    monkeypatch.setattr("astock.investor_orchestration.position_trade_history.position_trade_history",
+                        lambda *args, **kwargs: histories)
+    def active():
+        return {record.catalyst_id for record in monitor._active_catalysts(target, NOW)}
+    all_ids = {shared.catalyst_id, *(record.catalyst_id for record in scoped)}
+    assert active() == all_ids
+    key = f"ACTUAL:first:{target.market.value}:{target.company_id}"
+    histories[key] = {"complete": True, "active": {"quantity": 50}, "closed": []}
+    assert active() == all_ids
+    histories[key] = {"complete": False, "closed": [{"episode_id": "a" * 64}]}
+    assert active() == all_ids
+    histories[key]["complete"] = True
+    assert active() == {shared.catalyst_id, scoped[1].catalyst_id}
+
+
+def test_sealed_recommendation_records_each_risk_disposition(tmp_path, monkeypatch):
+    import json
+
+    from astock.investor_orchestration.full_research import FullResearchRecommendationService
+    from astock.investor_orchestration.store import InvestorOrchestrationStore
+    from astock.schemas.market import Market
+    from tests.unit import test_full_research_recommendation as fixtures
+    from tests.unit.test_thesis_monitor_review_regressions import _rule
+
+    store = InvestorOrchestrationStore(tmp_path / "state.sqlite")
+    store.initialize()
+    service = FullResearchRecommendationService(store)
+    assert service.objects is not None and service.state is not None
+    obj = service.objects.put_json({"company_id": "600001", "basis": "reported margin"})
+    service.state.register_artifact(
+        artifact_id="issuer-basis", artifact_type="FinancialMetric", schema_version="v1",
+        object_hash=obj.sha256, input_hashes=[],
+    )
+    original_sources = fixtures._sources
+    original_narrative = fixtures._narrative
+
+    def sources(*args, **kwargs):
+        items = list(original_sources(*args, **kwargs))
+        items[1] = items[1].model_copy(update={
+            "artifact_id": "issuer-basis", "object_hash": obj.sha256,
+        })
+        return tuple(items)
+
+    def narrative(code):
+        draft = original_narrative(code)
+        condition = CatalystRecordRequest(
+            company_id="600001", thesis_id="demand", catalyst_type="risk",
+            expected_from=fixtures.NOW, expected_to=fixtures.NOW + timedelta(days=30),
+            kpi_rules=[_rule()], affected_modules=[ResearchModule.FORECAST],
+            issue_refs=(draft.primary_risks[0],),
+            source_artifact_ids=["issuer-basis"], source_object_hashes=[obj.sha256],
+        )
+        return draft.model_copy(update={
+            "thesis_catalysts": (condition,),
+            "monitor_not_applicable_reasons": {
+                draft.primary_risks[1]: "估值复核由已登记的季度估值研究覆盖",
+            },
+        })
+
+    monkeypatch.setattr(fixtures, "_sources", sources)
+    monkeypatch.setattr(fixtures, "_narrative", narrative)
+    receipt = fixtures._build_receipt(
+        service, fixtures._request("本金10万，请推荐一只股票", request_id="monitor-coverage"),
+        seed_markets={"600001": Market.XSHG},
+    )
+    artifact = service.state.artifact_record("ThesisMonitorCoverage:" + receipt.receipt_hash)
+    assert artifact is not None
+    report = json.loads(service.objects.get_bytes(artifact["object_hash"]))
+    assert [row["status"] for row in report["issues"][:3]] == [
+        "MONITORED", "NOT_APPLICABLE", "NEEDS_REVIEW",
+    ]
+    assert receipt.challengers[0].valuation_fully_priced_risk in {
+        row["issue"] for row in report["issues"] if row["status"] == "NEEDS_REVIEW"
+    }
+    assert len(report["issues"][0]["catalyst_ids"]) == 1
+    assert service.monitor_coverage(receipt.receipt_id) == report
 
 
 def test_irrelevant_rule_does_not_download_document(tmp_path):
@@ -195,6 +328,17 @@ def test_observed_catalyst_dispatches_once_to_its_company(tmp_path: Path):
         rule_version="v1", unit="BOOLEAN", period_basis="POINT_IN_TIME",
         period_start=NOW.date(), period_end=NOW.date(),
     )
+    other_rule = catalyst.kpi_rules[0].model_copy(update={"kpi_id": "missing_confirmation"})
+    independent = production.register_catalyst(CatalystRecordRequest(
+        company_id=target.company_id, thesis_id="parallel-risks", catalyst_type="risk",
+        expected_from=NOW, expected_to=NOW + timedelta(days=30),
+        kpi_rules=[*catalyst.kpi_rules, other_rule], affected_modules=[ResearchModule.EVIDENCE],
+    ))
+    partial = production.monitor_catalyst(CatalystMonitorRequest(
+        catalyst_id=independent.catalyst_id, as_of=NOW, observations=[observation],
+    ))
+    assert partial.economic_event_id and partial.rerun_modules
+    assert partial.missing_kpi_ids == ["missing_confirmation"]
     first = production.monitor_catalyst(CatalystMonitorRequest(
         catalyst_id=catalyst.catalyst_id, as_of=NOW, observations=[observation],
     ))
@@ -204,4 +348,4 @@ def test_observed_catalyst_dispatches_once_to_its_company(tmp_path: Path):
     ))
     assert first.evaluated_status.value == "CONFIRMED"
     assert second.economic_event_id == first.economic_event_id
-    assert len(monitor.repo.list_tasks(pending_only=False)) == 1
+    assert len(monitor.repo.list_tasks(pending_only=False)) == 2

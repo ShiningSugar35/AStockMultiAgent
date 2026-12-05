@@ -79,6 +79,66 @@ def _fees(notional: int, sell: bool, schedule: ReplayFeeSchedule) -> int:
     )
 
 
+def validate_release_actions(
+    release: FrozenMarketRelease, max_bars: int, *, deferred_cash_dividends: bool = False,
+) -> None:
+    if len(release.corporate_actions) > max_bars:
+        raise ValueError("corporate action budget exceeded")
+    session_days = {_day(s.bar) for s in release.sessions}
+    for action in release.corporate_actions:
+        if (
+            action.symbol != release.symbol
+            or not action.source_id
+            or not action.rule_version
+            or action.event_type != "CASH_DIVIDEND"
+            or action.cash_fen is None
+            or action.cash_fen < 0
+            or action.record_date is None
+            or action.pay_date is None
+            or (not deferred_cash_dividends and action.pay_date != action.ex_date)
+            or date.fromisoformat(action.pay_date) < date.fromisoformat(action.ex_date)
+            or date.fromisoformat(action.record_date) >= date.fromisoformat(action.ex_date)
+        ):
+            raise ValueError("unsupported or unverified corporate action terms")
+        for value in (action.record_date, action.ex_date):
+            event_day = date.fromisoformat(value)
+            if (
+                min(session_days) <= event_day <= max(session_days)
+                and event_day not in session_days
+            ):
+                raise ValueError("corporate action session coverage unavailable")
+    if len({a.event_id for a in release.corporate_actions}) != len(release.corporate_actions):
+        raise ValueError("duplicate corporate action")
+
+
+def quote_session_fill(
+    release: FrozenMarketRelease, session: Session, delta: int,
+) -> tuple[int, int, str] | None:
+    """Quote a full daily close fill under the canonical volume, limit, fee and slip rules."""
+    if not delta or session.suspended:
+        return None
+    bar = session.bar
+    if abs(delta) > bar.volume * release.maximum_participation:
+        return None
+    if ((delta > 0 and bar.close >= session.limit_up)
+            or (delta < 0 and bar.close <= session.limit_down)):
+        return None
+    mark = bar.close * 100
+    direction = 1 if delta > 0 else -1
+    execution = _fen(mark * (1 + direction * release.slippage_bps / 10000))
+    if execution <= 0:
+        raise ValueError("invalid slipped execution")
+    if not session.limit_down * 100 <= execution <= session.limit_up * 100:
+        return None
+    day = _day(bar)
+    schedules = [s for s in release.fees
+                 if s.effective_from <= day and bar.market in s.applicable_markets]
+    if not schedules:
+        raise ValueError("applicable fee schedule unavailable")
+    schedule = schedules[-1]
+    return execution, _fees(abs(delta) * execution, delta < 0, schedule), schedule.rule_version
+
+
 class CanonicalMarketEvaluator:
     """Host-only constructor: registry/object readers are trusted capabilities.
 
@@ -170,31 +230,7 @@ class CanonicalMarketEvaluator:
             p = Parameters.model_validate(candidate.parameters)
             if p.shares % 100:
                 raise ValueError("A-share buy quantity requires 100-share lots")
-        if len(release.corporate_actions) > plan.policy.max_bars:
-            raise ValueError("corporate action budget exceeded")
-        session_days = {_day(s.bar) for s in release.sessions}
-        for action in release.corporate_actions:
-            if (
-                action.symbol != release.symbol
-                or not action.source_id
-                or not action.rule_version
-                or action.event_type != "CASH_DIVIDEND"
-                or action.cash_fen is None
-                or action.cash_fen < 0
-                or action.record_date is None
-                or action.pay_date != action.ex_date
-                or date.fromisoformat(action.record_date) >= date.fromisoformat(action.ex_date)
-            ):
-                raise ValueError("unsupported or unverified corporate action terms")
-            for value in (action.record_date, action.ex_date):
-                event_day = date.fromisoformat(value)
-                if (
-                    min(session_days) <= event_day <= max(session_days)
-                    and event_day not in session_days
-                ):
-                    raise ValueError("corporate action session coverage unavailable")
-        if len({a.event_id for a in release.corporate_actions}) != len(release.corporate_actions):
-            raise ValueError("duplicate corporate action")
+        validate_release_actions(release, plan.policy.max_bars)
 
     def evaluate(self, query: Query, budget: Budget) -> Evidence:
         budget.check()
@@ -280,50 +316,30 @@ class CanonicalMarketEvaluator:
                         target = parameters.shares
                 delta = target - shares
                 fee = slip = turnover = Decimal(0)
-                if (
-                    delta
-                    and not session.suspended
-                    and abs(delta) <= bar.volume * release.maximum_participation
-                    and (
-                        delta > 0
-                        and bar.close < session.limit_up
-                        or delta < 0
-                        and bar.close > session.limit_down
-                        and bought != day
-                    )
-                ):
-                    schedules = [
-                        s
-                        for s in release.fees
-                        if s.effective_from <= day and bar.market in s.applicable_markets
-                    ]
-                    if not schedules:
-                        raise ValueError("applicable fee schedule unavailable")
-                    execution = _fen(
-                        mark * (1 + (1 if delta > 0 else -1) * release.slippage_bps / 10000)
-                    )
-                    if execution <= 0:
-                        raise ValueError("invalid slipped execution")
-                    if session.limit_down * 100 <= execution <= session.limit_up * 100:
-                        notional = abs(delta) * execution
-                        cost = _fees(notional, delta < 0, schedules[-1])
-                        if delta < 0 or cash >= notional + cost:
-                            fee = Decimal(cost)
-                            slip = abs(delta) * abs(execution - mark)
-                            turnover = abs(delta) * mark
-                            cash -= delta * execution + cost
-                            shares += delta
-                            if delta > 0:
-                                bought = day
-                            executions.append(
-                                {
-                                    "timestamp": bar.timestamp.isoformat(),
-                                    "quantity_delta": delta,
-                                    "price_fen": execution,
-                                    "fees_fen": cost,
-                                    "fee_rule": schedules[-1].rule_version,
-                                }
-                            )
+                quote = (
+                    quote_session_fill(release, session, delta)
+                    if delta > 0 or bought != day else None
+                )
+                if quote is not None:
+                    execution, cost, fee_rule = quote
+                    notional = abs(delta) * execution
+                    if delta < 0 or cash >= notional + cost:
+                        fee = Decimal(cost)
+                        slip = abs(delta) * abs(execution - mark)
+                        turnover = abs(delta) * mark
+                        cash -= delta * execution + cost
+                        shares += delta
+                        if delta > 0:
+                            bought = day
+                        executions.append(
+                            {
+                                "timestamp": bar.timestamp.isoformat(),
+                                "quantity_delta": delta,
+                                "price_fen": execution,
+                                "fees_fen": cost,
+                                "fee_rule": fee_rule,
+                            }
+                        )
                 end_nav = cash + shares * mark
                 benchmark_return = (
                     Decimal(0)
@@ -375,36 +391,16 @@ class CanonicalMarketEvaluator:
         )
 
 
-def registered_training_diagnostics(
-    state, objects, plan: Plan, report: dict[str, Any], *, created_at: datetime,
-) -> dict[str, Any]:
-    """Use only this run's verified final training returns, never OOS or a stress rerun."""
-    from astock.shadow.governance import diagnose_selection_bias
-
+def registered_training_panel(
+    state, objects, plan: Plan, training: list[dict[str, Any]],
+) -> dict[str, list[float]]:
+    """Read the complete, aligned net excess return panel from execution artifacts."""
     window = plan.final_train
     expected_dates = plan.request.timestamps[window.start:window.stop]
-    training = [trial for trial in report["trials"] if trial["query"]["phase"] == "FINAL_TRAIN"]
-    selected = report["commitment"]["selections"][-1]["candidate"]["candidate_id"]
-    result: dict[str, Any] = {
-        "phase": "FINAL_TRAIN", "window": window.model_dump(),
-        "economic_family": "CN_EQUITIES_DAILY",
-        "observed_candidates": len(training), "historical_family_trial_count": None,
-        "coverage": "THIS_REGISTERED_RUN_ONLY", "effective_independent_trials": None,
-        "observations_per_candidate": window.size, "return_frequency": "DAILY",
-        "return_basis": "GROSS_MINUS_FEES_SLIPPAGE_AND_BENCHMARK",
-        "cscv_selection_metric": "MEAN", "selected_candidate": selected,
-        "cscv_blocks": 8, "deployment_oos_claim": False, "pass_badge_allowed": False,
-        "source_query_hashes": [trial["query_hash"] for trial in training],
-    }
-    # Eight equal blocks imply 70 splits. An optional diagnostic must respect
-    # the existing statistical work limit without invalidating a completed run.
-    if len(training) * window.size * 70 > 20_000_000:
-        return {
-            **result, "status": "INSUFFICIENT_INPUT",
-            "dsr": {"status": "INSUFFICIENT_INPUT", "value": None},
-            "cscv_pbo": {"status": "INSUFFICIENT_INPUT", "value": None},
-            "finding_codes": ["CSCV_WORK_BUDGET_EXCEEDED", "HISTORICAL_FAMILY_TRIAL_COUNT_UNKNOWN"],
-        }
+    expected = {item.candidate_id for item in plan.request.candidates}
+    actual = [trial["query"]["candidate"]["candidate_id"] for trial in training]
+    if len(actual) != len(expected) or set(actual) != expected:
+        raise ValueError("final training panel differs from the frozen candidate registry")
     panel: dict[str, list[float]] = {}
     for trial in training:
         query_hash = trial["query_hash"]
@@ -433,6 +429,39 @@ def registered_training_diagnostics(
                       - row.slippage_return - row.benchmark_return)
                 for row in rows
             ]
+    return panel
+
+
+def registered_training_diagnostics(
+    state, objects, plan: Plan, report: dict[str, Any], *, created_at: datetime,
+) -> dict[str, Any]:
+    """Use only this run's verified final training returns, never OOS or a stress rerun."""
+    from astock.shadow.governance import diagnose_selection_bias
+
+    window = plan.final_train
+    training = [trial for trial in report["trials"] if trial["query"]["phase"] == "FINAL_TRAIN"]
+    selected = report["commitment"]["selections"][-1]["candidate"]["candidate_id"]
+    result: dict[str, Any] = {
+        "phase": "FINAL_TRAIN", "window": window.model_dump(),
+        "economic_family": "CN_EQUITIES_DAILY",
+        "observed_candidates": len(training), "historical_family_trial_count": None,
+        "coverage": "THIS_REGISTERED_RUN_ONLY", "effective_independent_trials": None,
+        "observations_per_candidate": window.size, "return_frequency": "DAILY",
+        "return_basis": "GROSS_MINUS_FEES_SLIPPAGE_AND_BENCHMARK",
+        "cscv_selection_metric": "MEAN", "selected_candidate": selected,
+        "cscv_blocks": 8, "deployment_oos_claim": False, "pass_badge_allowed": False,
+        "source_query_hashes": [trial["query_hash"] for trial in training],
+    }
+    # Eight equal blocks imply 70 splits. An optional diagnostic must respect
+    # the existing statistical work limit without invalidating a completed run.
+    if len(training) * window.size * 70 > 20_000_000:
+        return {
+            **result, "status": "INSUFFICIENT_INPUT",
+            "dsr": {"status": "INSUFFICIENT_INPUT", "value": None},
+            "cscv_pbo": {"status": "INSUFFICIENT_INPUT", "value": None},
+            "finding_codes": ["CSCV_WORK_BUDGET_EXCEEDED", "HISTORICAL_FAMILY_TRIAL_COUNT_UNKNOWN"],
+        }
+    panel = registered_training_panel(state, objects, plan, training)
     diagnostic = diagnose_selection_bias(
         panel, return_frequency="DAILY", selected_candidate=selected, selection_metric="MEAN",
         created_at=created_at,

@@ -43,7 +43,7 @@ class ResearchRequestService:
         reference_parquet_root: Path,
     ) -> None:
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
         self.reference_parquet_root = reference_parquet_root
 
     def create_request(

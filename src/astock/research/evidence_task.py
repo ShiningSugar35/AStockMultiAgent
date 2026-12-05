@@ -22,7 +22,7 @@ class EvidenceCollectionTaskExecution:
 class EvidenceCollectionTaskService:
     def __init__(self, state: StateStore, objects: ObjectStore) -> None:
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
 
     def create_task(self, request_artifact_id: str) -> EvidenceCollectionTaskExecution:
         request, request_object_hash = self._load_request(request_artifact_id)

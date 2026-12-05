@@ -7,6 +7,16 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
+def project_run_root(project_root: Path) -> Path:
+    """Project-owned tools keep transient work inside their explicit workspace."""
+    return project_root / "runtime" / "runs"
+
+
+def project_cache_root(project_root: Path) -> Path:
+    """Rebuildable tool caches have one project-local responsibility root."""
+    return project_root / "runtime" / "cache"
+
+
 @dataclass(frozen=True, slots=True)
 class ProjectPaths:
     root: Path
@@ -45,6 +55,14 @@ class ProjectPaths:
         )
 
     @property
+    def runs(self) -> Path:
+        return project_run_root(self.root)
+
+    @property
+    def cache(self) -> Path:
+        return project_cache_root(self.root)
+
+    @property
     def logs(self) -> Path:
         return self.runtime / "logs"
 
@@ -67,6 +85,8 @@ class ProjectPaths:
     def ensure_directories(self) -> None:
         for path in (
             self.runtime,
+            self.runs,
+            self.cache,
             self.objects,
             self.parquet,
             self.manifests,

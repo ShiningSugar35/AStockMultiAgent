@@ -117,7 +117,7 @@ class ResearchSeedPromotionService:
     ) -> None:
         self.project_root = project_root
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
         self.reference = reference
         self.candidates = candidates
         self.financial_sources = financial_sources

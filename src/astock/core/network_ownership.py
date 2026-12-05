@@ -23,6 +23,7 @@ import yaml
 
 from astock.core.errors import FailureClass, LocalSourceDeferred
 from astock.core.hashing import canonical_json_bytes, content_hash, sha256_bytes
+from astock.core.object_lifecycle import guard_object_references
 from astock.core.request_budget import RequestBudgetExhausted, current_request_budget
 from astock.core.state import StateStore
 from astock.storage_retention import process_identity
@@ -72,6 +73,7 @@ def _write(
     connection: sqlite3.Connection, scope: str, key: str, cursor: dict[str, Any], now: datetime,
     *, object_hash: str | None = None,
 ) -> None:
+    guard_object_references(connection, referenced_values=(object_hash, cursor))
     connection.execute(
         "INSERT INTO checkpoint(checkpoint_id,scope_type,scope_key,cursor_json,status,"
         "object_hash,committed_at) VALUES(?,?,?,?,?,?,?) "

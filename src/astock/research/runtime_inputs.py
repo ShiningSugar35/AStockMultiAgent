@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from astock.core.object_store import ObjectStore
@@ -35,6 +36,15 @@ _SERENITY_SKILL_IDS = {
 }
 _ZHIHU_SKILL_IDS = {"ZhihuExpertRecordedSkill", "ZhihuExpertSkill"}
 _DEFAULT_KNOWLEDGE_QUERY = "基本面 行业 估值 风险 反证 持仓 退出"
+
+
+def _query_terms(values: list[str], limit: int, *, label: str = "") -> list[str]:
+    result = []
+    for value in values:
+        normalized = " ".join(value.split())[:limit]
+        if re.search(r"[A-Za-z0-9\u4e00-\u9fff]", normalized):
+            result.append(f"{label} {normalized}".strip())
+    return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -280,9 +290,17 @@ class ResearchRunInputResolver:
             default_run = default_candidate if isinstance(default_candidate, str) else None
             if default_run:
                 knowledge_run_id = default_run
+                terms = _query_terms([request.research_question or ""], 512)
+                if draft := request.route_draft:
+                    for label, tags in (("行业", draft.industry_tags), ("论点", draft.thesis_tags)):
+                        terms.extend(_query_terms(tags[:4], 64, label=label))
+                if request.base_case_draft:
+                    terms.extend(_query_terms(request.base_case_draft.specialist_tags[:4], 64))
+                if counter := request.counter_case:
+                    for focus in (counter.alternative_explanations, counter.downside_paths):
+                        terms.extend(_query_terms(focus[:2], 128, label="反证"))
                 knowledge_query = KnowledgeSkillQuery(
-                    query=_DEFAULT_KNOWLEDGE_QUERY,
-                    top_k=8,
+                    query=" ".join(terms) or _DEFAULT_KNOWLEDGE_QUERY, top_k=8,
                 )
         if knowledge_run_id is None or knowledge_query is None:
             missing.add("KNOWLEDGE_PROVIDER_INPUT_REQUIRED")

@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from astock.books import PrivateDocxRepository
 from astock.core.errors import StorageError
 from astock.core.hashing import canonical_json_bytes, content_hash
+from astock.core.object_lifecycle import guard_object_references
 from astock.core.object_store import ObjectStore
 from astock.core.state import StateStore
 from astock.documents import DocumentBlockRepository
@@ -70,6 +71,7 @@ class KnowledgeStructureRepository:
                 "WHERE profile_id=?",
                 (profile.profile_id,),
             ).fetchone()
+            guard_object_references(connection, required_hashes=[object_hash])
             if row is not None:
                 if str(row["profile_json"]) != payload or row["profile_object_hash"] != object_hash:
                     raise ValueError(f"knowledge structure profile collision: {profile.profile_id}")
@@ -124,7 +126,7 @@ class KnowledgeStructureRepository:
 class KnowledgeStructureProfileService:
     def __init__(self, state: StateStore, object_store: ObjectStore) -> None:
         self.state = state
-        self.object_store = object_store
+        self.object_store = object_store.bind_state(state)
         self.repository = KnowledgeStructureRepository(state)
 
     def analyze(

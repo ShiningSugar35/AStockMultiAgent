@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from astock.core.hashing import canonical_json_bytes
+from astock.core.object_lifecycle import guard_object_references
 from astock.core.state import StateStore
 from astock.schemas import PrivateDocxParseReport
 
@@ -46,6 +47,10 @@ class PrivateDocxRepository:
                     raise ValueError(
                         f"Private DOCX parse report collision: {report.docx_parse_report_id}"
                     )
+                guard_object_references(
+                    connection, required_hashes=[report.report_object_sha256],
+                    referenced_values=existing["report_json"],
+                )
                 return PrivateDocxParseReport.model_validate_json(existing["report_json"])
             connection.execute(
                 "INSERT INTO private_docx_parse_report(docx_parse_report_id,manifest_id,"
@@ -60,5 +65,9 @@ class PrivateDocxRepository:
                     serialized,
                     report.created_at.isoformat(),
                 ),
+            )
+            guard_object_references(
+                connection, required_hashes=[report.report_object_sha256],
+                referenced_values=serialized,
             )
         return report

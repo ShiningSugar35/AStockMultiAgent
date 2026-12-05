@@ -136,8 +136,17 @@ def _macro_capture_source_id(values: Mapping[str, Any]) -> str:
 
 
 class ImmutableRawObjectStore:
-    def __init__(self, root: str | Path = "runtime/objects/sha256") -> None:
+    def __init__(
+        self, root: str | Path = "runtime/objects/sha256", *, state: StateStore | None = None,
+    ) -> None:
+        from astock.core.object_store import ObjectStore
+
         self.root = Path(root)
+        self.objects = ObjectStore(self.root, state=state)
+
+    def bind_state(self, state: StateStore) -> ImmutableRawObjectStore:
+        self.objects.bind_state(state)
+        return self
 
     def put(self, payload: bytes, *, suffix: str = ".bin") -> tuple[str, Path]:
         """Keep the legacy return shape, but use canonical atomic/hash-checked storage.
@@ -145,9 +154,7 @@ class ImmutableRawObjectStore:
         Content type lives on the release, not in a parallel suffix-based object
         layout. Existing legacy objects are left untouched for provenance.
         """
-        from astock.core.object_store import ObjectStore
-
-        reference = ObjectStore(self.root).put_bytes(payload)
+        reference = self.objects.put_bytes(payload)
         return f"sha256:{reference.sha256}", reference.path
 
 
@@ -170,9 +177,9 @@ class OfficialMacroCaptureService:
         self.store = store
         self.config_path = Path(config_path)
         self.config = yaml.safe_load(self.config_path.read_text(encoding="utf-8"))
-        self.object_store = object_store or ImmutableRawObjectStore(
-            store.path.parent / "objects" / "sha256"
-        )
+        self.object_store = (
+            object_store or ImmutableRawObjectStore(store.path.parent / "objects" / "sha256")
+        ).bind_state(StateStore(store.path))
         self.http_client = http_client
 
     def specs(self) -> tuple[MacroReleaseSpec, ...]:
@@ -193,7 +200,6 @@ class OfficialMacroCaptureService:
         if not live:
             raise ValueError("Web policy recovery requires live source provenance")
 
-        from astock.core.object_store import ObjectStore
         from astock.research.web_discovery import load_web_discovery_config, normalize_result_url
         from astock.research.web_tool_repository import WebToolOperationRepository, operation_id
         from astock.schemas.policy_transmission import policy_fact_scope
@@ -201,7 +207,7 @@ class OfficialMacroCaptureService:
         from astock.settings import ProjectPaths
 
         state = StateStore(self.store.path)
-        objects = ObjectStore(self.object_store.root)
+        objects = self.object_store.objects
         cursor = WebToolOperationRepository(state).get(selection.operation_id)
         if not cursor or cursor["status"] != "SUCCEEDED":
             raise ValueError("policy recovery requires a successful Web search")
@@ -552,7 +558,6 @@ class OfficialMacroCaptureService:
         web_result_hash: str | None = None,
         capture_representation: Literal["DERIVED_RECONSTRUCTION"] | None = None,
     ) -> MacroCaptureResult:
-        from astock.core.object_store import ObjectStore
         from astock.core.state import StateStore
         from astock.schemas import FetchStatus, SourceSnapshot
 
@@ -598,7 +603,7 @@ class OfficialMacroCaptureService:
         )
         receipt = MacroCaptureReceipt(source_snapshot_id=snapshot_id, **values)
         artifact_id = f"MacroCaptureReceipt:{content_hash(receipt)}"
-        objects = ObjectStore(self.object_store.root)
+        objects = self.object_store.objects
         reference = objects.put_json(receipt.model_dump(mode="json"))
         state.register_artifact(
             artifact_id=artifact_id,
@@ -613,12 +618,11 @@ class OfficialMacroCaptureService:
         self, artifact_id: str, *, web_run_id: str | None = None,
     ) -> MacroCaptureReceipt:
         """Recheck a fetch receipt against raw provenance without another request."""
-        from astock.core.object_store import ObjectStore
         from astock.core.state import StateStore
         from astock.schemas import FetchStatus
 
         state = StateStore(self.store.path)
-        objects = ObjectStore(self.object_store.root)
+        objects = self.object_store.objects
         record = state.artifact_record(artifact_id)
         if record is None or record["type"] != "MacroCaptureReceipt":
             raise ValueError("macro capture receipt is unavailable")

@@ -52,6 +52,7 @@ from astock.schemas import (
     SpecialistEvidenceRequest,
     SpecialistMetricInput,
 )
+from astock.schemas.institutional_research import ValuationPack
 from astock.schemas.serenity_v2 import JuglarCycleDiagnosticRequestV2
 
 
@@ -86,7 +87,7 @@ class ResearchDiagnosticsService:
         config: ResearchDiagnosticConfig,
     ) -> None:
         self.state = state
-        self.object_store = object_store
+        self.object_store = object_store.bind_state(state)
         self.registry = registry
         self.config = config
         self.repository = ResearchRepository(state, object_store)
@@ -1393,6 +1394,35 @@ class ResearchDiagnosticsService:
         request: GrowthValuationDiagnosticRequest,
     ) -> _DiagnosticOutcome:
         adjusted_research_growth = request.research_growth_rate - request.dilution_rate
+        if ref := request.registered_comparison:
+            record = self.state.artifact_record(ref.valuation_artifact_id)
+            if (
+                not record or record["type"] != "ValuationPack"
+                or record["object_hash"] != ref.valuation_object_hash
+            ):
+                raise ValueError("growth comparison requires the frozen registered valuation")
+            pack = ValuationPack.model_validate_json(
+                self.object_store.get_bytes(ref.valuation_object_hash)
+            )
+            self._validate_v2_scope(request.base_case_id, pack.company_id, pack.as_of)
+            matches = [
+                item for item in pack.market_implied_expectations
+                if item.driver_node_id == ref.driver_node_id and item.period_end == ref.period_end
+                and item.growth_measure == ref.growth_measure
+                and item.solution_kind == "UNIQUE_IN_AFFINE_DOMAIN"
+                and item.growth_base_release_id is not None
+                and f"financial-source:{item.growth_base_release_id}" in pack.source_artifact_ids
+            ]
+            if (
+                len(matches) != 1 or matches[0].implied_value != request.market_implied_growth_rate
+                or matches[0].research_growth_rate != request.research_growth_rate
+                or not set(request.valuation_evidence_ids) <= set(pack.assumption_evidence_ids)
+            ):
+                raise ValueError(
+                    "growth comparison differs from the uniquely solved same-basis forecast"
+                )
+            # Both are already the same issuer-wide metric or the same diluted per-share metric.
+            adjusted_research_growth = request.research_growth_rate
         growth_gap = adjusted_research_growth - request.market_implied_growth_rate
         neutral_band = self.config.valuation.neutral_growth_gap
         if growth_gap > neutral_band:

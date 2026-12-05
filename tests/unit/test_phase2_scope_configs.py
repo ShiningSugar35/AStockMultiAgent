@@ -94,7 +94,6 @@ def test_private_docx_is_user_confirmed_complete_without_online_collection() -> 
 
 def test_root_documents_name_current_sources_and_knowledge_boundaries() -> None:
     agents = (PROJECT_ROOT / "AGENTS.md").read_text(encoding="utf-8")
-    plan = (PROJECT_ROOT / "开发计划.md").read_text(encoding="utf-8")
     # Source identities remain machine-governed rather than copied into retired prose.
     names = {item["display_name"] for item in load_yaml("knowledge_sources.yaml")["sources"]}
     assert names == {"MR Dang", "黄彦臻", "派大星皮皮", "寒武纪的鳄鱼"}
@@ -108,4 +107,3 @@ def test_root_documents_name_current_sources_and_knowledge_boundaries() -> None:
     )
     assert "原件raw-first入ObjectStore后解析注册" in compact_agents
     assert "不可变不等于永久保存" in agents
-    assert "只保存尚未完成的工作" in plan

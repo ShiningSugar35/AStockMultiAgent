@@ -435,6 +435,9 @@ class ResearchRunFrozenInputs(AStockModel):
 
 class ResearchRunRequest(AStockModel):
     schema_version: str = "research-run-request-v1"
+    research_question: str | None = Field(
+        default=None, max_length=4096, exclude_if=lambda value: value is None,
+    )
     company_id: str = Field(pattern=r"^\d{6}$")
     as_of: AwareDatetime
     mode: ResearchRunMode = ResearchRunMode.LIVE

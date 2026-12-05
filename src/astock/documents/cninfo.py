@@ -62,7 +62,7 @@ class CninfoDisclosureProvider:
         timeout_seconds: float = 30.0,
         maximum_pdf_bytes: int = 100 * 1024 * 1024,
     ) -> None:
-        self.object_store = object_store
+        self.object_store = object_store.bind_state(state)
         self.state = state
         self.maximum_pdf_bytes = maximum_pdf_bytes
         self.client = client or build_provider_http_client(self.provider_id)

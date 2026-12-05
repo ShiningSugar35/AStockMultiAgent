@@ -48,7 +48,7 @@ class PortfolioVNextService:
         project_root: Path,
     ) -> None:
         self.state = state
-        self.objects = objects
+        self.objects = objects.bind_state(state)
         self.portfolio = portfolio
         self.fee_schedule = load_fee_schedule(project_root / "configs" / "fee_rules.yaml")
 

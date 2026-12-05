@@ -503,7 +503,7 @@ def run_company_request(
         if not Path(raw).resolve().is_relative_to(root):
             raise ValueError("research worker paths must remain project-local")
     state = StateStore(Path(database), root / "migrations")
-    objects = ObjectStore(Path(object_root))
+    objects = ObjectStore(Path(object_root), state=state)
     service = ResearchRunService(
         project_root=root,
         state=state,

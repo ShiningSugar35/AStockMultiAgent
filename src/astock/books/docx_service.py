@@ -134,7 +134,7 @@ class PrivateDocxIngestService:
         maximum_zip_entries: int = 20_000,
         maximum_paragraphs: int = 1_000_000,
     ) -> None:
-        self.object_store = object_store
+        self.object_store = object_store.bind_state(state)
         self.state = state
         self.documents = documents or DocumentRepository(state)
         self.blocks = blocks or DocumentBlockRepository(state)
